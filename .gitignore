@@ -11,6 +11,12 @@ build/
 dist/
 *.spec
 
+# 测试与临时产物
+pytest.out
+.pytest_cache/
+.ruff_cache/
+*.log
+
 # 运行期数据（便携目录 userdata）
 logs/
 userdata/

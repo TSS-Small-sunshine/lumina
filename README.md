@@ -46,7 +46,7 @@ lumina/
 └─ README.md / LICENSE
 ```
 
-> 当前为 v0.1 骨架：只跑通一个空 FluentWindow，业务逻辑尚未实现。
+> 当前状态（2026-12-15）：骨架已就位——主题 token + 两套 QSS、事件契约、适配器注册表与 5 个空适配器、播放状态机、runner 骨架；**121 项测试全绿**。真实 Playwright 内核与页面尚未实现（下一步）。
 
 ## 环境准备
 
@@ -79,7 +79,7 @@ uv run python -c "from PySide6.QtWidgets import QApplication; from qfluentwidget
 原因是界面组件库 PySide6-Fluent-Widgets 采用 GPLv3。
 
 - 许可全文：见 [`LICENSE`](LICENSE)；若该文件缺失或有 `LICENSE-TODO.md`，请以其说明为准补齐。
-- 第三方组件与许可（PySide6 / Frameless 的 LGPLv3 可替换声明、Playwright、Pillow、httpx 等）：`THIRD-PARTY-NOTICES.md`（待补）。
+- 第三方组件与许可（PySide6 / Frameless 的 LGPLv3 可替换声明、Playwright、Pillow、httpx 等，以及 Autovisor 知识来源）：见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)。
 - 分发二进制时必须同时提供对应源码与构建方式（`pyproject.toml` + `uv.lock`）。
 
 ## 免责声明
