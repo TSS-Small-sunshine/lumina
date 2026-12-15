@@ -1,0 +1,91 @@
+# 拾光 Lumina
+
+智慧树网课的自动化学习助手：把课程稳定跑完，并把内容沉淀成可复习的资料。
+
+> 仅供个人学习研究使用，请于 24 小时内自行删除相关数据（见文末免责声明）。
+
+## 技术栈
+
+| 层次 | 选型 |
+| --- | --- |
+| 语言 / 运行时 | CPython 3.12（`>=3.12,<3.13`） |
+| 依赖管理 | uv（清华 PyPI 镜像，`uv.lock` 锁定） |
+| 界面 | PySide6 6.11.2 + PySide6-Fluent-Widgets 1.11.3（GPLv3） |
+| 窗口 | PySideSix-Frameless-Window 0.8.1（Mica / 自绘标题栏） |
+| 自动化 | Playwright ≥1.49（`channel=msedge/chrome`，不打包浏览器内核） |
+| 配置 / 网络 | pydantic v2、httpx |
+| 图像 / 重试 | Pillow、tenacity |
+| 质量 | pytest + pytest-asyncio + pytest-qt + ruff |
+
+## 目录结构
+
+```
+lumina/
+├─ app/                 界面层（Qt，只在主线程）
+│  ├─ main.py           入口：QApplication + FluentWindow
+│  ├─ main_window.py    FluentWindow 派生、导航装配、托盘
+│  ├─ pages/            运行 / 课程 / 资料 / 设置 / 关于
+│  ├─ components/       状态卡、进度环、日志面板等可复用控件
+│  ├─ theme/            design tokens、QSS 加载、字体
+│  └─ bus.py            EventBus（Qt Signal）
+├─ core/                内核层（工作线程）
+│  ├─ runner.py         任务编排（开始 / 暂停 / 停止 / 跳过）
+│  ├─ session.py        浏览器与持久化 profile
+│  ├─ auth.py           登录与登录态探针
+│  ├─ events.py         Event dataclass（唯一跨线程契约）
+│  ├─ platform/         平台适配器注册表
+│  │  └─ adapters/      legacy / wisdom / fusion / hike / ai_smart
+│  ├─ playback/         播放状态机、进度对齐、干扰处理
+│  └─ diagnose/         诊断包、DOM 快照与 fixture 录制
+├─ spec/                选择器 / 时序 / 状态机等知识抽取
+├─ tests/               单测与 fixture
+├─ resources/           icons、qss/{light,dark}
+├─ tools/               构建、打包、开发运行脚本
+├─ pyproject.toml       依赖与工程配置
+├─ uv.lock              锁定的依赖版本
+└─ README.md / LICENSE
+```
+
+> 当前为 v0.1 骨架：只跑通一个空 FluentWindow，业务逻辑尚未实现。
+
+## 环境准备
+
+需要 Windows 10 21H2+ / 11 x64、CPython 3.12、[uv](https://docs.astral.sh/uv/)。
+
+```powershell
+# 依赖安装（默认走清华镜像，见 pyproject.toml 的 [[tool.uv.index]]）
+uv sync
+
+# 若在别处 pip 安装，同样建议设置镜像
+$env:PIP_INDEX_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
+```
+
+## 如何运行
+
+```powershell
+uv run python -m app.main
+```
+
+无显示环境下自检（CI / 无头验证）：
+
+```powershell
+$env:QT_QPA_PLATFORM = "offscreen"
+uv run python -c "from PySide6.QtWidgets import QApplication; from qfluentwidgets import FluentWindow; import sys; app=QApplication(sys.argv); w=FluentWindow(); print('window-ok')"
+```
+
+## 许可
+
+本项目整体以 **GNU General Public License v3.0**（GPL-3.0-or-later）发布。
+原因是界面组件库 PySide6-Fluent-Widgets 采用 GPLv3。
+
+- 许可全文：见 [`LICENSE`](LICENSE)；若该文件缺失或有 `LICENSE-TODO.md`，请以其说明为准补齐。
+- 第三方组件与许可（PySide6 / Frameless 的 LGPLv3 可替换声明、Playwright、Pillow、httpx 等）：`THIRD-PARTY-NOTICES.md`（待补）。
+- 分发二进制时必须同时提供对应源码与构建方式（`pyproject.toml` + `uv.lock`）。
+
+## 免责声明
+
+1. 本项目仅供**个人学习研究**与自动化技术实践，不得用于任何商业用途或违反平台服务条款的场景。
+2. 使用本项目可能违反课程平台的使用协议，导致**账号被限制、课程成绩异常**等后果，**风险自负**，作者不承担任何责任。
+3. 请勿将本项目用于代替本人学习、考试作弊或任何学术不端行为。
+4. 请在体验或测试完成后 **24 小时内**删除本项目及其产生的所有数据（`userdata/`、`logs/` 等）。
+5. 本项目不提供任何预编译成品分发，亦不附带任何题库或考试答案。
