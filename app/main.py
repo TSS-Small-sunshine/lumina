@@ -1,13 +1,12 @@
-"""拾光 Lumina 入口：启动 QApplication 与空的 FluentWindow。"""
+"""拾光 Lumina 入口：启动 QApplication 与主窗口。"""
 
 from __future__ import annotations
 
 import sys
 
 from PySide6.QtWidgets import QApplication
-from qfluentwidgets import FluentWindow
 
-APP_TITLE = "拾光 Lumina"
+from app.main_window import APP_TITLE, MainWindow
 
 
 def main() -> int:
@@ -15,9 +14,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
 
-    window = FluentWindow()
-    window.setWindowTitle(APP_TITLE)
-    window.resize(1080, 720)
+    window = MainWindow()
     window.show()
 
     return app.exec()

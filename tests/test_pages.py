@@ -1,0 +1,383 @@
+"""离屏 UI 冒烟：主窗口五页导航、页面标题、关键控件与主题契约。
+
+全部在 ``QT_QPA_PLATFORM=offscreen`` 下跑，不弹真窗口；顺带把五页按成
+``_诊断/ui-smoke*.png``，方便人工核对版式（截图是交付物之一）。
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtGui import QFont, QFontDatabase, QShortcut
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QProgressBar, QPushButton, QWidget
+from qfluentwidgets import Slider, SwitchButton
+from qfluentwidgets.components.navigation.navigation_widget import NavigationTreeWidget
+
+from app.components import LogPanel, ProgressRing, StatusBadge
+from app.main_window import MainWindow
+from app.pages import AboutPage, CoursesPage, LibraryPage, RunPage, SettingsPage
+from app.theme import is_dark
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCREENSHOT_DIR = REPO_ROOT / "_诊断"
+
+#: offscreen 平台没有字体目录（Qt 6 不再自带字体），不手动注册的话截图全是方块
+UI_FONTS = (
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/msyhbd.ttc",
+    "C:/Windows/Fonts/segoeui.ttf",
+    "C:/Windows/Fonts/consola.ttf",
+    "C:/Windows/Fonts/CascadiaCode.ttf",
+    "C:/Windows/Fonts/SegoeIcons.ttf",
+)
+
+#: 五页与导航标题（需求 F1 的顺序）
+EXPECTED_TITLES: dict[type, str] = {
+    RunPage: "运行",
+    CoursesPage: "课程",
+    LibraryPage: "资料",
+    SettingsPage: "设置",
+    AboutPage: "关于",
+}
+
+#: 五页的 objectName（FluentWindow 的导航路由键）
+EXPECTED_NAMES = ["RunPage", "CoursesPage", "LibraryPage", "SettingsPage", "AboutPage"]
+
+_fonts_ready = False
+
+
+def _prepare_fonts() -> None:
+    """离屏渲染前注册系统字体（幂等）。"""
+    global _fonts_ready
+    if _fonts_ready:
+        return
+    for path in UI_FONTS:
+        if Path(path).exists():
+            QFontDatabase.addApplicationFont(path)
+    app = QApplication.instance()
+    if app is not None:
+        app.setFont(QFont("Microsoft YaHei UI", 9))
+    _fonts_ready = True
+
+
+@pytest.fixture(scope="module")
+def window(qapp: QApplication) -> MainWindow:
+    """整个模块共用一个主窗口（深色主题，离屏显示）。
+
+    刻意用 module 作用域：``apply_theme`` 每次都会重设应用级样式表，Qt 会把已有
+    控件全部重新 polish 一遍——每造一个新窗口都要多花 0.4s 且线性变慢，17 个用例
+    各造一个就要 70s。共用一个窗口只付一次代价，用例里只读断言，改动状态自己还原。
+    """
+    _prepare_fonts()
+    win = MainWindow(dark=True)
+    win.resize(1180, 860)
+    win.show()
+    qapp.processEvents()
+    yield win
+    win.close()
+    win.deleteLater()
+    qapp.processEvents()
+
+
+# ---------- 导航与页面骨架 ----------
+
+
+def test_main_window_has_five_pages(window: MainWindow) -> None:
+    """需求 F1：五页导航，顺序固定。"""
+    assert len(window.pages) == 5
+    assert [type(page) for page in window.pages] == [
+        RunPage,
+        CoursesPage,
+        LibraryPage,
+        SettingsPage,
+        AboutPage,
+    ]
+    assert [page.objectName() for page in window.pages] == EXPECTED_NAMES
+    assert len({page.objectName() for page in window.pages}) == 5
+    assert window.stackedWidget.count() >= 5
+
+
+def test_every_page_switches(window: MainWindow, qapp: QApplication) -> None:
+    """五页都能切到，且切换后 stackedWidget 的当前页正确。"""
+    for index, page in enumerate(window.pages):
+        assert window.switch_to(index) is page
+        qapp.processEvents()
+        assert window.stackedWidget.currentWidget() is page
+    assert window.switch_to(window.about_page) is window.about_page
+
+
+def test_switch_to_updates_navigation_selection(window: MainWindow, qapp: QApplication) -> None:
+    """切页时侧栏选中态跟着走（导航指示条动画已关，选中态立即生效）。"""
+    items = window.navigationInterface.findChildren(NavigationTreeWidget)
+    assert len(items) == 5
+    for page in window.pages:
+        window.switch_to(page)
+        qapp.processEvents()
+        selected = [item.text() for item in items if item.isSelected]
+        assert selected == [EXPECTED_TITLES[type(page)]]
+    window.switch_to(0)
+
+
+def test_every_page_has_contract_root_and_titles(window: MainWindow) -> None:
+    """主题契约：#PageRoot 根容器 + #PageTitle / #PageSubtitle 页头。"""
+    for page in window.pages:
+        assert page.findChild(QFrame, "PageRoot") is not None
+        title = page.findChild(QLabel, "PageTitle")
+        assert title is not None
+        assert title.text() == EXPECTED_TITLES[type(page)]
+        assert page.findChild(QLabel, "PageSubtitle") is not None
+
+
+def test_ctrl_j_shortcut_is_installed(window: MainWindow) -> None:
+    """Ctrl+J 主题快捷键没被页面装配弄丢。"""
+    keys = {shortcut.key().toString() for shortcut in window.findChildren(QShortcut)}
+    assert "Ctrl+J" in keys
+
+
+# ---------- 运行页 ----------
+
+
+def test_run_page_controls(window: MainWindow) -> None:
+    """当前运行卡 + 进度环 / 两条进度 / 三项统计 / 三个按钮。"""
+    page = window.run_page
+    assert page.findChild(QFrame, "HeroCard") is not None
+
+    ring = page.findChild(ProgressRing)
+    assert ring is not None
+    assert ring.value() == 61
+
+    bars = page.findChildren(QProgressBar, "Progress")
+    assert len(bars) >= 2
+    assert {bar.value() for bar in bars} >= {68, 61}
+
+    texts = {label.text() for label in page.findChildren(QLabel)}
+    assert "今日已学" in texts
+    assert "待学课时" in texts
+    assert "本次运行" in texts
+
+    primary = {button.text() for button in page.findChildren(QPushButton, "PrimaryButton")}
+    secondary = {button.text() for button in page.findChildren(QPushButton, "SecondaryButton")}
+    assert "暂停" in primary
+    assert {"停止", "跳过本节"} <= secondary
+
+    pill = page.findChild(QLabel, "StatusPill")
+    assert pill is not None
+    assert pill.property("state") == "running"
+    assert "运行中" in pill.text()
+
+
+def test_run_page_log_panel_and_recent_runs(window: MainWindow) -> None:
+    """日志面板逐行着色（#LogLevel 动态属性 level）+ 最近运行表。"""
+    page = window.run_page
+    assert page.findChild(QFrame, "LogPanel") is page.log_panel
+    assert len(page.log_panel.entries()) == 11
+
+    levels = page.findChildren(QLabel, "LogLevel")
+    assert len(levels) == 11
+    assert {label.property("level") for label in levels} == {"info", "ok", "warn"}
+    assert all(label.text() in {"INFO", "OK", "WARN", "ERROR"} for label in levels)
+    assert len(page.findChildren(QLabel, "LogTime")) == 11
+    assert len(page.findChildren(QLabel, "LogMessage")) == 11
+
+    recent_texts = {label.text() for label in page.findChildren(QLabel)}
+    assert "最近运行" in recent_texts
+    assert "中国饮食文化" in recent_texts
+    assert "人工智能与信息社会" in recent_texts
+
+
+# ---------- 课程页 ----------
+
+
+def test_courses_page_cards(window: MainWindow) -> None:
+    """汇总条 + 三张课程卡 + 虚线添加卡。"""
+    page = window.courses_page
+    assert len(page.course_cards) == 3
+    assert page.findChild(QFrame, "AddCard") is not None
+    assert len(page.summary_chips) == 4
+
+    bars = page.findChildren(QProgressBar, "Progress")
+    assert len(bars) == 3
+    assert {bar.value() for bar in bars} == {61, 100, 17}
+
+    states = {badge.property("state") for badge in page.findChildren(QLabel, "Badge")}
+    assert {"running", "ok", "info"} <= states
+
+    texts = {label.text() for label in page.findChildren(QLabel)}
+    assert "添加课程链接" in texts
+    assert any(text.startswith("19 / 31 节") for text in texts)
+
+    primary = {button.text() for button in page.findChildren(QPushButton, "PrimaryButton")}
+    assert {"全部开始", "开始"} <= primary
+
+
+# ---------- 资料页 ----------
+
+
+def test_library_page_placeholders(window: MainWindow) -> None:
+    """空状态 + 按课程分组占位 + RAG 问答占位（都不实现功能）。"""
+    page = window.library_page
+    texts = {label.text() for label in page.findChildren(QLabel)}
+    assert "还没有资料" in texts
+    assert any("RAG" in text for text in texts)
+    assert any("PDF" in text for text in texts)
+
+    uploads = [
+        button
+        for button in page.findChildren(QPushButton, "PrimaryButton")
+        if button.text() == "上传资料"
+    ]
+    assert uploads
+
+    inputs = page.findChildren(QWidget, "FormInput")
+    assert inputs
+    assert all(not widget.isEnabled() for widget in inputs)
+
+
+# ---------- 设置页 ----------
+
+
+def test_settings_page_has_six_groups(window: MainWindow) -> None:
+    """分组顺序：浏览器 / 账号与凭证 / 播放 / 调度与通知 / AI / 诊断。"""
+    page = window.settings_page
+    kickers = [label.text() for label in page.findChildren(QLabel, "SectionKicker")]
+    group_titles = ["浏览器", "账号与凭证", "播放", "调度与通知", "AI", "诊断"]
+    # 六组按文档顺序在前；AI 卡里的 chat / embedding 子标题排在「诊断」之前
+    assert kickers[:5] == group_titles[:5]
+    assert group_titles[5] in kickers
+    assert set(group_titles) <= set(kickers)
+    assert {"问答模型 · chat", "向量模型 · embedding"} <= set(kickers)
+
+
+def test_settings_page_controls(window: MainWindow) -> None:
+    """控件按契约用 qfluentwidgets：SwitchButton / ComboBox / Slider / LineEdit。"""
+    page = window.settings_page
+    assert len(page.findChildren(QWidget, "FormCombo")) >= 4
+    assert len(page.findChildren(QWidget, "FormInput")) >= 6
+    assert len(page.findChildren(QWidget, "FormSpin")) >= 2
+    assert len(page.findChildren(SwitchButton)) >= 8
+    assert len(page.findChildren(Slider)) >= 1
+    assert len(page.findChildren(QPushButton, "SecondaryButton")) >= 2
+    assert len(page.findChildren(QPushButton, "DangerButton")) >= 1
+
+    page.speed_slider.setValue(150)
+    assert page.speed_value.text() == "1.5x"
+
+
+def test_ai_group_defaults_to_off(window: MainWindow) -> None:
+    """需求 D07：AI 默认关闭，关闭时 chat / embedding 字段都不可用。"""
+    page = window.settings_page
+    assert page.ai_switch.isChecked() is False
+    assert not page.chat_base_input.isEnabled()
+    assert not page.embedding_model_input.isEnabled()
+    texts = [label.text() for label in page.findChildren(QLabel)]
+    assert any("默认关闭" in text for text in texts)
+
+    page.ai_switch.setChecked(True)
+    assert page.chat_key_input.isEnabled()
+    assert page.embedding_model_input.isEnabled()
+
+    page.ai_switch.setChecked(False)
+    assert not page.chat_key_input.isEnabled()
+
+
+# ---------- 关于页 ----------
+
+
+def test_about_page_license_and_disclaimer(window: MainWindow) -> None:
+    """需求 H4：GPLv3、第三方组件、LGPL 可替换、24 小时声明都要在界面里。"""
+    page = window.about_page
+    assert len(page.notice_lines) == 5
+    joined = "\n".join(label.text() for label in page.findChildren(QLabel))
+    assert "GPL-3.0-or-later" in joined
+    assert "LGPLv3" in joined
+    assert "THIRD-PARTY-NOTICES" in joined
+    assert "Autovisor" in joined
+    assert "24 小时" in joined
+
+    states = {badge.property("state") for badge in page.findChildren(QLabel, "Badge")}
+    assert "ok" in states
+    assert "3.12.10" in joined
+
+
+# ---------- 主题切换 ----------
+
+
+def test_theme_toggle_keeps_pages(window: MainWindow) -> None:
+    """Ctrl+J 走 toggle_theme：换主题、页面都在、设置页开关跟着同步。"""
+    page = window.pages[3]
+    window.switch_to(page)
+
+    window.toggle_theme()
+    assert is_dark() is False
+    assert window.settings_page.theme_switch.isChecked() is False
+
+    window.toggle_theme()
+    assert is_dark() is True
+    assert window.settings_page.theme_switch.isChecked() is True
+
+    assert len(window.pages) == 5
+    assert window.stackedWidget.currentWidget() is page
+
+
+# ---------- 截图与组件级用例 ----------
+
+
+def test_offscreen_screenshot(window: MainWindow, qapp: QApplication) -> None:
+    """离屏截图留档：``_诊断/ui-smoke.png``（运行页）+ 其余四页各一张。
+
+    offscreen 平台没有 DWM，Mica 毛玻璃会退化成纯白块（侧栏选中项、标题栏按钮周围
+    出现白底），所以截图时临时关掉 Mica，拍完再开回来——真实窗口里 Mica 是开的。
+    """
+    SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    # offscreen 平台没有 DWM，Mica 毛玻璃会退化成纯白块（侧栏选中项、标题栏按钮周围）
+    # 所以专门开一个 mica=False 的窗口拍照；真实窗口里 Mica 仍是开的。
+    shot = MainWindow(dark=is_dark(), mica=False)
+    # 比默认窗口高一点，单张图能多露出下面的分组/卡片，方便人工核对
+    shot.resize(1180, 1000)
+    shot.show()
+    qapp.processEvents()
+    names = ("run", "courses", "library", "settings", "about")
+    try:
+        for name, page in zip(names, shot.pages, strict=True):
+            shot.switch_to(page)
+            qapp.processEvents()
+            image = shot.grab()
+            assert not image.isNull()
+            target = SCREENSHOT_DIR / (
+                "ui-smoke.png" if name == "run" else f"ui-smoke-{name}.png"
+            )
+            assert image.save(str(target)), f"截图保存失败：{target}"
+            assert target.stat().st_size > 10_000
+    finally:
+        shot.close()
+        shot.deleteLater()
+        qapp.processEvents()
+
+
+def test_progress_ring_clamps_value(qapp: QApplication) -> None:
+    """进度环越界值夹到 0–100。"""
+    ring = ProgressRing(150)
+    assert ring.value() == 100
+    ring.setValue(-3)
+    assert ring.value() == 0
+
+
+def test_badge_accepts_known_states_only(qapp: QApplication) -> None:
+    """徽章 state 只认主题 QSS 里定义的四态 + info。"""
+    badge = StatusBadge("学习中", state="running")
+    assert badge.property("state") == "running"
+    with pytest.raises(ValueError, match="未知徽章状态"):
+        badge.setState("nope")
+
+
+def test_log_panel_caps_lines(qapp: QApplication) -> None:
+    """日志面板行数有上限，超出后丢最旧的。"""
+    panel = LogPanel(body_height=120, max_lines=3)
+    for index in range(5):
+        panel.append("info", f"line {index}", "10:00:00")
+    assert len(panel.entries()) == 3
+    assert panel.entries()[-1].message == "line 4"
