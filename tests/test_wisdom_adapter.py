@@ -254,6 +254,18 @@ async def wisdom_page():
             await browser.close()
 
 
+async def _hide_static_popups(page) -> None:
+    """fixture 是静态 DOM：真实页面里靠 Vue 点 × 关掉的整屏遮罩，这里直接隐藏。
+
+    真机证据（2026-12-15 第二轮）：不关掉「学前必读 / 课程提醒」遮罩，真实鼠标点击会落在
+    遮罩上（``elementFromPoint`` 返回 ``el-overlay-dialog``），点不到课时。
+    """
+    await page.evaluate(
+        "() => document.querySelectorAll('.el-overlay, .el-overlay-dialog')"
+        ".forEach((el) => { el.style.display = 'none'; })"
+    )
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio(loop_scope="module")
 async def test_catalog_matches_real_fixture(wisdom_page) -> None:
@@ -351,6 +363,7 @@ async def test_activate_and_is_active(wisdom_page) -> None:
     """点击走 DOM click；激活判定只认 ``current`` token（``cur`` 全量，不能用）。"""
     adapter = WisdomAdapter()
     catalog = await adapter.catalog(wisdom_page)
+    await _hide_static_popups(wisdom_page)
     target = catalog.lessons[1]  # 1.1.2，初始不是当前课时
     assert target.lesson_id is not None
     assert await adapter.is_active(wisdom_page, target) is False
@@ -372,6 +385,7 @@ async def test_activate_reports_missing_and_timeout(wisdom_page) -> None:
     """定位不到 → 明确异常；点了但没变 → 限时超时（都有上限，不无限等）。"""
     adapter = WisdomAdapter()
     catalog = await adapter.catalog(wisdom_page)
+    await _hide_static_popups(wisdom_page)
 
     ghost = Lesson(index=999, title="不存在的课时", lesson_id="part999999999", sort_no="99.99")
     with pytest.raises(WisdomLessonNotFoundError, match="找不到课时"):

@@ -19,8 +19,19 @@
    课时 `div.child-info.hasvideo`（可能是节的子节点 `div.child.son`，也可能直接挂在章下，
    如 `1.2`）。`sort_no` 的段数就是层级：`1.2` = 章下直挂课时，`1.1.1` = 节下课时。
 
+2026-12-15 第二轮真机更正（激活链路，务必按这个来）：
+
+5. **不能用 `element.click()`**：DOM 合成点击（`isTrusted=false`）在本页会触发平台的反爬/校验路径——
+   `current` 不会移动，约 3~5s 后主框架被跳到 `https://www.zhihuishu.com/`（目录消失）。
+   这正是 `learn_one --lesson 1.2` 报 5s 激活超时的根因（见 `_诊断/recon-activate*`）。
+6. **必须用真实鼠标事件**：`page.mouse.click(节点中心)`（Playwright 走 CDP Input，`isTrusted=true`）
+   点击后 `current` 在 **0.3s 内**移到目标课时，播放器同时切到该课时视频。
+7. **页面上会有整屏遮罩弹窗**（`学前必读` / `课程提醒`，`.el-overlay.ss2077-custom-modal`，
+   关闭按钮是 `.ss2077-custom-title .icon`）：遮罩会挡住真实鼠标点击，点课时前要先关掉。
+   这些弹窗的关闭状态会被平台记住，用户自己的浏览器里不一定还出现。
+
 M1 范围：只做目录采集 + 定位/激活 + 进度读取；不做播放控制与弹题作答（那是后续里程碑）。
-所有等待都有上限（需求 D3），超时抛异常不静默吞掉（base.CourseAdapter 约定）。
+所有等待都有上限（需求 D3），超时/被阻断都抛异常不静默吞掉（base.CourseAdapter 约定）。
 
 选择器来源：每条常量后面的注释写明 fixture 行号与字符偏移（行内片段可 grep 校验）。
 """
@@ -32,8 +43,9 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, ClassVar, Final, Protocol, runtime_checkable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 from core.events import OverlayKind
 from core.platform.base import (
@@ -48,8 +60,23 @@ from core.platform.base import (
 
 __all__ = [
     "ACTIVATE_POLL_MS",
+    "ACTIVATE_STRATEGIES",
     "ACTIVATE_TIMEOUT_MS",
+    "ActivateOutcome",
     "CATALOG_JS",
+    "CLICK_TIMEOUT_MS",
+    "CURRENT_IDS_JS",
+    "HIT_TEST_JS",
+    "POPUP_CLOSE_ATTEMPTS",
+    "POPUP_CLOSE_SELECTOR",
+    "POPUP_CLOSE_SETTLE_S",
+    "STRATEGY_CLICK_NODE",
+    "STRATEGY_CLICK_SORT",
+    "STRATEGY_CLICK_TITLE",
+    "STRATEGY_DBLCLICK_NODE",
+    "STRATEGY_DOM_CLICK",
+    "STRATEGY_OBSERVE_MS",
+    "WISDOM_COURSE_HOSTS",
     "CATALOG_ROOT",
     "CHAPTER_SELECTOR",
     "CHAPTER_TITLE_SELECTOR",
@@ -69,6 +96,7 @@ __all__ = [
     "PROGRESS_SELECTOR",
     "SORT_SELECTOR",
     "TITLE_SELECTOR",
+    "WisdomActivateBlockedError",
     "WisdomActivateTimeoutError",
     "WisdomAdapter",
     "WisdomCatalog",
@@ -155,9 +183,47 @@ LEVEL_SECTION: Final = 2
 LEVEL_LESSON: Final = 3
 
 #: 交互等待上限（需求 D3：所有等待有上限）。
-#: 目录采集只发一次 evaluate（不 wait/轮询），所以只有「点击课时后等 current 标记」用这两个值。
-ACTIVATE_TIMEOUT_MS: Final = 5_000
+#: ACTIVATE_TIMEOUT_MS 是**整次激活**的总预算（多策略共享，不是每个策略各给一次）。
+ACTIVATE_TIMEOUT_MS: Final = 6_000
 ACTIVATE_POLL_MS: Final = 100
+#: 单个策略点击后的观察上限（毫秒）：真机 current 迁移 <300ms，给 1.5s 足够，
+#: 剩下的预算留给后面的策略（滚+点节点 → 点标题 → 双击 → 点编号退避）。
+STRATEGY_OBSERVE_MS: Final = 1_500
+#: 单次点击（滚动 + 定位 + 鼠标事件）的上限（毫秒）。
+CLICK_TIMEOUT_MS: Final = 2_000
+
+#: 激活点击策略 id（元组顺序即退避顺序：滚动+点节点 → 点标题 → 双击 → 点编号）。
+#: 真机实测：策略 1 就成功（2026-12-15 第二轮，_诊断/recon-activate9）。
+STRATEGY_CLICK_NODE: Final = "click-node"
+STRATEGY_CLICK_TITLE: Final = "click-title"
+STRATEGY_DBLCLICK_NODE: Final = "dblclick-node"
+STRATEGY_CLICK_SORT: Final = "click-sort"
+#: 旧实现（element.click()，DOM 合成点击）。**会触发平台反爬**：current 不动、约 3~5s 后
+#: 主框架被跳到 www.zhihuishu.com。只留给诊断脚本复现问题，生产激活绝不使用。
+STRATEGY_DOM_CLICK: Final = "dom-click"
+ACTIVATE_STRATEGIES: Final = (
+    STRATEGY_CLICK_NODE,
+    STRATEGY_CLICK_TITLE,
+    STRATEGY_DBLCLICK_NODE,
+    STRATEGY_CLICK_SORT,
+)
+
+#: 整屏遮罩弹窗（学前必读 / 课程提醒）的关闭按钮：.el-overlay.ss2077-custom-modal 里
+#: .ss2077-custom-title .icon（真机是右上角 × 图片）。遮罩会挡住真实鼠标点击，
+#: 不关掉就点不到课时（2026-12-15 第二轮真机证据）。
+POPUP_CLOSE_SELECTOR: Final = ".ss2077-custom-modal .ss2077-custom-title .icon"
+#: 关弹窗的最多尝试轮数（每轮点掉一个可见弹窗）。
+POPUP_CLOSE_ATTEMPTS: Final = 4
+#: 点掉一个弹窗后的等待（秒）：等遮罩动画/状态落下去再点下一个。
+POPUP_CLOSE_SETTLE_S: Final = 0.25
+
+#: wisdom 课程页/播放页的域名（激活后用它判断「页面是不是被跳走了」）。
+#: 注意 www.zhihuishu.com 是门户首页，**故意不算**课程域：点课时后跳到那里就是被踢了。
+WISDOM_COURSE_HOSTS: Final = (
+    "studywisdomh5.zhihuishu.com",
+    "wisdom-mooc.zhihuishu.com",
+    "studyvideoh5.zhihuishu.com",
+)
 
 _DURATION_RE: Final = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{1,2})$")
 _SORT_NO_RE: Final = re.compile(r"^\d+(?:\.\d+)*$")
@@ -179,7 +245,33 @@ class WisdomLessonNotFoundError(LookupError):
 
 
 class WisdomActivateTimeoutError(TimeoutError):
-    """点击课时后限时内没等到 current 标记（M1 最小实现，不驱动播放器）。"""
+    """点击课时后限时内没等到目标课时变成 current（多策略退避，预算共享）。"""
+
+
+class WisdomActivateBlockedError(RuntimeError):
+    """激活被挡住：验证码/弹题等需人工处理的干扰层，或点击后页面被跳走。
+
+    与 :class:`WisdomActivateTimeoutError` 的区别：这类失败**再等也不会好**，
+    所以要立刻带明确原因上抛，而不是干等满 5s（需求 D3）。
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"课时激活被阻断：{reason}")
+
+
+# ---------------------------------------------------------------------------
+# 激活结果（CourseAdapter.activate 协议返回 None；wisdom 额外返回这个枚举，
+# 让 learn_one 能区分「本来就是当前课时」和「点击真的把 current 移过去了」）
+# ---------------------------------------------------------------------------
+
+
+class ActivateOutcome(StrEnum):
+    """一次激活的三种结果（需求：不许把 already-active 冒充成 activated）。"""
+
+    ALREADY_ACTIVE = "already-active"
+    ACTIVATED = "activated"
+    NOT_ACTIVATED = "not-activated"
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +420,34 @@ CATALOG_JS: Final = r"""
 }
 """
 
+#: 当前课时标记快照：只读 ``.child-info.current`` 的 id + 编号。
+#: 激活判定按**目标身份**（id / sort_no）比对，而不是「页面上某处有 current」。
+CURRENT_IDS_JS: Final = r"""
+() => Array.from(document.querySelectorAll(".child-info.current")).map((el) => {
+  const sortNode = el.querySelector(":scope > .child-sort > span");
+  return {
+    id: el.getAttribute("id"),
+    sort_no: sortNode ? (sortNode.textContent || "").trim() : null,
+  };
+})
+"""
+
+#: 点击点命中测试：返回该点最上层元素是否落在目标课时节点里。
+#: ``self === false`` 说明有遮罩/弹窗盖住了点击点（真机「学前必读」遮罩就靠它发现）。
+HIT_TEST_JS: Final = r"""
+([x, y, lessonId]) => {
+  const el = document.elementFromPoint(x, y);
+  if (el === null) return {self: false, tag: null, cls: null, node_id: null};
+  const node = el.closest(".child-info");
+  const sameNode = node !== null && (lessonId === null || node.getAttribute("id") === lessonId);
+  return {
+    self: sameNode,
+    tag: el.tagName,
+    cls: String(el.className || "").slice(0, 120),
+    node_id: node === null ? null : node.getAttribute("id"),
+  };
+}
+"""
 
 # ---------------------------------------------------------------------------
 # 目录数据模型与组装（纯函数）
@@ -547,6 +667,76 @@ async def _read_progress_markers(node: Any) -> tuple[str | None, bool]:
     return progress_raw, await finish.count() > 0
 
 
+#: 干扰层扫描上限：本页 12 个常驻隐藏 modal，逐个 is_visible/bounding_box 太贵。
+_OVERLAY_SCAN_LIMIT: Final = 3
+
+
+def _page_url(page: object) -> str:
+    """读页面 URL（异常时返回空串，不打断激活流程）。"""
+    try:
+        return str(getattr(page, "url", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _viewport_size(page: object) -> tuple[int, int] | None:
+    """读页面视口尺寸；读不到返回 ``None``（假页可以没有）。"""
+    try:
+        size = getattr(page, "viewport_size", None)
+    except Exception:
+        return None
+    if not isinstance(size, Mapping):
+        return None
+    width, height = size.get("width"), size.get("height")
+    if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+        return width, height
+    return None
+
+
+def _box_in_viewport(
+    box: Mapping[str, object] | None, viewport: tuple[int, int] | None
+) -> bool:
+    """矩形是否与视口相交。
+
+    真机坑：``#tcaptcha_transform_dy`` 是离屏预加载的易盾容器（y=-1000000，300x153），
+    Playwright 的 ``is_visible()`` 对它返回 True；只按可见性判会误报「有验证码」。
+    """
+    if not isinstance(box, Mapping):
+        return False
+    try:
+        x = float(box["x"])  # type: ignore[arg-type]
+        y = float(box["y"])  # type: ignore[arg-type]
+        width = float(box["width"])  # type: ignore[arg-type]
+        height = float(box["height"])  # type: ignore[arg-type]
+    except (KeyError, TypeError, ValueError):
+        return False
+    if width <= 1.0 or height <= 1.0:
+        return False
+    if viewport is None:
+        return True
+    vw, vh = viewport
+    return x < vw and x + width > 0 and y < vh and y + height > 0
+
+
+def _box_center(box: Mapping[str, object]) -> tuple[float, float]:
+    """矩形中心点（Playwright ``mouse`` 用视口坐标）。"""
+    x = float(box["x"])  # type: ignore[arg-type]
+    y = float(box["y"])  # type: ignore[arg-type]
+    width = float(box["width"])  # type: ignore[arg-type]
+    height = float(box["height"])  # type: ignore[arg-type]
+    return x + width / 2.0, y + height / 2.0
+
+
+def _is_course_url(url: str) -> bool:
+    """URL 是否还在 wisdom 课程域（激活后用来发现「点击被平台踢到门户首页」）。"""
+    lowered = (url or "").lower()
+    return any(host in lowered for host in WISDOM_COURSE_HOSTS)
+
+
+def _describe_overlay(overlay: Overlay) -> str:
+    """阻塞干扰层 → 人话原因（直接进 blocked 异常文案）。"""
+    detail = overlay.detail or overlay.handle
+    return f"页面有需要人工处理的干扰层（{overlay.kind.value}：{detail}）"
 # ---------------------------------------------------------------------------
 # 适配器
 # ---------------------------------------------------------------------------
@@ -615,41 +805,286 @@ class WisdomAdapter(BaseCourseAdapter):
             return locator.nth(lesson.index)
         return None
 
+    async def locate_lesson(self, page: CatalogPage, lesson: Lesson) -> Any | None:
+        """公开的课时节点定位（诊断脚本复用，避免再抄一份选择器逻辑）。"""
+        return await self._locate(page, lesson)
+
     async def activate(
         self,
         page: CatalogPage,
         lesson: Lesson,
         *,
         timeout_ms: int = ACTIVATE_TIMEOUT_MS,
-    ) -> None:
-        """点击课时行（DOM ``element.click()``）并限时等 ``current`` 标记。
+    ) -> ActivateOutcome:
+        """激活目标课时：真实鼠标点击 + 有上限的多策略退避，并回报三种结果。
 
-        M1 只保证「选中课时」这一步：点击用 DOM click，绕开遮罩/懒加载带来的可点性抖动；
-        等不到 ``current`` 就抛 :class:`WisdomActivateTimeoutError`，由状态机分类（不静默）。
+        真机结论（2026-12-15 第二轮，见 ``_诊断/recon-activate9``）：
+
+        * ``element.click()``（DOM 合成点击，``isTrusted=false``）**会触发平台反爬**：
+          ``current`` 不动，约 3~5s 后主框架被跳到 ``https://www.zhihuishu.com/``（目录消失）。
+          这正是旧实现报「5s 内没有出现 current」的根因；
+        * 改成 ``page.mouse.click(节点中心)``（Playwright 走 CDP，``isTrusted=true``）后，
+          ``current`` 在 **0.3s 内**移到目标课时，播放器同时切到该课时视频；
+        * 页面可能有整屏提醒弹窗（学前必读 / 课程提醒）遮住目录，真实鼠标点会被遮罩吃掉，
+          所以点击前先 :meth:`dismiss_known_popups`。
+
+        策略顺序（总预算 ``timeout_ms`` 共享）：滚动+点节点中心 → 点标题 → 双击节点 → 点编号。
+
+        Returns:
+            :class:`ActivateOutcome`：``ALREADY_ACTIVE``（进函数时目标就是 current，**没有点击**）
+            或 ``ACTIVATED``（点击后 current 移到目标）。
+
+        Raises:
+            WisdomLessonNotFoundError: 定位不到目标课时。
+            WisdomActivateBlockedError: 有需人工处理的干扰层，或点击后页面被跳走（不等满预算）。
+            WisdomActivateTimeoutError: 预算内所有策略都没把 current 移到目标。
         """
+        if timeout_ms <= 0:
+            raise ValueError(f"timeout_ms 必须为正数：{timeout_ms}")
         locator = await self._locate(page, lesson)
         if locator is None:
             raise WisdomLessonNotFoundError(
                 f"wisdom 目录里找不到课时：{lesson.title!r}"
                 f"（lesson_id={lesson.lesson_id} sort_no={lesson.sort_no} index={lesson.index}）"
             )
-        await locator.evaluate("element => element.click()")
+        if await self.is_active(page, lesson):
+            return ActivateOutcome.ALREADY_ACTIVE
+        await self.dismiss_known_popups(page, budget_ms=min(CLICK_TIMEOUT_MS, timeout_ms))
+        blocking = await self.blocking_overlay(page)
+        if blocking is not None:
+            raise WisdomActivateBlockedError(_describe_overlay(blocking))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_ms / 1000.0
-        while loop.time() < deadline:
-            if await self.is_active(page, lesson):
-                return
-            await asyncio.sleep(ACTIVATE_POLL_MS / 1000.0)
+        start_url = _page_url(page)
+        failures: list[str] = []
+        for strategy in ACTIVATE_STRATEGIES:
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
+                break
+            target = await self._strategy_locator(locator, strategy)
+            if target is None:
+                failures.append(f"{strategy}: 找不到可点元素")
+                continue
+            click_budget_ms = int(min(CLICK_TIMEOUT_MS, max(remaining, 0.2) * 1000))
+            try:
+                await self._click_target(
+                    page, target, strategy=strategy, lesson=lesson, timeout_ms=click_budget_ms
+                )
+            except WisdomActivateBlockedError:
+                raise
+            except Exception as err:  # noqa: BLE001 - 单策略失败不终止，继续退避
+                failures.append(f"{strategy}: 点击失败 {type(err).__name__}: {err}")
+                continue
+            observe_ms = int(max(min(STRATEGY_OBSERVE_MS, (deadline - loop.time()) * 1000), 0))
+            if await self._observe_activation(page, lesson, observe_ms, start_url):
+                return ActivateOutcome.ACTIVATED
+            failures.append(f"{strategy}: 点击后 {observe_ms}ms 内 current 没到目标")
+        detail = "；".join(failures) if failures else "没有可执行的策略"
         raise WisdomActivateTimeoutError(
-            f"点击课时后 {timeout_ms}ms 内没有出现 {CURRENT_CLASS_TOKEN} 标记：{lesson.title!r}"
+            f"点击课时后 {timeout_ms}ms 内没有把 {CURRENT_CLASS_TOKEN} 标记移到目标课时："
+            f"{lesson.title!r}（已尝试：{detail}）"
         )
 
     async def is_active(self, page: CatalogPage, lesson: Lesson) -> bool:
-        """当前课时判定：只看 ``current`` token（``cur`` 在全部 52 个课时上都有，不能用）。"""
+        """目标课时是否是当前课时：按 **id / sort_no 身份**比对。
+
+        ``cur`` 在 52 个课时上全都有，不能当激活标记；``current`` 也可能出现在章/节节点上。
+        所以这里读「所有带 current 的 ``.child-info`` 的 id + 编号」，只认目标自己的身份；
+        别的课时是 current 时返回 ``False``（防串课）。读不到标记列表时才退回节点 class 判定。
+        """
+        if lesson.lesson_id or lesson.sort_no:
+            markers = await self._current_markers(page)
+            if markers is not None:
+                for marker_id, marker_sort in markers:
+                    if lesson.lesson_id and marker_id == lesson.lesson_id:
+                        return True
+                    if lesson.sort_no and marker_sort == lesson.sort_no:
+                        return True
+                return False
         locator = await self._locate(page, lesson)
         if locator is None:
             return False
         return CURRENT_CLASS_TOKEN in split_class_tokens(await locator.get_attribute("class"))
+
+    async def _current_markers(
+        self, page: CatalogPage
+    ) -> tuple[tuple[str | None, str | None], ...] | None:
+        """读所有 ``.child-info.current`` 的 ``(id, sort_no)``；页面不支持 evaluate 时返回 None。"""
+        try:
+            raw = await page.evaluate(CURRENT_IDS_JS)
+        except Exception:
+            return None
+        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+            return None
+        markers: list[tuple[str | None, str | None]] = []
+        for row in raw:
+            if not isinstance(row, Mapping):
+                continue
+            markers.append((_normalize_lesson_id(row.get("id")), parse_sort_no(row.get("sort_no"))))
+        return tuple(markers)
+
+    async def dismiss_known_popups(
+        self, page: CatalogPage, *, budget_ms: int = CLICK_TIMEOUT_MS
+    ) -> int:
+        """关掉挡在目录上的整屏提醒弹窗（学前必读 / 课程提醒），返回关掉的个数。
+
+        这些弹窗用 ``.el-overlay.ss2077-custom-modal`` 铺满整屏，真实鼠标点课时会先点到遮罩上，
+        所以激活前必须点掉右上角的 ×（``POPUP_CLOSE_SELECTOR``）。关不掉时返回已关数量，
+        由后续点击点命中测试给出明确的 blocked 原因。
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(budget_ms, 0) / 1000.0
+        closed = 0
+        for _ in range(POPUP_CLOSE_ATTEMPTS):
+            if loop.time() >= deadline:
+                break
+            target = await self._first_popup_close(page)
+            if target is None:
+                break
+            try:
+                await self._click_locator(page, target, timeout_ms=CLICK_TIMEOUT_MS)
+            except Exception:  # noqa: BLE001 - 关不掉就停，交给命中测试报 blocked
+                break
+            closed += 1
+            settle = min(POPUP_CLOSE_SETTLE_S, max(deadline - loop.time(), 0.0))
+            if settle > 0:
+                await asyncio.sleep(settle)
+        return closed
+
+    async def _first_popup_close(self, page: CatalogPage) -> Any | None:
+        """找第一个「可见且在视口内」的弹窗关闭按钮。"""
+        locator = page.locator(POPUP_CLOSE_SELECTOR)
+        count = await locator.count()
+        viewport = _viewport_size(page)
+        for index in range(min(count, POPUP_CLOSE_ATTEMPTS * 2)):
+            node = locator.nth(index)
+            if not await node.is_visible():
+                continue
+            if not _box_in_viewport(await node.bounding_box(), viewport):
+                continue
+            return node
+        return None
+
+    async def blocking_overlay(self, page: CatalogPage) -> Overlay | None:
+        """当前是否需要人工处理的阻塞干扰层（验证码 / 课中弹题）；没有返回 None。"""
+        for overlay in await self.overlays(page):
+            if overlay.blocking:
+                return overlay
+        return None
+
+    async def _strategy_locator(self, locator: Any, strategy: str) -> Any | None:
+        """按策略取真正要点的元素：节点本身 / 标题 / 编号。"""
+        if strategy in (STRATEGY_CLICK_NODE, STRATEGY_DBLCLICK_NODE):
+            return locator
+        selector = TITLE_SELECTOR if strategy == STRATEGY_CLICK_TITLE else ".child-sort"
+        child = locator.locator(selector)
+        if await child.count() == 0:
+            return None
+        return child.first
+
+    async def _click_target(
+        self,
+        page: CatalogPage,
+        target: Any,
+        *,
+        strategy: str,
+        lesson: Lesson,
+        timeout_ms: int,
+    ) -> None:
+        """点目标元素：优先真实鼠标事件（``isTrusted=true``），被遮住要明确报 blocked。
+
+        ``element.click()`` 是 DOM 合成事件，真机实测会触发平台反爬（current 不动 + 整页被跳走），
+        所以生产路径只在「页面没有 mouse 能力」的假页上才退化成 locator.click。
+        """
+        await self._scroll_into_view(target, timeout_ms)
+        mouse = getattr(page, "mouse", None)
+        bbox = await target.bounding_box()
+        if mouse is None or bbox is None:
+            # 假页 / 元素没有几何信息：退到 Playwright locator.click（它同样发真实鼠标事件）。
+            await target.click(timeout=timeout_ms)
+            return
+        center = _box_center(bbox)
+        hit = await self._hit_test(page, center, lesson.lesson_id)
+        if hit is not None and not hit.get("self"):
+            # 遮罩挡住（常见：提醒弹窗刚弹出来）→ 先关一次弹窗再复核。
+            await self.dismiss_known_popups(page, budget_ms=CLICK_TIMEOUT_MS)
+            bbox = await target.bounding_box()
+            if bbox is None:
+                raise WisdomActivateBlockedError(f"{strategy}: 课时节点滚出视口，点不到")
+            center = _box_center(bbox)
+            hit = await self._hit_test(page, center, lesson.lesson_id)
+            if hit is not None and not hit.get("self"):
+                tag = str(hit.get("tag") or "")
+                cls = str(hit.get("cls") or "")
+                raise WisdomActivateBlockedError(
+                    f"{strategy}: 点击点被遮挡层挡住（<{tag}> class={cls}）"
+                )
+        if strategy == STRATEGY_DBLCLICK_NODE:
+            await mouse.dblclick(center[0], center[1])
+        else:
+            await mouse.click(center[0], center[1])
+
+    async def _scroll_into_view(self, target: Any, timeout_ms: int) -> None:
+        """把节点滚进视口（滚不动不算错，交给 bounding_box 兜底）。"""
+        scroller = getattr(target, "scroll_into_view_if_needed", None)
+        if scroller is None:
+            return
+        try:
+            await scroller(timeout=timeout_ms)
+        except Exception:  # noqa: BLE001 - 滚动失败只在下一步体现
+            return
+
+    async def _hit_test(
+        self, page: CatalogPage, point: tuple[float, float], lesson_id: str | None
+    ) -> Mapping[str, object] | None:
+        """问浏览器：这个坐标最上层是谁；落在目标课时节点里才算点得到。"""
+        safe_id = _normalize_lesson_id(lesson_id)
+        try:
+            raw = await page.evaluate(HIT_TEST_JS, [point[0], point[1], safe_id])
+        except Exception:  # noqa: BLE001 - 命中测试失败不阻塞点击（Playwright 自己也会校验）
+            return None
+        return raw if isinstance(raw, Mapping) else None
+
+    async def _observe_activation(
+        self,
+        page: CatalogPage,
+        lesson: Lesson,
+        timeout_ms: int,
+        start_url: str,
+    ) -> bool:
+        """点击后限时观察：current 到目标 → True；出现验证/被跳转 → 立刻 blocked。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(timeout_ms, 0) / 1000.0
+        start_is_course = _is_course_url(start_url)
+        checks = 0
+        while True:
+            if await self.is_active(page, lesson):
+                return True
+            if checks % 4 == 0:
+                blocking = await self.blocking_overlay(page)
+                if blocking is not None:
+                    raise WisdomActivateBlockedError(_describe_overlay(blocking))
+                current_url = _page_url(page)
+                if start_is_course and not _is_course_url(current_url):
+                    host = urlsplit(current_url).hostname or "（读不到域名）"
+                    raise WisdomActivateBlockedError(
+                        f"点击后主框架被跳到课程域之外（{host}）：平台拦了这次点击"
+                    )
+            checks += 1
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
+                return False
+            await asyncio.sleep(min(ACTIVATE_POLL_MS / 1000.0, remaining))
+
+    async def _click_locator(self, page: CatalogPage, target: Any, *, timeout_ms: int) -> None:
+        """点一个 locator：有 mouse 就点中心（真实事件），否则用它自己的 click。"""
+        bbox = await target.bounding_box()
+        mouse = getattr(page, "mouse", None)
+        if mouse is None or bbox is None:
+            await target.click(timeout=timeout_ms)
+            return
+        center = _box_center(bbox)
+        await mouse.click(center[0], center[1])
 
     async def progress(
         self, page: CatalogPage, lesson: Lesson | None = None
@@ -676,13 +1111,27 @@ class WisdomAdapter(BaseCourseAdapter):
         )
 
     async def overlays(self, page: CatalogPage) -> tuple[Overlay, ...]:
-        """按**可见性**枚举已知干扰层（常驻隐藏的 modal 不算，避免误报）。"""
+        """按**可见性 + 视口内**枚举已知干扰层（常驻隐藏 / 离屏预加载的不算）。
+
+        真机坑（2026-12-15 第二轮）：``#tcaptcha_transform_dy`` 是离屏预加载的易盾容器
+        （y=-1000000，尺寸 300x153），Playwright ``is_visible()`` 对它是 True——只按可见性判
+        会把每门课都误报成「有验证码」，把激活直接堵死。所以再加一道「矩形与视口相交」。
+        """
         found: list[Overlay] = []
+        viewport = _viewport_size(page)
         for selector, kind, detail, blocking in _OVERLAY_RULES:
             locator = page.locator(selector)
-            if await locator.count() == 0:
+            count = await locator.count()
+            if count == 0:
                 continue
-            if not await locator.first.is_visible():
-                continue
-            found.append(Overlay(kind=kind, handle=selector, detail=detail, blocking=blocking))
+            for index in range(min(count, _OVERLAY_SCAN_LIMIT)):
+                node = locator.nth(index)
+                if not await node.is_visible():
+                    continue
+                if not _box_in_viewport(await node.bounding_box(), viewport):
+                    continue
+                found.append(
+                    Overlay(kind=kind, handle=selector, detail=detail, blocking=blocking)
+                )
+                break
         return tuple(found)

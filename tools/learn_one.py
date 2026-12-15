@@ -21,6 +21,8 @@
 
 * ``--lesson`` 纯数字 = 目录内**扁平序号（0 起）**；含点号 = 平台 ``sort_no``（如 ``1.1.1``）；
 * ``--dry-run`` 只做 ``adapter.activate`` + 轮询 ``adapter.is_active``（上限 15s），不碰播放器；
+  输出会区分 **already-active**（点击前目标就是 current，没有点击）与 **activated**
+  （点击后 current 真的移到目标）——旧版把前者报成「激活成功」是假阳性；
 * ``--rate`` 交给 ``PlaybackConfig`` 夹进 0.5~1.8（需求 C1），超界不报错、只夹取并打印实际值；
 * ``--no-mute`` 只影响播放期是否静音（默认静音，避免打扰）。
 
@@ -57,6 +59,7 @@ from core.auth import (  # noqa: E402
 )
 from core.diagnose.snapshot import redact_url  # noqa: E402
 from core.events import CallbackSink, EventSink, EventUnion  # noqa: E402
+from core.platform.adapters.wisdom import ActivateOutcome  # noqa: E402
 from core.platform.base import Catalog, CourseAdapter, Lesson  # noqa: E402
 from core.platform.registry import (  # noqa: E402
     DEFAULT_ADAPTER_IDS,
@@ -557,18 +560,54 @@ async def _open_course_page(page: object, url: str) -> bool:
     return True
 
 
+def _activation_label(result: object) -> str | None:
+    """识破适配器 ``activate()`` 的返回值：wisdom 返回 :class:`ActivateOutcome`，其余返回 None。"""
+    value = getattr(result, "value", None)
+    if value == ActivateOutcome.ALREADY_ACTIVE.value:
+        return ActivateOutcome.ALREADY_ACTIVE.value
+    if value == ActivateOutcome.ACTIVATED.value:
+        return ActivateOutcome.ACTIVATED.value
+    return None
+
+
 async def _dry_run(
     page: object, adapter: CourseAdapter, lesson: Lesson, wait_s: float = DRY_RUN_WAIT_S
 ) -> int:
-    """只做 activate + 轮询 is_active（上限 ``wait_s`` 秒），不碰播放器。"""
-    _print(f"[5/6] dry-run：只激活课时，不播放（等 current 标记，上限 {wait_s:g}s）")
+    """只做 activate + 轮询 is_active（上限 ``wait_s`` 秒），不碰播放器。
+
+    输出必须区分两种「成功」：
+
+    * **already-active**：点击前目标就是 current —— 没有点击，也就没验证「点击→current 迁移」，
+      旧版把这种情况报成「激活成功」是假阳性（1.1.1 的 0.1s「成功」就是这么来的）；
+    * **activated**：点击后 current 真的移到了目标课时。
+    """
+    _print(f"[5/6] dry-run：只激活课时，不播放（先判是否本来就是当前课时，上限 {wait_s:g}s）")
     started = time.monotonic()
-    activate_error: BaseException | None = None
+    already = False
     try:
-        await adapter.activate(page, lesson)
+        already = await adapter.is_active(page, lesson)
+    except Exception as err:
+        _print(f"  ! 点击前 is_active 读失败（按未激活继续）：{type(err).__name__}: {err}")
+    if already:
+        _print("  [OK] 目标课时在**点击前**就是当前课时（already-active）：本次没有点击，也没有验证点击链路。")
+        _print("       （旧版本把这种情况报成『激活成功』是假阳性；要验证点击链路，请换一个不是当前课时的目标）")
+        return EXIT_OK
+    activate_error: BaseException | None = None
+    label: str | None = None
+    try:
+        label = _activation_label(await adapter.activate(page, lesson))
     except Exception as err:
         activate_error = err
         _print(f"  ! activate 抛异常：{type(err).__name__}: {err}")
+    elapsed = time.monotonic() - started
+    if label == ActivateOutcome.ACTIVATED.value:
+        _print(f"  [OK] 课时已激活（点击后 current 移到目标课时，用时 {elapsed:.1f}s）")
+        _print("  dry-run 到此为止：没碰播放器；确认没问题就去掉 --dry-run 真播。")
+        return EXIT_OK
+    if label == ActivateOutcome.ALREADY_ACTIVE.value:
+        _print("  [OK] 目标课时在点击前就是当前课时（already-active）：没有点击，也没有验证点击链路。")
+        return EXIT_OK
+    # 其它适配器没有返回激活结果（协议是 None）：沿用「轮询 is_active 确认」的老路径。
     deadline = started + max(wait_s, 0.0)
     active = False
     poll_error: BaseException | None = None

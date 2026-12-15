@@ -28,6 +28,7 @@ from core.events import (
     LessonStart,
     parse_event,
 )
+from core.platform.adapters.wisdom import ActivateOutcome
 from core.platform.base import Catalog, Lesson
 from core.playback.lesson_runner import LessonOutcome, LessonStatus, PlaybackConfig
 
@@ -107,10 +108,15 @@ class FakeAdapter:
     exclusive = False
 
     def __init__(
-        self, lessons: tuple[Lesson, ...] | None = None, *, activate_ok: bool = True
+        self,
+        lessons: tuple[Lesson, ...] | None = None,
+        *,
+        activate_ok: bool = True,
+        outcome: object | None = None,
     ) -> None:
         self.lessons = _lessons() if lessons is None else lessons
         self.activate_ok = activate_ok
+        self.outcome = outcome
         self.activations: list[int] = []
         self._active: int | None = None
 
@@ -122,11 +128,14 @@ class FakeAdapter:
             course_id="4e5a",
         )
 
-    async def activate(self, page: object, lesson: Lesson) -> None:
+    async def activate(self, page: object, lesson: Lesson) -> object | None:
         self.activations.append(lesson.index)
         if not self.activate_ok:
             raise RuntimeError("点击课时后没有出现 current 标记")
+        if self.outcome is not None:
+            return self.outcome
         self._active = lesson.index
+        return None
 
     async def is_active(self, page: object, lesson: Lesson) -> bool:
         return self._active == lesson.index
@@ -272,6 +281,55 @@ async def test_dry_run_activates_only(
     assert "课型：wisdom" in out
     assert "课时总数：3" in out
     assert "已激活" in out
+
+
+async def test_dry_run_already_active_is_not_reported_as_activated(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """点击前目标就是 current → 明确报 already-active，且**一次都不点**（假阳性修复）。"""
+    page = FakePage()
+    session = FakeSession(page)
+    adapter = FakeAdapter()
+    adapter._active = 0  # 默认目标（第 1 条待学课时）本来就是当前课时
+    learner = LearnRecorder()
+
+    code = await learn_one.run_learn(
+        _args(tmp_path, "--dry-run"),
+        session_factory=lambda config: session,
+        registry=FakeRegistry(adapter),
+        learner=learner,
+    )
+
+    assert code == learn_one.EXIT_OK
+    assert adapter.activations == []  # 没有点击
+    assert learner.calls == []
+    out = capsys.readouterr().out
+    assert "already-active" in out
+    assert "点击后 current 移到目标课时" not in out
+
+
+async def test_dry_run_activated_reports_click_moved_current(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """适配器回报 ACTIVATED → 输出 must 说清「点击后 current 移到目标」，不冒充 already-active。"""
+    page = FakePage()
+    session = FakeSession(page)
+    adapter = FakeAdapter(outcome=ActivateOutcome.ACTIVATED)
+    learner = LearnRecorder()
+
+    code = await learn_one.run_learn(
+        _args(tmp_path, "--dry-run"),
+        session_factory=lambda config: session,
+        registry=FakeRegistry(adapter),
+        learner=learner,
+    )
+
+    assert code == learn_one.EXIT_OK
+    assert adapter.activations == [0]
+    assert learner.calls == []
+    out = capsys.readouterr().out
+    assert "点击后 current 移到目标课时" in out
+    assert "already-active" not in out
 
 
 async def test_completed_returns_0_and_writes_lesson_done(
