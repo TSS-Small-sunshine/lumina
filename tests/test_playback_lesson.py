@@ -1,0 +1,694 @@
+"""T11 · M1 播放内核（单课时循环）单测：假 page + 假适配器，不启动浏览器、不联网。
+
+覆盖（需求 C1/C2/C4/C5/C6/C8、D3/D4、B10）：
+
+1. 正常完成（平台立即 100）→ COMPLETED，事件 lesson.start + lesson.done；
+2. 播完平台 65%、每次只 +1% → 回退次数 ≤ ``retry_budget`` 后 FAILED_PROGRESS（**证明不再死循环**）；
+3. 播完 65%、回退后涨到 100 → COMPLETED，且 lesson.retry 有记录；
+4. 播放停滞 → play 恢复 2 次仍不动 → FAILED_STALL；
+5. 干扰一直不消失 → human.required，超时 → INTERRUPTED_OVERLAY；干扰消失 → 恢复播放并 COMPLETED；
+6. 激活超时 / 激活抛异常 → FAILED_ACTIVATION；``<video>`` 始终不就绪 → FAILED_PLAYER；
+7. 切课 duration 变了 → 更新基准 + 重新下发播放参数（上游 #193 的坑）；
+8. 所有等待都有上限：虚拟时钟 + 极小超时，整组用例真实耗时 < 2s。
+
+测试设计：**不真的 sleep 数十秒**。``FakeClock`` 是虚拟时钟，``config.sleep`` 被替换成
+「推进虚拟时间 + 通知 FakeVideo 前进」，所以 120s 停滞 / 300s 干扰等待在测试里瞬时完成，
+而生产默认值（stall_s=120 等）保持真实、由 :func:`test_config_defaults_and_rate_clamp` 断言。
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import pytest
+
+from core.events import (
+    FailureReason,
+    HumanRequired,
+    LessonDone,
+    LessonFailed,
+    LessonRetry,
+    MemorySink,
+    OverlayKind,
+)
+from core.platform.base import Lesson, Overlay, PlatformProgress, ProgressSource
+from core.playback.lesson_runner import (
+    LessonOutcome,
+    LessonStatus,
+    PlaybackConfig,
+    learn_lesson,
+)
+from core.playback.video_control import (
+    JS_APPLY_SETTINGS,
+    JS_PLAY,
+    JS_READ_STATE,
+    JS_SEEK,
+)
+
+# =============================================================================
+# 假对象：虚拟时钟 / 假 video / 假 page / 假适配器（全部不碰浏览器）
+# =============================================================================
+
+
+class FakeClock:
+    """虚拟时钟：``sleep`` 只推进虚拟时间，并把每次前进通知给 FakeVideo。
+
+    生产里 ``stall_s=120`` 的判定不会让测试真的等 120 秒——这是「时间逻辑可注入」的关键。
+    """
+
+    def __init__(self) -> None:
+        self._now = 0.0
+        self._tickers: list[Any] = []
+
+    def now(self) -> float:
+        return self._now
+
+    def on_tick(self, ticker: Any) -> None:
+        self._tickers.append(ticker)
+
+    async def sleep(self, delay: float) -> None:
+        step = max(0.0, delay)
+        self._now += step
+        for ticker in self._tickers:
+            ticker(step)
+
+
+class FakeVideo:
+    """假 ``<video>``：按虚拟时钟前进，可编排「卡住 / 播完」。"""
+
+    def __init__(self, *, duration: float = 10.0) -> None:
+        self.duration = duration
+        self.current_time = 0.0
+        self.paused = True
+        self.ended = False
+        self.muted = False
+        self.playback_rate = 1.0
+        self.reached_end = 0
+        self.play_calls = 0
+        self.seek_calls: list[float] = []
+        self.frozen = False
+        self.freeze_after_s: float | None = None
+
+    def tick(self, elapsed: float) -> None:
+        if self.frozen or self.paused or self.ended:
+            return
+        self.current_time = min(self.duration, self.current_time + elapsed)
+        if self.freeze_after_s is not None and self.current_time >= self.freeze_after_s:
+            self.current_time = self.freeze_after_s
+            self.frozen = True
+            self.paused = True
+            return
+        if self.current_time >= self.duration:
+            self.ended = True
+            self.paused = True
+            self.reached_end += 1
+
+    def play(self) -> bool:
+        self.play_calls += 1
+        if self.frozen:
+            return True  # 播放器被卡住：play 无效（模拟缓冲卡死）
+        if self.ended:
+            self.current_time = 0.0
+            self.ended = False
+        self.paused = False
+        return True
+
+    def seek(self, seconds: float) -> None:
+        self.seek_calls.append(seconds)
+        self.current_time = min(max(0.0, seconds), self.duration)
+        self.ended = False
+
+    def snapshot(self) -> dict[str, object]:
+        return {
+            "currentTime": self.current_time,
+            "duration": self.duration,
+            "paused": self.paused,
+            "ended": self.ended,
+            "muted": self.muted,
+            "playbackRate": self.playback_rate,
+            "readyState": 4,
+        }
+
+
+class FakeVideoPage:
+    """假 page：只实现 video_control 需要的 ``evaluate``，按 JS 常量分发。
+
+    按常量分发而不是按字符串前缀猜，是为了证明「测试跑的就是生产那段脚本」。
+    """
+
+    def __init__(self, video: FakeVideo | None) -> None:
+        self.video = video
+        self.settings_calls = 0
+        self.play_requests = 0
+
+    async def evaluate(self, expression: str, arg: Any = None) -> Any:
+        if self.video is None:
+            return None if expression is JS_READ_STATE else False
+        if expression is JS_READ_STATE:
+            return self.video.snapshot()
+        if expression is JS_APPLY_SETTINGS:
+            muted, rate = arg
+            self.settings_calls += 1
+            self.video.muted = bool(muted)
+            self.video.playback_rate = float(rate)
+            return True
+        if expression is JS_PLAY:
+            self.play_requests += 1
+            return self.video.play()
+        if expression is JS_SEEK:
+            self.video.seek(float(arg[0]))
+            return True
+        raise AssertionError(f"假 page 收到未知脚本：{expression[:60]}")
+
+
+class FakeAdapter:
+    """假适配器：脚本控制进度与干扰，不碰页面。"""
+
+    id = "fake"
+    display_name = "假适配器"
+    url_hints: tuple[str, ...] = ()
+    probe_markers: tuple[str, ...] = ()
+    exclusive = False
+
+    def __init__(
+        self,
+        *,
+        progress_fn: Any = None,
+        overlay_fn: Any = None,
+        active: bool = True,
+        activate_error: Exception | None = None,
+    ) -> None:
+        self._progress_fn = progress_fn or (lambda: 0.0)
+        self._overlay_fn = overlay_fn or (lambda: ())
+        self.active = active
+        self.activate_error = activate_error
+        self.activate_calls = 0
+        self.progress_calls = 0
+        self.overlay_calls = 0
+
+    async def catalog(self, page: Any) -> Any:
+        raise NotImplementedError("播放内核单测不需要目录采集")
+
+    async def activate(self, page: Any, lesson: Lesson) -> None:
+        self.activate_calls += 1
+        if self.activate_error is not None:
+            raise self.activate_error
+
+    async def is_active(self, page: Any, lesson: Lesson) -> bool:
+        return self.active
+
+    async def progress(self, page: Any, lesson: Lesson | None = None) -> PlatformProgress:
+        self.progress_calls += 1
+        percent = self._progress_fn()
+        if percent is None:
+            return PlatformProgress()
+        return PlatformProgress(lesson_percent=float(percent), source=ProgressSource.DOM)
+
+    async def overlays(self, page: Any) -> tuple[Overlay, ...]:
+        self.overlay_calls += 1
+        return tuple(self._overlay_fn())
+
+
+LESSON = Lesson(index=0, title="1.1.1 判别式/生成式AI", level=3, duration_s=10.0)
+
+
+def make_config(clock: FakeClock, **overrides: Any) -> PlaybackConfig:
+    """测试用配置：默认把每个超时压到毫秒级（但时钟是虚拟的，真实耗时仍是 0）。"""
+    defaults: dict[str, Any] = {
+        "mute": True,
+        "rate": 1.8,
+        "poll_s": 0.05,
+        "stall_s": 0.5,
+        "confirm_s": 0.1,
+        "overlay_wait_s": 0.3,
+        "activation_timeout_s": 0.2,
+        "video_ready_timeout_s": 0.1,
+        "clock": clock.now,
+        "sleep": clock.sleep,
+    }
+    defaults.update(overrides)
+    return PlaybackConfig(**defaults)
+
+
+async def _play(
+    clock: FakeClock,
+    video: FakeVideo | None,
+    adapter: FakeAdapter,
+    sink: MemorySink,
+    **kwargs: Any,
+) -> LessonOutcome:
+    """跑一次 learn_lesson（默认 LESSON；config 参数走 kwargs）。"""
+    lesson = kwargs.pop("lesson", LESSON)
+    config = make_config(clock, **kwargs)
+    return await learn_lesson(FakeVideoPage(video), adapter, lesson, config, sink)
+
+
+# =============================================================================
+# 1. 正常完成
+# =============================================================================
+
+
+async def test_platform_100_completes_immediately(event_sink: MemorySink) -> None:
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: 100.0)
+
+    outcome = await _play(clock, video, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.COMPLETED
+    assert outcome.ok is True
+    assert outcome.platform_progress == 100.0
+    assert outcome.retries == 0
+    assert outcome.duration_s == 10.0
+    assert event_sink.kinds() == ("lesson.start", "lesson.done")
+    done = event_sink.events[-1]
+    assert isinstance(done, LessonDone)
+    assert done.platform_progress == 100.0 and done.duration_s == 10.0
+    # 静音 + 倍速真的下发到了播放器（需求 C1）
+    assert video.muted is True
+    assert video.playback_rate == pytest.approx(1.8)
+    assert video.play_calls == 1
+
+
+# =============================================================================
+# 2. 65% 死循环：有界重试后放弃（上游最大坑）
+# =============================================================================
+
+
+async def test_65_percent_loop_is_bounded_not_infinite(event_sink: MemorySink) -> None:
+    """播完只记 65%、每次回退只 +1%：回退 1 次后必须停（不再死循环）。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+
+    def progress() -> float:
+        return float(min(100, 65 + max(0, video.reached_end - 1)))
+
+    adapter = FakeAdapter(progress_fn=progress)
+    config = make_config(clock)
+
+    outcome = await _play(clock, video, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.FAILED_PROGRESS
+    assert outcome.retries == 1
+    assert outcome.retries <= config.retry_budget
+    assert outcome.platform_progress == pytest.approx(66.0)
+    # 只回退一次：进度 +1% < 有效进展门槛（5 个百分点），不允许再回退
+    assert len(video.seek_calls) == 1
+    assert video.seek_calls[0] == pytest.approx(4.5)  # 10s * 65% - 2s 余量
+    retries = [event for event in event_sink if isinstance(event, LessonRetry)]
+    assert len(retries) == 1
+    assert retries[0].attempt == 1 and retries[0].budget_left == 2
+    failed = event_sink.events[-1]
+    assert isinstance(failed, LessonFailed)
+    assert failed.reason is FailureReason.PROGRESS_REGRESSED
+    assert "有效进展" in (failed.detail or "")
+
+
+async def test_retry_then_platform_reaches_100(event_sink: MemorySink) -> None:
+    """播完 65%，回退重播后平台补到 100 → COMPLETED，且 lesson.retry 有记录。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+
+    def progress() -> float:
+        return 65.0 if not video.seek_calls else 100.0
+
+    adapter = FakeAdapter(progress_fn=progress)
+    outcome = await _play(clock, video, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.COMPLETED
+    assert outcome.retries == 1
+    kinds = event_sink.kinds()
+    assert kinds == ("lesson.start", "lesson.retry", "lesson.done")
+    retry = next(event for event in event_sink if isinstance(event, LessonRetry))
+    assert retry.attempt == 1
+    assert "回退" in retry.reason
+    assert len(video.seek_calls) == 1
+
+
+# =============================================================================
+# 2b. 视频到末尾后的确认窗口（需求 C8）：复读补到 100 就不再回退
+# =============================================================================
+
+
+async def test_confirm_window_completes_when_platform_catches_up(
+    event_sink: MemorySink,
+) -> None:
+    """视频播完时平台还是 65%，``confirm_s`` 窗口内补到 100 → COMPLETED，不回退。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+
+    def progress() -> float:
+        # 平台上报有延迟：视频真正 ended 之后才补到 100
+        return 100.0 if video.ended else 65.0
+
+    adapter = FakeAdapter(progress_fn=progress)
+    outcome = await _play(clock, video, adapter, event_sink, confirm_s=0.3)
+
+    assert outcome.status is LessonStatus.COMPLETED
+    assert outcome.retries == 0
+    assert video.seek_calls == []
+    assert "lesson.retry" not in event_sink.kinds()
+    assert event_sink.kinds()[-1] == "lesson.done"
+
+
+# =============================================================================
+# 2c. 回退预算的上界：进展一直够但始终不满 100% 时，回退次数卡在 retry_budget
+# =============================================================================
+
+
+async def test_retry_budget_caps_total_retries(event_sink: MemorySink) -> None:
+    """每次回退都有 ≥5 个百分点有效进展，但平台始终不到 100 → 回退次数 = retry_budget。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+
+    def progress() -> float:
+        # 每播完一轮 +7 个百分点：永远够「有效进展」，但永远到不了 100
+        return float(min(99, 65 + 7 * video.reached_end))
+
+    adapter = FakeAdapter(progress_fn=progress)
+    config = make_config(clock, retry_budget=3)
+    outcome = await _play(clock, video, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.FAILED_PROGRESS
+    assert outcome.retries == config.retry_budget
+    assert len(video.seek_calls) == config.retry_budget
+    retries = [event for event in event_sink if isinstance(event, LessonRetry)]
+    assert [event.attempt for event in retries] == [1, 2, 3]
+    assert [event.budget_left for event in retries] == [2, 1, 0]
+
+# =============================================================================
+# 3. 停滞：play 恢复有界，失败有结论
+# =============================================================================
+
+
+async def test_stall_fails_after_bounded_play_recovery(event_sink: MemorySink) -> None:
+    clock = FakeClock()
+    video = FakeVideo(duration=100.0)
+    video.freeze_after_s = 1.0  # 播到 1s 卡住（currentTime 不再动）
+    clock.on_tick(video.tick)
+
+    def progress() -> float:
+        return min(100.0, video.current_time / video.duration * 100.0)
+
+    adapter = FakeAdapter(progress_fn=progress)
+    config = make_config(clock)
+
+    outcome = await _play(clock, video, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.FAILED_STALL
+    assert outcome.retries == 0
+    # 首次 play + 恢复尝试 2 次（有界）
+    assert video.play_calls == 1 + config.recover_attempts
+    # 虚拟时间：播 1s + 停滞 0.5s + 恢复探测 0.2s，远小于任何真实卡死
+    assert outcome.elapsed_s < 10.0
+    failed = event_sink.events[-1]
+    assert isinstance(failed, LessonFailed)
+    assert failed.reason is FailureReason.STALLED
+    assert "currentTime" in (failed.detail or "")
+
+
+# =============================================================================
+# 3b. 进度震荡（39↔40）与零预算：都不允许回退
+# =============================================================================
+
+
+async def test_progress_oscillation_never_retries_twice(event_sink: MemorySink) -> None:
+    """回退后平台进度反而掉回更低（39↔40 震荡）：有效进展为负，立即放弃。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+
+    def progress() -> float:
+        # 第一次播完 40%；回退重播后反而只记 39%
+        return 40.0 if not video.seek_calls else 39.0
+
+    adapter = FakeAdapter(progress_fn=progress)
+    outcome = await _play(clock, video, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.FAILED_PROGRESS
+    assert outcome.retries == 1
+    assert len(video.seek_calls) == 1
+    assert outcome.platform_progress == pytest.approx(39.0)
+    assert isinstance(event_sink.events[-1], LessonFailed)
+
+
+async def test_zero_retry_budget_fails_without_seeking(event_sink: MemorySink) -> None:
+    """``retry_budget=0``：预算注入生效，一次都不回退。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: 65.0)
+
+    outcome = await _play(clock, video, adapter, event_sink, retry_budget=0)
+
+    assert outcome.status is LessonStatus.FAILED_PROGRESS
+    assert outcome.retries == 0
+    assert video.seek_calls == []
+    assert "lesson.retry" not in event_sink.kinds()
+
+
+async def test_unreadable_platform_progress_fails_with_clear_reason(
+    event_sink: MemorySink,
+) -> None:
+    """适配器读不到进度（返回 None）：不抛异常、不回退，给可读原因。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=2.0)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: None)
+
+    outcome = await _play(clock, video, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.FAILED_PROGRESS
+    assert outcome.platform_progress is None
+    assert "读不到平台进度" in outcome.reason
+    assert video.seek_calls == []
+    assert adapter.progress_calls > 0
+
+
+# =============================================================================
+# 4. 干扰：human.required + 有上限等待
+# =============================================================================
+
+CAPTCHA = Overlay(
+    kind=OverlayKind.CAPTCHA,
+    handle=".yidun_popup .yidun_modal",
+    detail="易盾安全验证（turing.captcha.gtimg.com）",
+    blocking=True,
+)
+
+
+async def test_overlay_timeout_interrupts_with_human_required(event_sink: MemorySink) -> None:
+    """干扰一直不消失：发 human.required，等满 overlay_wait_s 后 INTERRUPTED_OVERLAY。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=100.0)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: 12.0, overlay_fn=lambda: (CAPTCHA,))
+
+    outcome = await _play(clock, video, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.INTERRUPTED_OVERLAY
+    kinds = event_sink.kinds()
+    assert kinds[0] == "lesson.start"
+    assert "overlay.detected" in kinds
+    assert "human.required" in kinds
+    assert kinds[-1] == "lesson.failed"
+    human = next(event for event in event_sink if isinstance(event, HumanRequired))
+    assert human.timeout_s == pytest.approx(0.3)
+    assert "captcha" in human.reason
+    assert outcome.elapsed_s == pytest.approx(0.3, abs=0.2)
+    failed = event_sink.events[-1]
+    assert isinstance(failed, LessonFailed)
+    assert failed.reason is FailureReason.HUMAN_TIMEOUT
+
+
+async def test_overlay_clears_then_playback_resumes(event_sink: MemorySink) -> None:
+    """干扰出现后被人处理掉：恢复播放并最终 COMPLETED。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=100.0)
+    clock.on_tick(video.tick)
+
+    def overlays() -> tuple[Overlay, ...]:
+        return (CAPTCHA,) if clock.now() < 0.2 else ()
+
+    adapter = FakeAdapter(progress_fn=lambda: 100.0, overlay_fn=overlays)
+
+    outcome = await _play(clock, video, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.COMPLETED
+    kinds = event_sink.kinds()
+    assert "overlay.detected" in kinds and "human.required" in kinds
+    assert kinds[-1] == "lesson.done"
+    assert video.play_calls >= 2  # 首次播放 + 干扰消失后恢复播放
+
+
+# =============================================================================
+# 5. 进入阶段失败
+# =============================================================================
+
+
+async def test_activation_timeout_fails_activation(event_sink: MemorySink) -> None:
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(active=False, progress_fn=lambda: 0.0)
+
+    outcome = await _play(clock, video, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.FAILED_ACTIVATION
+    assert adapter.activate_calls == 1
+    assert adapter.progress_calls == 0  # 没进播放阶段
+    assert outcome.elapsed_s < 1.0
+    failed = event_sink.events[-1]
+    assert isinstance(failed, LessonFailed)
+    assert failed.reason is FailureReason.ACTIVATE_TIMEOUT
+
+
+async def test_activation_error_is_classified_not_raised(event_sink: MemorySink) -> None:
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(activate_error=RuntimeError("点不中课时节点"))
+
+    outcome = await _play(clock, video, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.FAILED_ACTIVATION
+    assert "点不中课时节点" in outcome.reason
+    assert isinstance(event_sink.events[-1], LessonFailed)
+
+
+async def test_video_never_ready_fails_player(event_sink: MemorySink) -> None:
+    """页面上没有 ``<video>``：限时等待后 FAILED_PLAYER（上游 F3/F8 的显式化）。"""
+    clock = FakeClock()
+    adapter = FakeAdapter(progress_fn=lambda: 0.0)
+
+    outcome = await _play(clock, None, adapter, event_sink)
+
+    assert outcome.status is LessonStatus.FAILED_PLAYER
+    assert adapter.progress_calls == 0
+    assert outcome.elapsed_s < 1.0
+    failed = event_sink.events[-1]
+    assert isinstance(failed, LessonFailed)
+    assert failed.reason is FailureReason.PLAYBACK_ERROR
+
+
+# =============================================================================
+# 6. 切课：duration 变了要复位基准（上游 #193）
+# =============================================================================
+
+
+class SwitchedVideo(FakeVideo):
+    """模拟 SPA 复用播放器：播到 2s 时换源（duration 10 → 5，位置回 0）。"""
+
+    def __init__(self) -> None:
+        super().__init__(duration=10.0)
+        self.switched = False
+
+    def tick(self, elapsed: float) -> None:
+        super().tick(elapsed)
+        if not self.switched and self.current_time >= 2.0:
+            self.switched = True
+            self.duration = 5.0
+            self.current_time = 0.0
+
+
+async def test_duration_change_resets_baseline_and_reapplies_settings(
+    event_sink: MemorySink,
+) -> None:
+    clock = FakeClock()
+    video = SwitchedVideo()
+    clock.on_tick(video.tick)
+    page = FakeVideoPage(video)
+
+    def progress() -> float:
+        return min(100.0, video.current_time / video.duration * 100.0)
+
+    adapter = FakeAdapter(progress_fn=progress)
+    outcome = await learn_lesson(page, adapter, LESSON, make_config(clock), event_sink)
+
+    assert video.switched is True
+    assert outcome.status is LessonStatus.COMPLETED
+    assert outcome.duration_s == 5.0  # 用的是新 duration，不是切课前的 10s
+    assert page.settings_calls == 2  # 首次 + duration 变化后重新下发静音/倍速
+
+
+# =============================================================================
+# 7. 配置：生产默认值真实、倍速夹紧、非法值拒绝
+# =============================================================================
+
+
+def test_config_defaults_and_rate_clamp() -> None:
+    config = PlaybackConfig()
+    assert config.mute is True
+    assert config.rate == 1.8
+    assert (config.stall_s, config.poll_s, config.confirm_s) == (120.0, 0.5, 5.0)
+    assert config.retry_budget == 3
+    assert config.progress_gain_threshold == 5.0
+    assert config.overlay_wait_s == 300.0
+    assert config.activation_timeout_s == 15.0
+    assert config.seek_back_margin_s == 2.0
+    assert PlaybackConfig(rate=9.0).rate == 1.8
+    assert PlaybackConfig(rate=0.1).rate == 0.5
+    with pytest.raises(ValueError):
+        PlaybackConfig(poll_s=0)
+    with pytest.raises(ValueError):
+        PlaybackConfig(retry_budget=-1)
+    with pytest.raises(ValueError):
+        PlaybackConfig(progress_gain_threshold=-1.0)
+
+
+# =============================================================================
+# 8. 所有等待都有上限：整组场景真实耗时 < 2s
+# =============================================================================
+
+
+async def test_every_wait_is_bounded_wall_clock_under_two_seconds() -> None:
+    """把各超时压到 0.05~0.3s + 虚拟时钟：5 个最坏场景合计真实耗时 < 2s。"""
+    started = time.perf_counter()
+    statuses: list[LessonStatus] = []
+
+    # (a) 停滞：上限 stall_s + 恢复探测
+    clock = FakeClock()
+    video = FakeVideo(duration=100.0)
+    video.freeze_after_s = 0.5
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: 1.0)
+    statuses.append((await _play(clock, video, adapter, MemorySink())).status)
+
+    # (b) 干扰：上限 overlay_wait_s
+    clock = FakeClock()
+    video = FakeVideo(duration=100.0)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: 1.0, overlay_fn=lambda: (CAPTCHA,))
+    statuses.append((await _play(clock, video, adapter, MemorySink())).status)
+
+    # (c) 激活：上限 activation_timeout_s
+    clock = FakeClock()
+    adapter = FakeAdapter(active=False)
+    statuses.append((await _play(clock, FakeVideo(), adapter, MemorySink())).status)
+
+    # (d) 播放器就绪：上限 video_ready_timeout_s
+    clock = FakeClock()
+    adapter = FakeAdapter(progress_fn=lambda: 0.0)
+    statuses.append((await _play(clock, None, adapter, MemorySink())).status)
+
+    # (e) 播完但进度上不去：上限 confirm_s + 回退预算
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: 65.0)
+    statuses.append((await _play(clock, video, adapter, MemorySink())).status)
+
+    assert statuses == [
+        LessonStatus.FAILED_STALL,
+        LessonStatus.INTERRUPTED_OVERLAY,
+        LessonStatus.FAILED_ACTIVATION,
+        LessonStatus.FAILED_PLAYER,
+        LessonStatus.FAILED_PROGRESS,
+    ]
+    assert time.perf_counter() - started < 2.0
