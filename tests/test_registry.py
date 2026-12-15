@@ -10,7 +10,6 @@ from core.platform.adapters import (
     FusionAdapter,
     HikeAdapter,
     LegacyAdapter,
-    WisdomAdapter,
 )
 from core.platform.base import CourseAdapter, DetectionProbe
 from core.platform.registry import (
@@ -168,9 +167,13 @@ def test_priority_orders_matching_candidates() -> None:
     assert registry.detect("https://same.example/x") is high
 
 
-@pytest.mark.parametrize("adapter_cls", [LegacyAdapter, WisdomAdapter, FusionAdapter, HikeAdapter])
+@pytest.mark.parametrize("adapter_cls", [LegacyAdapter, FusionAdapter, HikeAdapter])
 async def test_unimplemented_methods_raise_with_todo(adapter_cls: type) -> None:
-    """T4 只交付契约：方法体必须是明确的 TODO 异常，不允许静默返回。"""
+    """仍为空实现的课型：方法体必须是明确的 TODO 异常，不允许静默返回。
+
+    wisdom 已由 T10 实现（覆盖见 tests/test_wisdom_adapter.py 的真机 fixture 回放），
+    所以从这份「必须抛 NotImplementedError」的名单里移出。
+    """
     adapter = adapter_cls()
     page = FakePage(HUGE_URL)
     with pytest.raises(NotImplementedError, match="T5"):

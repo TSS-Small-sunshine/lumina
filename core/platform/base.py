@@ -56,6 +56,10 @@ class Lesson:
         is_complete: 平台侧「已完成」标记（完成图标 / 进度 100 / 上报成功），三者取或。
         lesson_id: 平台侧课时 id（能读到就带上），用于断点续刷（需求 C10）。
         page_index: 目录中可点击节点的扁平序号，和 ``index`` 不同时说明该课时不可直接点。
+        sort_no: 平台目录编号（如 ``"1.1.1"``，wisdom 实测可直接读）；读不到为 ``None``。
+            层级信息也在这里：``"1.2"`` 是章下直挂课时，``"1.1.1"`` 是节下课时。
+        duration_s: 平台标注的课时时长（秒，``00:10:17`` → 617.0）；读不到为 ``None``。
+            只有视频课时才有该字段，用来给时长上限（C9）与停滞判定（C6）做基线。
     """
 
     index: int
@@ -65,6 +69,8 @@ class Lesson:
     is_complete: bool = False
     lesson_id: str | None = None
     page_index: int | None = None
+    sort_no: str | None = None
+    duration_s: float | None = None
 
     def __post_init__(self) -> None:
         if self.index < 0:
@@ -76,6 +82,9 @@ class Lesson:
         progress = self.platform_progress
         if progress is not None and not 0.0 <= progress <= 100.0:
             raise ValueError(f"lesson.platform_progress 越界：{progress}")
+        duration = self.duration_s
+        if duration is not None and duration < 0:
+            raise ValueError(f"lesson.duration_s 不能为负：{duration}")
 
     @property
     def is_pending(self) -> bool:
