@@ -12,6 +12,12 @@
 * :class:`NavAttempt` —— 每次尝试的 URL、耗时、结论，最终写进 ``catalog.json``
   （用户能看到「第几次、停在哪个页面、为什么不算进入成功」）。
 
+2026-12-15 第二轮真机事故：选中共享课「舌尖上的云南」后连续 3 次点卡片都没有离开
+首页（每次约 15s）——点击可能开新标签页，也可能点错了元素。本模块因此再加一层
+「进课策略」词汇表（:data:`CLICK_STRATEGIES` / :func:`strategy_plan` /
+:func:`describe_strategies`）：探测 CLI 按「点课程名 → 悬停后点继续学习 → 双击封面 →
+直跳 fromUrl 入口」退避，每条策略的结论都进 ``navigation.attempts`` 的 ``strategy`` 字段。
+
 判据来自 ``_方案/spec/auth.md``：登录域是 ``login.`` / ``passport.``；学生首页是
 ``onlineweb.zhihuishu.com``（qiankun 壳，路径 ``/onlinestuh5``）。课程/播放域是
 ``wisdom-mooc`` / ``studywisdomh5`` / ``studyvideoh5`` / ``fusioncourseh5`` / ``hike``，
@@ -20,6 +26,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final
@@ -29,14 +36,25 @@ from core.auth import LOGIN_HOSTS
 from core.diagnose.snapshot import redact_url
 
 __all__ = [
+    "CLICK_STRATEGIES",
     "COURSE_HOSTS",
     "COURSE_HOST_PREFIXES",
     "HOME_HOSTS",
+    "STRATEGY_CLICK_NAME",
+    "STRATEGY_DBLCLICK_COVER",
+    "STRATEGY_GOTO_ENTRY",
+    "STRATEGY_GOTO_URL",
+    "STRATEGY_HOVER_BUTTON",
+    "STRATEGY_LABELS",
     "NavAttempt",
     "NavVerdict",
+    "card_selector",
     "classify_course_nav",
+    "describe_strategies",
+    "describe_strategy",
     "describe_verdict",
     "is_course_url",
+    "strategy_plan",
     "summarize_attempts",
 ]
 
@@ -64,6 +82,30 @@ COURSE_HOST_PREFIXES: Final = (
     "mooc.",
 )
 
+
+#: 「进入课程」的点击策略 id（catalog.json 的 strategy 字段用这些值；顺序即退避顺序）。
+STRATEGY_CLICK_NAME: Final = "click-name"
+STRATEGY_HOVER_BUTTON: Final = "hover-button"
+STRATEGY_DBLCLICK_COVER: Final = "dblclick-cover"
+STRATEGY_GOTO_ENTRY: Final = "goto-entry-url"
+STRATEGY_GOTO_URL: Final = "goto-url"
+
+#: 从首页进入课程的策略清单（由 :func:`strategy_plan` 按卡片能力裁剪）。
+CLICK_STRATEGIES: Final = (
+    STRATEGY_CLICK_NAME,
+    STRATEGY_HOVER_BUTTON,
+    STRATEGY_DBLCLICK_COVER,
+    STRATEGY_GOTO_ENTRY,
+)
+
+#: 策略 id → 人话（CLI 输出 / 失败原因 / catalog.json）。
+STRATEGY_LABELS: Final = {
+    STRATEGY_CLICK_NAME: "点课程名文本（现状）",
+    STRATEGY_HOVER_BUTTON: "悬停课程卡后点「继续学习/进入课程」按钮",
+    STRATEGY_DBLCLICK_COVER: "双击课程封面图",
+    STRATEGY_GOTO_ENTRY: "直接打开卡片里的学习页入口（href 的 fromUrl）",
+    STRATEGY_GOTO_URL: "直连课程页 URL",
+}
 
 class NavVerdict(StrEnum):
     """页面落在哪里的六档结论。"""
@@ -127,19 +169,49 @@ def is_course_url(url: str) -> bool:
     return classify_course_nav(url)[0] is NavVerdict.COURSE
 
 
+def card_selector(index: int) -> str:
+    """课程卡的稳定定位（COURSE_LIST_JS 会给每张卡打 data-lumina-card 标记）。"""
+    return f'[data-lumina-card="{index}"]'
+
+
+def strategy_plan(has_entry_url: bool) -> tuple[str, ...]:
+    """按卡片能力给出本次的点击策略顺序（没有入口链接就不排 goto-entry-url）。"""
+    plan = tuple(item for item in CLICK_STRATEGIES if item != STRATEGY_GOTO_ENTRY)
+    if has_entry_url:
+        plan = (*plan, STRATEGY_GOTO_ENTRY)
+    return plan
+
+
+def describe_strategy(strategy: str) -> str:
+    """把策略 id 翻成人话（未知策略原样返回）。"""
+    return STRATEGY_LABELS.get(strategy, f"未知策略 {strategy}")
+
+
+def describe_strategies(strategies: Sequence[str]) -> str:
+    """把策略清单压成一行（CLI 输出 / 失败原因里给用户看的「尝试了哪些策略」）。"""
+    if not strategies:
+        return "（没有可用策略）"
+    return "；".join(
+        f"{index}. {strategy}（{describe_strategy(strategy)}）"
+        for index, strategy in enumerate(strategies, start=1)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class NavAttempt:
     """一次「进入课程页」尝试的完整证据。
 
     Attributes:
         attempt: 第几次尝试（1 起）。
-        action: 做了什么（``click`` / ``goto-entry-url`` / ``goto-url`` / ``none``）。
+        action: 做了什么（``click`` / ``hover`` / ``dblclick`` / ``goto-entry-url`` / ``goto-url``）。
+        strategy: 用的哪种策略（与 ``CLICK_STRATEGIES`` 对齐；直连模式是 ``goto-url``）。
         url: 尝试结束时的页面 URL（写盘前脱敏）。
         elapsed_ms: 本次耗时（毫秒）。
         verdict: 导航校验结论。
         evidence: 判定依据（人话）。
         held_ms: 进入成功后又观察留住了多久（毫秒）；未成功为 0。
         detail: 附加说明（点击失败原因等）。
+        new_page: 这次尝试有没有弹出新标签页（浏览器双跳转证据）。
     """
 
     attempt: int
@@ -148,8 +220,10 @@ class NavAttempt:
     elapsed_ms: int
     verdict: NavVerdict
     evidence: str
+    strategy: str = ""
     held_ms: int = 0
     detail: str | None = None
+    new_page: bool = False
 
     @property
     def succeeded(self) -> bool:
@@ -161,12 +235,14 @@ class NavAttempt:
         return {
             "attempt": self.attempt,
             "action": self.action,
+            "strategy": self.strategy or self.action,
             "url": redact_url(self.url),
             "elapsed_ms": self.elapsed_ms,
             "verdict": self.verdict.value,
             "evidence": self.evidence,
             "held_ms": self.held_ms,
             "detail": self.detail,
+            "new_page": self.new_page,
         }
 
 
@@ -177,8 +253,9 @@ def summarize_attempts(attempts: list[NavAttempt] | tuple[NavAttempt, ...]) -> s
     lines = []
     for item in attempts:
         where = redact_url(item.url) or "未知地址"
+        label = item.strategy or item.action
         lines.append(
-            f"#{item.attempt} {item.action} → {item.verdict.value}（{item.elapsed_ms}ms）"
+            f"#{item.attempt} {label} → {item.verdict.value}（{item.elapsed_ms}ms）"
             f" @ {where}：{item.evidence}"
         )
     return "；".join(lines)

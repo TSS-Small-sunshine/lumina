@@ -54,6 +54,12 @@ class FakeLocator:
     async def click(self, timeout: int | None = None, **kwargs: Any) -> None:
         await self._target.click_for(self._selector)
 
+    async def dblclick(self, timeout: int | None = None, **kwargs: Any) -> None:
+        await self._target.dblclick_for(self._selector)
+
+    async def hover(self, timeout: int | None = None, **kwargs: Any) -> None:
+        await self._target.hover_for(self._selector)
+
     async def get_attribute(self, name: str, timeout: int | None = None) -> str | None:
         return self._target.attribute_for(self._selector, name)
 
@@ -123,6 +129,7 @@ class FakePage:
         click_url: str | None = None,
         goto_map: dict[str, str] | None = None,
         title: str = "假页面",
+        entry_button_visible: bool = False,
     ) -> None:
         self.url = url
         self.rows = rows or []
@@ -131,6 +138,7 @@ class FakePage:
         self.click_url = click_url
         self.goto_map = goto_map or {}
         self._title = title
+        self.entry_button_visible = entry_button_visible
         self.viewport_size = {"width": 1440, "height": 900}
         self.screenshot_calls: list[str] = []
         self.context = FakeContext([self])
@@ -153,7 +161,12 @@ class FakePage:
     async def evaluate(self, script: str, *args: Any) -> Any:
         if script.strip() == probe_catalog.COURSE_LIST_JS.strip():
             return self.rows
+        if script.strip() == probe_catalog.ENTRY_BUTTON_JS.strip():
+            return self.entry_button_visible
         return "Mozilla/5.0 (FakePage)"
+
+    async def wait_for_load_state(self, state: str, timeout: int | None = None) -> None:
+        return None
 
     def count_for(self, selector: str) -> int:
         return 0
@@ -168,6 +181,12 @@ class FakePage:
         if self.click_url is None:
             raise RuntimeError("这个假页面没有配置点击目标")
         self.url = self.click_url
+
+    async def dblclick_for(self, selector: str) -> None:
+        raise RuntimeError("这个假页面没有配置双击目标")
+
+    async def hover_for(self, selector: str) -> None:
+        raise RuntimeError("这个假页面没有配置 hover 目标")
 
     def locator(self, selector: str) -> FakeLocator:
         return FakeLocator(self, selector)
@@ -208,6 +227,8 @@ def _args(tmp_path: Path, *extra: str) -> Any:
         "300",
         "--nav-wait",
         "200",
+        "--popup-wait",
+        "100",
         "--hold-after-nav",
         "0",
         "--card-wait",
@@ -217,14 +238,16 @@ def _args(tmp_path: Path, *extra: str) -> Any:
     return probe_catalog.build_parser().parse_args(argv)
 
 
-def _course_row(name: str = "舌尖上的云南") -> dict[str, Any]:
+def _course_row(
+    name: str = "舌尖上的云南", *, href: str | None = None, index: int = 0
+) -> dict[str, Any]:
     """首页 courseName 行（与真机 COURSE_LIST_JS 返回结构一致）。"""
     return {
-        "index": 0,
+        "index": index,
         "partition": "共享课",
         "name": name,
         "progress": "100.0%",
-        "href": None,
+        "href": href,
     }
 
 
@@ -445,3 +468,179 @@ async def test_direct_url_success_probes_course_page(
 def test_classify_course_nav_verdicts(url: str, verdict: str) -> None:
     """导航校验结论矩阵（退出码 4 的判据）。"""
     assert probe_catalog.classify_course_nav(url)[0].value == verdict
+
+
+STUDY_WISDOM = (
+    "https://studywisdomh5.zhihuishu.com/study/index"
+    "?recruitAndCourseId=4e5a515941514859454a58585c4159465f"
+)
+ENTRY_HREF = (
+    "//stuonline.zhihuishu.com/stuonline/stuLearnReportNew/index"
+    "?recruitId=428148&courseId=1000144057&fromUrl=" + STUDY_WISDOM
+)
+
+
+def test_strategy_plan_matches_card_capability() -> None:
+    """策略顺序：没有入口链接就只跑 a/b/c，有入口才补 d。"""
+    assert probe_catalog.strategy_plan(False) == (
+        "click-name",
+        "hover-button",
+        "dblclick-cover",
+    )
+    assert probe_catalog.strategy_plan(True)[-1] == "goto-entry-url"
+    assert probe_catalog.card_selector(2) == '[data-lumina-card="2"]'
+    assert probe_catalog.describe_strategy("hover-button").startswith("悬停")
+    # ENTRY_BUTTON_TEXTS 是唯一清单，浏览器脚本里必须逐个出现（防两处漂移）。
+    for text in probe_catalog.ENTRY_BUTTON_TEXTS:
+        assert text in probe_catalog.ENTRY_BUTTON_JS
+
+
+class PopupFakePage(FakePage):
+    """点卡片会开新标签页（真机最可能命中的路径：进课页在新页打开）。"""
+
+    def __init__(self, popup_url: str, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.popup_url = popup_url
+        self.popup_page: FakePage | None = None
+
+    async def click_for(self, selector: str) -> None:
+        if self.popup_page is not None:
+            return
+        popup = FakePage(
+            url=self.popup_url,
+            frames=[FakeFrame(self.popup_url, counts={".child-info.hasvideo": 2})],
+            title="假课程页（新标签页）",
+        )
+        popup.context = self.context
+        self.context.pages.append(popup)
+        self.popup_page = popup
+
+
+class HoverFakePage(FakePage):
+    """hover 卡片后才出现「继续学习」按钮；点按钮后同页跳转。"""
+
+    def __init__(self, course_url: str, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.course_url = course_url
+        self.hovered = False
+
+    async def hover_for(self, selector: str) -> None:
+        self.hovered = True
+
+    async def click_for(self, selector: str) -> None:
+        if selector == probe_catalog.ENTRY_MARK_SELECTOR:
+            self.url = self.course_url
+            return
+        raise RuntimeError("这个假页面的课名/卡片不可点")
+
+    async def evaluate(self, script: str, *args: Any) -> Any:
+        if script.strip() == probe_catalog.ENTRY_BUTTON_JS.strip():
+            return self.hovered
+        return await super().evaluate(script, *args)
+
+
+async def test_click_opens_new_tab_counts_as_entered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """点击开新标签页且新页落在课程域 → 判定进入成功，并以新页继续探测。"""
+    monkeypatch.setattr(probe_catalog, "_PROBE_SETTLE_S", 0.0)
+    page = PopupFakePage(STUDY_WISDOM, url=STUDENT_HOME, rows=[_course_row()])
+    session = FakeSession(page)
+    args = _args(tmp_path, "--enter-by-name", "舌尖上的云南")
+    code = await probe_catalog.run_probe(args, session_factory=lambda config: session)
+    out = tmp_path / "out"
+    assert code == probe_catalog.EXIT_OK == 0
+    catalog = json.loads((out / "catalog.json").read_text(encoding="utf-8"))
+    navigation = catalog["navigation"]
+    assert navigation["entered"] is True
+    first = navigation["attempts"][0]
+    assert first["strategy"] == "click-name"
+    assert first["new_page"] is True
+    assert first["verdict"] == "course"
+    assert catalog["url"].startswith("https://studywisdomh5.zhihuishu.com")
+    assert catalog["detection"]["detected"] == "wisdom"
+    assert (out / "course.html").exists()
+
+
+async def test_hover_reveals_button_then_same_page_navigation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """a 策略点不动 → b 策略 hover 出「继续学习」按钮 → 同页跳转成功。"""
+    monkeypatch.setattr(probe_catalog, "_PROBE_SETTLE_S", 0.0)
+    page = HoverFakePage(
+        WISDOM_COURSE,
+        url=STUDENT_HOME,
+        rows=[_course_row()],
+        frames=[FakeFrame(WISDOM_COURSE, counts={".child-info.hasvideo": 1})],
+    )
+    session = FakeSession(page)
+    args = _args(tmp_path, "--course-index", "0")
+    code = await probe_catalog.run_probe(args, session_factory=lambda config: session)
+    out = tmp_path / "out"
+    assert code == probe_catalog.EXIT_OK == 0
+    catalog = json.loads((out / "catalog.json").read_text(encoding="utf-8"))
+    attempts = catalog["navigation"]["attempts"]
+    assert [item["strategy"] for item in attempts] == ["click-name", "hover-button"]
+    assert attempts[0]["verdict"] != "course"
+    assert attempts[1]["verdict"] == "course"
+    assert attempts[1]["new_page"] is False
+    assert (tmp_path / "out" / "course.html").exists()
+
+
+async def test_entry_url_fallback_when_clicks_do_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """a/b/c 都点不动（无跳转）→ d 用 href 里 fromUrl 的真学习页直跳成功。"""
+    monkeypatch.setattr(probe_catalog, "_PROBE_SETTLE_S", 0.0)
+    page = FakePage(
+        url=STUDENT_HOME,
+        rows=[_course_row(href=ENTRY_HREF)],
+        frames=[FakeFrame(STUDY_WISDOM, counts={".child-info.hasvideo": 1})],
+    )
+    session = FakeSession(page)
+    args = _args(tmp_path, "--enter-by-name", "舌尖上的云南")
+    code = await probe_catalog.run_probe(args, session_factory=lambda config: session)
+    out = tmp_path / "out"
+    assert code == probe_catalog.EXIT_OK == 0
+    catalog = json.loads((out / "catalog.json").read_text(encoding="utf-8"))
+    attempts = catalog["navigation"]["attempts"]
+    assert [item["strategy"] for item in attempts] == [
+        "click-name",
+        "hover-button",
+        "dblclick-cover",
+        "goto-entry-url",
+    ]
+    assert attempts[-1]["verdict"] == "course"
+    assert "studywisdomh5" in attempts[-1]["url"]
+    assert attempts[-1]["detail"].startswith("直接打开入口链接")
+
+
+async def test_all_strategies_fail_returns_exit_4_with_checklist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a/b/c 全失败且没有入口链接 → 退出码 4，attempts 带 strategy + 打印策略清单。"""
+    monkeypatch.setattr(probe_catalog, "_PROBE_SETTLE_S", 0.0)
+    page = FakePage(url=STUDENT_HOME, rows=[_course_row()])
+    session = FakeSession(page)
+    args = _args(tmp_path, "--enter-by-name", "舌尖上的云南")
+    code = await probe_catalog.run_probe(args, session_factory=lambda config: session)
+    out = tmp_path / "out"
+    assert code == probe_catalog.EXIT_NAV_FAILED == 4
+    catalog = json.loads((out / "catalog.json").read_text(encoding="utf-8"))
+    navigation = catalog["navigation"]
+    assert navigation["entered"] is False
+    assert [item["strategy"] for item in navigation["attempts"]] == [
+        "click-name",
+        "hover-button",
+        "dblclick-cover",
+    ]
+    assert navigation["strategy_order"] == [
+        "click-name",
+        "hover-button",
+        "dblclick-cover",
+        "goto-entry-url",
+    ]
+    assert "已尝试策略" in navigation["reason"]
+    printed = capsys.readouterr().out
+    assert "进课策略清单" in printed
+    assert (out / "last-attempt.html").exists()

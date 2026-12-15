@@ -25,6 +25,10 @@
 ``COURSE_LIST_JS`` 是同一套选择的浏览器版（真机主路径）：它会顺手给每张卡片打上
 ``data-lumina-card`` 属性，Python 侧可以直接点 ``[data-lumina-card="i"]``，
 不依赖 nth-child 之类的脆弱定位。
+
+``ENTRY_BUTTON_JS`` 是「hover 后找进课按钮」的浏览器脚本：真机首页 DOM 里没有
+「继续学习/进入课程」（只在 hover 后由前端渲染），所以先 hover 卡片，再让脚本在
+卡片/整页里按文案找可见按钮并打 ``data-lumina-entry`` 标记，Python 侧点该标记。
 """
 
 from __future__ import annotations
@@ -43,6 +47,9 @@ __all__ = [
     "CARD_CLASS",
     "COURSE_LIST_JS",
     "COURSE_NAME_CLASS",
+    "ENTRY_BUTTON_JS",
+    "ENTRY_BUTTON_TEXTS",
+    "ENTRY_MARK_SELECTOR",
     "DEFAULT_PARTITION",
     "PARTITION_IDS",
     "PROGRESS_CLASS",
@@ -161,6 +168,58 @@ COURSE_LIST_JS: Final = """
   return rows;
 }
 """
+
+
+#: hover 卡片后可能出现的「进入课程」按钮文案（真机 2026-12-15 首页 DOM 里没有，
+#: 只在 hover 后才由前端渲染；``ENTRY_BUTTON_JS`` 按这个清单找按钮）。
+ENTRY_BUTTON_TEXTS: Final = ("继续学习", "进入课程", "去学习", "开始学习")
+
+#: hover 课程卡后，在卡片/整页里找「继续学习」类按钮并打 ``data-lumina-entry`` 标记。
+#: 返回 ``True`` 表示找到（Python 侧随后点 ``[data-lumina-entry]``）；按钮常由前端在
+#: hover 后才渲染，所以必须先 hover 再调用（真机 2026-12-15 首页 DOM 里没有这段文案）。
+ENTRY_BUTTON_JS: Final = """
+(cardIndex) => {
+  const texts = ["继续学习", "进入课程", "去学习", "开始学习"];
+  const clean = (value) => (value || "").replace(/\\s+/g, "");
+  const card = document.querySelector('[data-lumina-card="' + cardIndex + '"]');
+  const roots = [];
+  if (card) {
+    roots.push(card);
+    if (card.parentElement) roots.push(card.parentElement);
+  }
+  if (document.body) roots.push(document.body);
+  const isVisible = (node) => {
+    const rect = node.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) return false;
+    const style = window.getComputedStyle(node);
+    return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
+  };
+  document.querySelectorAll("[data-lumina-entry]").forEach((node) => {
+    node.removeAttribute("data-lumina-entry");
+  });
+  const belongsToCard = (node) => {
+    const owner = node.closest("[data-lumina-card]");
+    return !owner || owner.getAttribute("data-lumina-card") === String(cardIndex);
+  };
+  for (const root of roots) {
+    const nodes = Array.from(root.querySelectorAll("button, a, div, span, p, li"));
+    for (const node of nodes) {
+      const text = clean(node.textContent);
+      if (!texts.includes(text)) continue;
+      if (!isVisible(node)) continue;
+      if (!belongsToCard(node)) continue;
+      const nested = Array.from(node.querySelectorAll("*")).some((child) => clean(child.textContent) === text);
+      if (nested) continue;
+      node.setAttribute("data-lumina-entry", "1");
+      return true;
+    }
+  }
+  return false;
+}
+"""
+
+#: ``ENTRY_BUTTON_JS`` 给「继续学习」按钮打的标记（Python 侧用这个选择器点它）。
+ENTRY_MARK_SELECTOR: Final = "[data-lumina-entry]"
 
 
 @dataclass(frozen=True, slots=True)

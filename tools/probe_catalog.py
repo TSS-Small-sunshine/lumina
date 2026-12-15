@@ -11,7 +11,20 @@
     # 直连课程页（保留旧行为；仍做导航校验，被弹回首页/登录页会以退出码 4 结束）
     uv run python tools/probe_catalog.py --url "<课程页 URL>"
 
-v2 相比 v1 修的三件事（2026-12-15 真机事故）：
+v3 修的两件事（2026-12-15 第二轮真机证据 ``_诊断/probe-20261215-215302``）：
+选中共享课「舌尖上的云南」后连点 3 次都没离开首页（每次约 15s）——点击可能在新
+标签页打开播放页，也可能落点不是可点区域。这一版：
+
+1. **双跳转监听**：点击后同时看同页 URL 与 ``context.pages`` 新增页（新页先等
+   ``domcontentloaded``），任一页落进课程域都算进入成功，并把那个 page 作为后续
+   探测的 target（``navigation.attempts[].new_page`` 记录是否走了新标签页）；
+2. **点击策略退避**：点课程名 → hover 卡片点「继续学习/进入课程」按钮 → 双击封面 →
+   直跳 href 的 ``fromUrl`` 入口；每次尝试的 ``strategy`` / URL / 耗时 / 结论都进
+   ``navigation.attempts``，全部失败退出码 4 并打印策略清单。
+
+另：新增 ``--popup-wait`` 可调「等新标签页」的毫秒数（默认 3000）。
+
+v2 相比 v1 修的三件事（2026-12-15 第一轮真机事故）：
 
 1. **导航校验**：点击/跳转后必须验证 ``page.url`` 的 host 在课程/播放域；
    不是首页、不是登录域。不满足就重试（最多 3 次尝试），每次 URL/耗时/结论
@@ -80,6 +93,9 @@ from core.diagnose.catalog_spec import (  # noqa: E402
 )
 from core.diagnose.course_list import (  # noqa: E402
     COURSE_LIST_JS,
+    ENTRY_BUTTON_JS,
+    ENTRY_BUTTON_TEXTS,
+    ENTRY_MARK_SELECTOR,
     PARTITION_IDS,
     CourseCard,
     CourseList,
@@ -90,9 +106,19 @@ from core.diagnose.course_list import (  # noqa: E402
     select_course,
 )
 from core.diagnose.course_nav import (  # noqa: E402
+    CLICK_STRATEGIES,
+    STRATEGY_CLICK_NAME,
+    STRATEGY_DBLCLICK_COVER,
+    STRATEGY_GOTO_ENTRY,
+    STRATEGY_GOTO_URL,
+    STRATEGY_HOVER_BUTTON,
     NavAttempt,
     NavVerdict,
+    card_selector,
     classify_course_nav,
+    describe_strategies,
+    describe_strategy,
+    strategy_plan,
     summarize_attempts,
 )
 from core.diagnose.course_probe import (  # noqa: E402
@@ -152,6 +178,13 @@ DEFAULT_NAV_WAIT_MS: Final = 15_000
 NAV_ATTEMPTS: Final = 3
 #: 两次尝试之间的退避（秒）。
 NAV_RETRY_BACKOFF_S: Final = 0.5
+#: 一次 run 里导航尝试总上限（含探测中被弹回后的重进，防止无限重试）。
+NAV_MAX_ATTEMPTS: Final = 12
+#: 点击后等新标签页出现的上限（毫秒）：智慧树「进课」常开新标签页（window.open 同步触发，
+#: 通常 1s 内就出现；这里留 3s 余量，没等到就交给同页导航校验继续轮询）。
+DEFAULT_POPUP_WAIT_MS: Final = 3_000
+#: hover 课程卡后等前端渲染出「继续学习」按钮的时间（秒）。
+HOVER_SETTLE_S: Final = 0.4
 #: 单击卡片的单次超时（毫秒）。
 CLICK_TIMEOUT_MS: Final = 5_000
 #: 打开课程页/首页的导航上限（毫秒）。
@@ -222,8 +255,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python tools/probe_catalog.py",
         description=(
-            "课程页探测 v2：从学生端首页按课程名/序号进入（或直连 URL）→ 导航校验 → "
-            "iframe 遍历探测 5 类课型 → 写 catalog.json / 两份快照 / DOM 候选。"
+            "课程页探测 v3：从学生端首页进入（点课程名/hover 按钮/双击封面/入口直跳，同步监听新标签页）"
+            "或直连 URL → 导航校验 → iframe 遍历探测 5 类课型 → 写 catalog.json / 两份快照 / DOM 候选。"
         ),
         epilog=(
             "退出码：0=成功；1=其它错误；2=需要登录但等待超时；3=已进课程页但课型未命中；"
@@ -312,6 +345,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="点击/跳转后等课程页 URL 的上限毫秒数（默认 15000）",
     )
     parser.add_argument(
+        "--popup-wait",
+        type=int,
+        default=DEFAULT_POPUP_WAIT_MS,
+        metavar="MS",
+        help=(
+            f"点击后等新标签页出现的上限毫秒数（默认 {DEFAULT_POPUP_WAIT_MS}；"
+            "新页落在课程域即算进入成功）"
+        ),
+    )
+    parser.add_argument(
         "--hold-after-nav",
         type=float,
         default=DEFAULT_HOLD_AFTER_NAV_S,
@@ -365,6 +408,8 @@ def _validate_args(args: argparse.Namespace) -> str | None:
         return f"--detect-timeout 必须为正数：{args.detect_timeout}"
     if args.nav_wait <= 0:
         return f"--nav-wait 必须为正数：{args.nav_wait}"
+    if args.popup_wait <= 0:
+        return f"--popup-wait 必须为正数：{args.popup_wait}"
     if args.hold_after_nav < 0:
         return f"--hold-after-nav 不能为负：{args.hold_after_nav}"
     if args.card_wait <= 0:
@@ -554,8 +599,15 @@ def _navigation_doc(entered: bool, reason: str, attempts: Sequence[NavAttempt]) 
     return {
         "entered": entered,
         "reason": reason or None,
-        "attempt_limit": NAV_ATTEMPTS,
+        # 进入模式按策略清单逐条尝试（4 条）；直连模式仍是最多 3 次。
+        "attempt_limit": max(NAV_ATTEMPTS, len(CLICK_STRATEGIES)),
+        "attempts_used": len(items),
         "final_url": redact_url(attempts[-1].url) if attempts else "",
+        "strategy_order": [item for item in CLICK_STRATEGIES],
+        "strategies": [
+            {"strategy": strategy, "label": describe_strategy(strategy)}
+            for strategy in CLICK_STRATEGIES
+        ],
         "attempts": items,
     }
 
@@ -699,28 +751,6 @@ async def _ensure_home(page: object, settle_s: float) -> None:
         await asyncio.sleep(settle_s)
 
 
-async def _click_card(page: object, card: CourseCard) -> tuple[bool, str | None]:
-    """点课程卡（优先带 data-lumina-card 标记的卡片，退化点封面/课名）。"""
-    selectors = [
-        f'[data-lumina-card="{card.index}"]',
-        f'[data-lumina-card="{card.index}"] .dd-in',
-        f'[data-lumina-card="{card.index}"] .courseName',
-    ]
-    detail = ""
-    for selector in selectors:
-        try:
-            await page.locator(selector).first.click(timeout=CLICK_TIMEOUT_MS)  # type: ignore[attr-defined]
-            return True, None
-        except Exception as err:
-            detail = f"{type(err).__name__}: {err}"
-    try:
-        await page.locator(".hoverList dl").nth(card.index).click(timeout=CLICK_TIMEOUT_MS)  # type: ignore[attr-defined]
-        return True, None
-    except Exception as err:
-        detail = f"{detail}；nth 兜底也失败：{type(err).__name__}"
-    return False, f"点击课程卡失败（{detail}）"
-
-
 def _context_pages(page: object) -> list[object]:
     """同一上下文里的其他页面（点卡片可能开新标签页）。"""
     try:
@@ -729,6 +759,210 @@ def _context_pages(page: object) -> list[object]:
         return [other for other in list(pages) if other is not page]
     except Exception:
         return []
+
+
+def _context_pages_all(page: object) -> list[object]:
+    """同一上下文里的所有页面（含自己；拿不到上下文时只剩自己）。"""
+    pages = _context_pages(page)
+    if not any(item is page for item in pages):
+        pages.insert(0, page)
+    return pages
+
+
+def _new_pages_since(page: object, before: set[int]) -> list[object]:
+    """点击后上下文里新增的页面（0 个或多个；按出现顺序）。"""
+    return [
+        item
+        for item in _context_pages_all(page)
+        if item is not page and id(item) not in before
+    ]
+
+
+async def _wait_page_ready(page: object, timeout_ms: int) -> None:
+    """等新标签页到 domcontentloaded（失败只记录，不打断探测）。"""
+    waiter = getattr(page, "wait_for_load_state", None)
+    if not callable(waiter):
+        return
+    try:
+        await waiter("domcontentloaded", timeout=min(max(timeout_ms, 1_000), COURSE_NAV_TIMEOUT_MS))
+    except Exception:
+        return
+
+
+async def _act_and_watch_popup(
+    page: object,
+    action: Callable[[], Any],
+    popup_wait_ms: int,
+) -> tuple[object | None, str | None]:
+    """执行一次点击，并同时监听新标签页；返回 ``(新页面, 失败说明)``。
+
+    点击本身失败 → 立刻返回异常文案（调用方换下一个选择器）；点击成功但没开新标签页 →
+    返回 ``(None, None)``，由同页导航校验兜底。新页面会等 ``domcontentloaded`` 后才交给
+    :func:`_wait_for_course` 做导航校验（智慧树进课常先开 about:blank 再跳课程域）。
+    """
+    before = {id(item) for item in _context_pages_all(page)}
+    started = time.monotonic()
+    try:
+        await action()
+    except Exception as err:
+        return None, f"{type(err).__name__}: {err}"
+    new_pages = _new_pages_since(page, before)
+    if not new_pages and popup_wait_ms > 0:
+        deadline = started + popup_wait_ms / 1000.0
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+            new_pages = _new_pages_since(page, before)
+            if new_pages:
+                break
+    if not new_pages:
+        return None, None
+    new_page = new_pages[0]
+    await _wait_page_ready(new_page, popup_wait_ms)
+    return new_page, None
+
+
+async def _close_page_quietly(page: object) -> None:
+    """关掉这次尝试弹出的非课程页（失败不打断后续策略）。"""
+    closer = getattr(page, "close", None)
+    if not callable(closer):
+        return
+    try:
+        await closer()
+    except Exception:
+        return
+
+
+def _locator_action(locator: object, method: str) -> Callable[[], Any]:
+    """把 locator 的 click/dblclick 包成可 await 的零参动作。"""
+
+    async def action() -> None:
+        handler = getattr(locator, method)
+        await handler(timeout=CLICK_TIMEOUT_MS)
+
+    return action
+
+
+async def _click_first_match(
+    page: object,
+    selectors: Sequence[str],
+    *,
+    method: str,
+    popup_wait_ms: int,
+) -> tuple[bool, object | None, str | None]:
+    """按选择器依次 click/dblclick，返回 ``(是否成功, 新标签页, 失败说明)``。"""
+    errors: list[str] = []
+    for selector in selectors:
+        try:
+            locator = page.locator(selector).first  # type: ignore[attr-defined]
+        except Exception as err:
+            errors.append(f"{selector}: 定位失败（{type(err).__name__}）")
+            continue
+        new_page, error = await _act_and_watch_popup(
+            page, _locator_action(locator, method), popup_wait_ms
+        )
+        if error is None:
+            return True, new_page, None
+        errors.append(f"{selector}: {error}")
+    detail = "；".join(errors)[:400] if errors else "没有可用的选择器"
+    return False, None, detail
+
+
+async def _strategy_click_name(
+    page: object, card: CourseCard, popup_wait_ms: int
+) -> tuple[bool, object | None, str | None]:
+    """策略 a：直接点课程名文本（现状），点不中再退到卡片容器。"""
+    selectors = (
+        f"{card_selector(card.index)} .courseName",
+        f"{card_selector(card.index)} .item-left-course",
+        card_selector(card.index),
+    )
+    return await _click_first_match(page, selectors, method="click", popup_wait_ms=popup_wait_ms)
+
+
+async def _mark_entry_button(page: object, card: CourseCard) -> bool:
+    """问浏览器：hover 后卡片/整页里有没有「继续学习」类按钮？有就打标记。"""
+    try:
+        found = await page.evaluate(ENTRY_BUTTON_JS, card.index)  # type: ignore[attr-defined]
+    except Exception:
+        return False
+    return bool(found)
+
+
+async def _strategy_hover_button(
+    page: object, card: CourseCard, popup_wait_ms: int
+) -> tuple[bool, object | None, str | None]:
+    """策略 b：hover 卡片让前端渲染出「继续学习/进入课程」按钮，再点那个按钮。"""
+    hover_targets = (
+        card_selector(card.index),
+        f"{card_selector(card.index)} .dd-in",
+        f"{card_selector(card.index)} img",
+    )
+    reasons: list[str] = []
+    for target in hover_targets:
+        try:
+            await page.locator(target).first.hover(timeout=CLICK_TIMEOUT_MS)  # type: ignore[attr-defined]
+        except Exception as err:
+            reasons.append(f"hover {target} 失败（{type(err).__name__}）")
+            continue
+        await asyncio.sleep(HOVER_SETTLE_S)
+        if not await _mark_entry_button(page, card):
+            reasons.append(f"hover {target} 后没出现「继续学习/进入课程」按钮")
+            continue
+        locator = page.locator(ENTRY_MARK_SELECTOR).first  # type: ignore[attr-defined]
+        new_page, error = await _act_and_watch_popup(
+            page, _locator_action(locator, "click"), popup_wait_ms
+        )
+        if error is None:
+            return True, new_page, f"hover {target} 后点「继续学习」按钮"
+        reasons.append(f"点「继续学习」按钮失败（{error}）")
+    buttons = "/".join(ENTRY_BUTTON_TEXTS)
+    return False, None, f"没出现「{buttons}」按钮（{'；'.join(reasons)}）"[:400]
+
+
+async def _strategy_dblclick_cover(
+    page: object, card: CourseCard, popup_wait_ms: int
+) -> tuple[bool, object | None, str | None]:
+    """策略 c：双击课程封面/图片区域（封面常是真正的「进课」热区）。"""
+    selectors = (
+        f"{card_selector(card.index)} .dd-in",
+        f"{card_selector(card.index)} dd",
+        f"{card_selector(card.index)} .dd-in img",
+        f"{card_selector(card.index)} img",
+        card_selector(card.index),
+    )
+    return await _click_first_match(page, selectors, method="dblclick", popup_wait_ms=popup_wait_ms)
+
+
+async def _strategy_goto_entry(
+    page: object, card: CourseCard
+) -> tuple[bool, object | None, str | None]:
+    """策略 d：兜底 —— 卡片 href 的 fromUrl 里有真学习页，直接 goto。"""
+    if not card.entry_url:
+        return False, None, "卡片没有可直跳的学习页入口（href 里没有 fromUrl）"
+    try:
+        await page.goto(  # type: ignore[attr-defined]
+            card.entry_url,
+            wait_until="domcontentloaded",
+            timeout=COURSE_NAV_TIMEOUT_MS,
+        )
+    except Exception as err:
+        return False, None, f"打开入口链接失败：{type(err).__name__}: {err}"
+    return True, None, f"直接打开入口链接 {redact_url(card.entry_url)}"
+
+
+async def _run_strategy(
+    page: object, strategy: str, card: CourseCard, *, popup_wait_ms: int
+) -> tuple[bool, object | None, str | None]:
+    """按策略 id 执行一次「进课」动作，返回 ``(是否做成, 新标签页, 说明)``。"""
+    if strategy == STRATEGY_CLICK_NAME:
+        return await _strategy_click_name(page, card, popup_wait_ms)
+    if strategy == STRATEGY_HOVER_BUTTON:
+        return await _strategy_hover_button(page, card, popup_wait_ms)
+    if strategy == STRATEGY_DBLCLICK_COVER:
+        return await _strategy_dblclick_cover(page, card, popup_wait_ms)
+    if strategy == STRATEGY_GOTO_ENTRY:
+        return await _strategy_goto_entry(page, card)
+    return False, None, f"未知策略 {strategy}"
 
 
 def _nav_check(page: object) -> Callable[[], tuple[NavVerdict, str]]:
@@ -793,40 +1027,75 @@ async def _enter_course(
     args: argparse.Namespace,
     warnings: list[str],
     *,
-    max_attempts: int = NAV_ATTEMPTS,
+    max_attempts: int | None = None,
 ) -> EntryOutcome:
-    """从学生端首页点卡片进入课程页（默认最多 3 次尝试，每次记 URL/耗时/结论）。"""
+    """从学生端首页进入课程页：按策略清单逐个退避尝试。
+
+    策略顺序见 :func:`core.diagnose.course_nav.strategy_plan`：点课程名 → hover 后点
+    「继续学习」按钮 → 双击封面 → 直跳 href 里的 fromUrl 入口。每次尝试都同时监听
+    新标签页（智慧树进课常开新页）和同页跳转，结论写进 ``navigation.attempts``；
+    全部失败时把「试过哪些策略」写进失败原因并打印策略清单（退出码 4）。
+    """
     attempts: list[NavAttempt] = []
     active = page
-    limit = max(max_attempts, 1)
-    for attempt in range(1, limit + 1):
+    plan: tuple[str, ...] = strategy_plan(selected.has_entry)
+    if max_attempts is not None and max_attempts > 0:
+        plan = plan[:max_attempts]
+        if not plan:
+            plan = (STRATEGY_CLICK_NAME,)
+    _print(f"  进课策略（按顺序退避）：{describe_strategies(plan)}")
+    for attempt, strategy in enumerate(plan, start=1):
         started = time.monotonic()
-        _print(f"  第 {attempt}/{limit} 次尝试：从首页点进「{selected.name}」")
+        _print(
+            f"  第 {attempt}/{len(plan)} 次尝试：{strategy}（{describe_strategy(strategy)}）"
+        )
         await _ensure_home(active, args.settle)
         courses = await _collect_courses(active, min(args.card_wait, 8.0), warnings)
         target = _match_card(courses, selected)
-        action = "none"
-        detail: str | None = None
-        clicked = False
         current_url = _page_url(active)
+        new_page: object | None = None
         if target is None:
-            detail = f"首页里找不到课程「{selected.name}」"
+            acted, detail = False, f"首页里找不到课程「{selected.name}」"
         else:
-            clicked, click_detail = await _click_card(active, target)
-            action = "click" if clicked else "none"
-            detail = click_detail
-            if not clicked and target.entry_url:
-                action = "goto-entry-url"
-                try:
-                    await active.goto(  # type: ignore[attr-defined]
-                        target.entry_url,
-                        wait_until="domcontentloaded",
-                        timeout=COURSE_NAV_TIMEOUT_MS,
+            acted, new_page, detail = await _run_strategy(
+                active, strategy, target, popup_wait_ms=args.popup_wait
+            )
+        if not acted:
+            # 动作没做成（元素不在/点了报错）：不用等满 nav_wait，直接记一条失败进下一步。
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            verdict, evidence = classify_course_nav(_page_url(active))
+            attempts.append(
+                NavAttempt(
+                    attempt=attempt,
+                    action=strategy,
+                    strategy=strategy,
+                    url=_page_url(active),
+                    elapsed_ms=elapsed_ms,
+                    verdict=verdict,
+                    evidence=evidence,
+                    detail=detail,
+                )
+            )
+            _print(f"    → 动作未生效：{detail}（{elapsed_ms}ms）")
+            if verdict is NavVerdict.LOGIN:
+                login = await _ensure_login(active, args.login_timeout, args.headless)
+                if login is None:
+                    return EntryOutcome(
+                        False,
+                        active,
+                        tuple(attempts),
+                        selected,
+                        current_url,
+                        "进入课程页时落到登录域，且等待人工登录超时",
+                        login_required=True,
                     )
-                    clicked = True
-                except Exception as err:
-                    detail = f"{detail or ''}；退化跳转入口链接也失败：{type(err).__name__}"
+            continue
         verdict, evidence, current_url, active = await _wait_for_course(active, args.nav_wait)
+        if verdict is not NavVerdict.COURSE and new_page is not None:
+            # 这次弹出的是非课程页（成绩/问答/中间页）：留证据后关掉，别干扰后续策略。
+            popup_url = redact_url(_page_url(new_page)) or "未知地址"
+            detail = f"{detail or ''}；新标签页停在 {popup_url}"
+            await _close_page_quietly(new_page)
         held_ms = 0
         if verdict is NavVerdict.COURSE:
             stable, held_ms, held_url = await _hold_course(active, args.hold_after_nav)
@@ -838,13 +1107,15 @@ async def _enter_course(
         attempts.append(
             NavAttempt(
                 attempt=attempt,
-                action=action,
+                action=strategy,
+                strategy=strategy,
                 url=current_url,
                 elapsed_ms=elapsed_ms,
                 verdict=verdict,
                 evidence=evidence,
                 held_ms=held_ms,
                 detail=detail,
+                new_page=new_page is not None,
             )
         )
         _print(f"    → {verdict.value}：{evidence}（{elapsed_ms}ms）")
@@ -862,15 +1133,17 @@ async def _enter_course(
                     "进入课程页时落到登录域，且等待人工登录超时",
                     login_required=True,
                 )
-        if attempt < limit:
-            await asyncio.sleep(NAV_RETRY_BACKOFF_S)
+    _print("  [X] 所有进课策略都没成功，策略清单：")
+    for index, strategy in enumerate(plan, start=1):
+        _print(f"    {index}. {strategy}：{describe_strategy(strategy)}")
     return EntryOutcome(
         False,
         active,
         tuple(attempts),
         selected,
         _page_url(active),
-        f"按名进入课程页失败：{summarize_attempts(attempts)}",
+        f"按名进入课程页失败：{summarize_attempts(attempts)}；"
+        f"已尝试策略：{describe_strategies(plan)}",
     )
 
 
@@ -913,6 +1186,7 @@ async def _enter_direct(
             NavAttempt(
                 attempt=attempt,
                 action="goto-url",
+                strategy=STRATEGY_GOTO_URL,
                 url=current_url,
                 elapsed_ms=elapsed_ms,
                 verdict=verdict,
@@ -964,6 +1238,9 @@ async def _write_nav_failure(
     """导出导航失败的证据：最后停在的页面 + catalog.json（entered=false）。"""
     _print(f"[X] 没能进入课程页（退出码 {exit_code}）：{reason}")
     _print(f"  尝试记录：{summarize_attempts(tuple(attempts))}")
+    _print("  进课策略清单（设计顺序；实际尝试见上）：")
+    for index, strategy in enumerate(CLICK_STRATEGIES, start=1):
+        _print(f"    {index}. {strategy}：{describe_strategy(strategy)}")
     snapshots["last_attempt"] = await _capture_snapshot(
         page,
         out_dir,
@@ -1069,7 +1346,7 @@ async def _probe_and_write(
                     exit_code=EXIT_LOGIN_TIMEOUT,
                 )
                 return exit_code
-        if attempts_used >= NAV_ATTEMPTS:
+        if attempts_used >= NAV_MAX_ATTEMPTS:
             return await _write_nav_failure(
                 out_dir=out_dir,
                 page=active,
@@ -1082,8 +1359,8 @@ async def _probe_and_write(
                 snapshots=snapshots,
             )
         _print("  页面被弹回，重新进入课程页后再探一次……")
-        remaining = max(1, NAV_ATTEMPTS - attempts_used)
         if mode == _MODE_DIRECT_URL:
+            remaining = max(1, NAV_ATTEMPTS - attempts_used)
             outcome = await _enter_direct(
                 active, str(args.url).strip(), args, warnings, max_attempts=remaining
             )
@@ -1104,9 +1381,7 @@ async def _probe_and_write(
                     f"重进时首页里找不到课程「{selected.name}」",
                 )
             else:
-                outcome = await _enter_course(
-                    active, target, args, warnings, max_attempts=remaining
-                )
+                outcome = await _enter_course(active, target, args, warnings)
         attempts.extend(outcome.attempts)
         attempts_used = len(attempts)
         if not outcome.entered:
