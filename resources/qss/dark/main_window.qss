@@ -1,0 +1,53 @@
+/* 主窗口与页面骨架 · dark 主题。占位符由 app/theme/qss.py 渲染。 */
+/* 契约：页面根容器 objectName = LuminaRoot / PageRoot */
+
+#LuminaRoot,
+QWidget#PageRoot {
+    background-color: qlineargradient(x1:0, y1:0, x2:0.6, y2:1, stop:0 {{bg_b}}, stop:1 {{bg_a}});
+}
+
+QLabel#PageTitle {
+    color: {{text}};
+    font-size: {{font_size_xxl}}px;
+    font-weight: 600;
+}
+
+QLabel#PageSubtitle {
+    color: {{text_muted}};
+    font-size: {{font_size_sm}}px;
+}
+
+QLabel#SectionKicker {
+    color: {{accent}};
+    font-size: {{font_size_xs}}px;
+}
+
+QLabel#Muted,
+QLabel#Caption {
+    color: {{text_muted}};
+}
+
+QLabel#Value {
+    color: {{text}};
+    font-family: {{font_mono}};
+}
+
+QLabel#AccentValue {
+    color: {{accent}};
+    font-family: {{font_mono}};
+}
+
+QFrame#Divider {
+    background-color: {{border}};
+    border: none;
+    min-height: 1px;
+    max-height: 1px;
+}
+
+QToolTip {
+    color: {{text}};
+    background-color: {{surface_solid}};
+    border: 1px solid {{border}};
+    border-radius: {{radius_control_sm}}px;
+    padding: {{gap_xs}}px {{gap_sm}}px;
+}

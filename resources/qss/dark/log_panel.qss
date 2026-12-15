@@ -1,0 +1,103 @@
+/* 日志面板 · dark 主题。契约：#LogPanel / #LogView / #LogLevel / #LogTime / #LogHeader */
+
+QFrame#LogPanel {
+    background-color: {{log_bg}};
+    border: 1px solid {{border}};
+    border-radius: {{radius_card}}px;
+}
+
+QWidget#LogHeader {
+    background-color: transparent;
+    border-bottom: 1px solid {{border}};
+}
+
+QWidget#LogFooter {
+    background-color: transparent;
+    border-top: 1px solid {{border}};
+}
+
+QLabel#LogHeaderTitle {
+    color: {{text}};
+    font-size: {{font_size_sm}}px;
+    font-weight: 600;
+}
+
+QLabel#LogHeaderHint,
+QLabel#LogTime {
+    color: {{text_muted}};
+    font-family: {{font_mono}};
+    font-size: {{font_size_xs}}px;
+}
+
+QPlainTextEdit#LogView {
+    background-color: transparent;
+    border: none;
+    color: {{text}};
+    font-family: {{font_mono}};
+    font-size: {{font_size_sm}}px;
+    selection-background-color: {{selection}};
+    selection-color: {{text}};
+}
+
+QPlainTextEdit#LogView QScrollBar:vertical {
+    width: 10px;
+    margin: 0;
+    background: transparent;
+}
+
+QPlainTextEdit#LogView QScrollBar::handle:vertical {
+    background-color: {{scrollbar}};
+    border-radius: 5px;
+    min-height: 24px;
+}
+
+QPlainTextEdit#LogView QScrollBar::handle:vertical:hover {
+    background-color: {{scrollbar_hover}};
+}
+
+QPlainTextEdit#LogView QScrollBar::add-line:vertical,
+QPlainTextEdit#LogView QScrollBar::sub-line:vertical {
+    height: 0;
+}
+
+QPlainTextEdit#LogView QScrollBar::add-page:vertical,
+QPlainTextEdit#LogView QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+
+QLabel#LogLevel {
+    border-radius: {{radius_control_sm}}px;
+    padding: 1px {{gap_xs}}px;
+    font-size: {{font_size_xs}}px;
+    color: {{text_muted}};
+    background-color: {{surface_pressed}};
+    border: 1px solid {{border}};
+}
+
+QLabel#LogLevel[level="info"] {
+    color: {{accent}};
+    background-color: {{accent_soft}};
+    border: 1px solid {{accent_soft_strong}};
+}
+
+QLabel#LogLevel[level="ok"] {
+    color: {{ok}};
+    background-color: {{ok_soft}};
+    border: 1px solid {{ok_border}};
+}
+
+QLabel#LogLevel[level="warn"] {
+    color: {{warn}};
+    background-color: {{warn_soft}};
+    border: 1px solid {{warn_border}};
+}
+
+QLabel#LogLevel[level="error"] {
+    color: {{error}};
+    background-color: {{error_soft}};
+    border: 1px solid {{error_border}};
+}
+
+QLabel#LogMessage {
+    color: {{text}};
+}

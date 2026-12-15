@@ -1,0 +1,99 @@
+/* 卡片 / 徽章 / 进度 · dark 主题。契约：#Card / #HeroCard / #AddCard / #Badge / #StatusPill / #Progress */
+
+QFrame#Card,
+QFrame#HeroCard {
+    background-color: {{surface}};
+    border: 1px solid {{border}};
+    border-radius: {{radius_card}}px;
+}
+
+QFrame#Card:hover {
+    background-color: {{surface_hover}};
+}
+
+QFrame#AddCard {
+    background-color: {{surface}};
+    border: 1px dashed {{border_strong}};
+    border-radius: {{radius_card}}px;
+}
+
+QFrame#AddCard:hover {
+    border-color: {{accent}};
+    background-color: {{surface_hover}};
+}
+
+QLabel#CardTitle {
+    color: {{text}};
+    font-size: {{font_size_md}}px;
+    font-weight: 600;
+}
+
+QLabel#CardSubtitle {
+    color: {{text_muted}};
+    font-size: {{font_size_xs}}px;
+}
+
+QLabel#StatValue {
+    color: {{text}};
+    font-size: {{font_size_xl}}px;
+    font-weight: 600;
+    font-family: {{font_mono}};
+}
+
+QLabel#StatLabel {
+    color: {{text_muted}};
+    font-size: {{font_size_xs}}px;
+}
+
+QLabel#Badge,
+QLabel#StatusPill {
+    border: 1px solid {{border}};
+    border-radius: {{radius_badge}}px;
+    padding: 2px {{gap_sm}}px;
+    font-size: {{font_size_xs}}px;
+    color: {{text_muted}};
+    background-color: {{surface_pressed}};
+}
+
+QLabel#Badge[state="ok"],
+QLabel#StatusPill[state="ok"] {
+    color: {{ok}};
+    background-color: {{ok_soft}};
+    border: 1px solid {{ok_border}};
+}
+
+QLabel#Badge[state="warn"],
+QLabel#StatusPill[state="warn"] {
+    color: {{warn}};
+    background-color: {{warn_soft}};
+    border: 1px solid {{warn_border}};
+}
+
+QLabel#Badge[state="error"],
+QLabel#StatusPill[state="error"] {
+    color: {{error}};
+    background-color: {{error_soft}};
+    border: 1px solid {{error_border}};
+}
+
+QLabel#Badge[state="running"],
+QLabel#StatusPill[state="running"] {
+    color: {{accent}};
+    background-color: {{accent_soft}};
+    border: 1px solid {{accent_soft_strong}};
+}
+
+QProgressBar#Progress {
+    background-color: {{ring_track}};
+    border: none;
+    border-radius: {{radius_control_sm}}px;
+    min-height: 8px;
+    max-height: 8px;
+    text-align: center;
+    color: transparent;
+}
+
+QProgressBar#Progress::chunk {
+    border-radius: {{radius_control_sm}}px;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {{accent}}, stop:1 {{accent_2}});
+}

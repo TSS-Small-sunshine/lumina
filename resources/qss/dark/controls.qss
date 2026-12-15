@@ -1,0 +1,113 @@
+/* 表单与按钮 · dark 主题。契约：#FormInput / #FormCombo / #FormSpin / #PrimaryButton / #SecondaryButton / #DangerButton */
+
+QLineEdit#FormInput,
+QPlainTextEdit#FormInput,
+QComboBox#FormCombo,
+QSpinBox#FormSpin,
+QDoubleSpinBox#FormSpin {
+    color: {{text}};
+    background-color: {{input_bg}};
+    border: 1px solid {{border}};
+    border-radius: {{radius_control}}px;
+    padding: 6px {{gap_md}}px;
+    selection-background-color: {{selection}};
+    selection-color: {{text}};
+}
+
+QLineEdit#FormInput:hover,
+QPlainTextEdit#FormInput:hover,
+QComboBox#FormCombo:hover,
+QSpinBox#FormSpin:hover,
+QDoubleSpinBox#FormSpin:hover {
+    background-color: {{input_bg_hover}};
+    border-color: {{border_strong}};
+}
+
+QLineEdit#FormInput:focus,
+QPlainTextEdit#FormInput:focus,
+QComboBox#FormCombo:focus,
+QSpinBox#FormSpin:focus,
+QDoubleSpinBox#FormSpin:focus {
+    border-color: {{accent}};
+}
+
+QLineEdit#FormInput:disabled,
+QPlainTextEdit#FormInput:disabled,
+QComboBox#FormCombo:disabled,
+QSpinBox#FormSpin:disabled,
+QDoubleSpinBox#FormSpin:disabled {
+    color: {{text_disabled}};
+    border-color: {{border}};
+}
+
+QPushButton#PrimaryButton {
+    color: {{on_accent}};
+    border: none;
+    border-radius: {{radius_control}}px;
+    padding: 7px {{gap_lg}}px;
+    font-weight: 600;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {{accent}}, stop:1 {{accent_2}});
+}
+
+QPushButton#PrimaryButton:hover {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {{accent_hover}}, stop:1 {{accent_2}});
+}
+
+QPushButton#PrimaryButton:pressed {
+    background-color: {{accent_pressed}};
+}
+
+QPushButton#PrimaryButton:disabled {
+    color: {{text_disabled}};
+    background-color: {{surface_pressed}};
+}
+
+QPushButton#SecondaryButton {
+    color: {{text}};
+    background-color: {{surface}};
+    border: 1px solid {{border}};
+    border-radius: {{radius_control}}px;
+    padding: 7px {{gap_lg}}px;
+}
+
+QPushButton#SecondaryButton:hover {
+    background-color: {{surface_hover}};
+    border-color: {{border_strong}};
+}
+
+QPushButton#SecondaryButton:pressed {
+    background-color: {{surface_pressed}};
+}
+
+QPushButton#DangerButton {
+    color: {{error}};
+    background-color: {{error_soft}};
+    border: 1px solid {{error_border}};
+    border-radius: {{radius_control}}px;
+    padding: 7px {{gap_lg}}px;
+}
+
+QPushButton#DangerButton:hover {
+    border-color: {{error}};
+}
+
+QSlider::groove:horizontal {
+    height: 4px;
+    border-radius: 2px;
+    background-color: {{ring_track}};
+}
+
+QSlider::sub-page:horizontal {
+    height: 4px;
+    border-radius: 2px;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {{accent}}, stop:1 {{accent_2}});
+}
+
+QSlider::handle:horizontal {
+    width: 12px;
+    height: 12px;
+    margin: -5px 0;
+    border-radius: 6px;
+    background-color: {{surface_solid}};
+    border: 2px solid {{accent}};
+}

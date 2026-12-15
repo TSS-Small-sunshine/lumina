@@ -1,0 +1,53 @@
+/* 侧边栏与导航 · light 主题。契约：#SideBar / #NavItem / #BrandName / #BrandMark / #SideBarFooter */
+
+QWidget#SideBar {
+    background-color: {{sidebar}};
+    border-right: 1px solid {{border}};
+}
+
+QLabel#BrandName {
+    color: {{text}};
+    font-size: {{font_size_lg}}px;
+    font-weight: 600;
+}
+
+QLabel#BrandSub {
+    color: {{text_muted}};
+    font-size: {{font_size_xs}}px;
+}
+
+QLabel#BrandMark {
+    color: {{on_accent}};
+    border-radius: {{radius_control_lg}}px;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {{accent}}, stop:1 {{accent_2}});
+}
+
+QPushButton#NavItem {
+    color: {{text_muted}};
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: {{radius_control_lg}}px;
+    padding: {{gap_sm}}px {{gap_md}}px;
+    text-align: left;
+    font-size: {{font_size_base}}px;
+}
+
+QPushButton#NavItem:hover {
+    color: {{text}};
+    background-color: {{sidebar_hover}};
+}
+
+QPushButton#NavItem:checked {
+    color: {{text}};
+    background-color: {{sidebar_active}};
+    border-color: {{border}};
+}
+
+QPushButton#NavItem:checked:hover {
+    background-color: {{surface_hover}};
+}
+
+QFrame#SideBarFooter {
+    border-top: 1px solid {{border}};
+    background-color: transparent;
+}
