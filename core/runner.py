@@ -27,34 +27,63 @@
   （``RunStopCause.CONSECUTIVE_FAILURES``）；中间任何一次成功都会清零连续计数；
 * 单课累计耗时超过 ``limit_course_minutes`` 或整轮累计耗时超过 ``limit_total_minutes``
   → **正常结束**（不算失败，``RunStopCause.TIME_LIMIT``），原因写进 ``RunState.stop_detail``；
-* 用户 ``stop()`` → ``RunStopCause.USER_STOPPED``；``skip()`` → 跳过下一节，不算失败。
+* 用户 ``stop()`` → ``RunStopCause.USER_STOPPED``；``skip()`` → 跳过下一节，不算失败；
+* 控制中止（``LessonStatus.ABORTED``：停止 / 暂停 / 课时内命中时长上限）→ **不算失败**、
+  不发 ``lesson.failed``，单独记 ``RunState.lessons_aborted``（详见下面两节）。
 
-## 控制方法为什么只在课时边界生效（B9 的降级说明）
+## 控制方法：课时内即时生效（T15 / B9）
 
-``pause()`` / ``resume()`` / ``stop()`` / ``skip()`` 都是同步方法，只置标志位，由
-:meth:`Runner._checkpoint` 在**课时边界**消费。做不到「课时内立即生效」的原因：
-:func:`core.playback.lesson_runner.learn_lesson` 的签名是
-``(page, adapter, lesson, config, sink)``，**没有 should_stop 回调注入点**，播放循环
-内部也不查外部标志；给 ``PlaybackConfig`` 注入 ``sleep`` 再抛控制异常，只会把这一节
-打成 ``FAILED_PLAYER``、污染失败统计，所以不采用。
+``pause()`` / ``resume()`` / ``stop()`` 仍是同步方法、只置标志位，但不再等到课时边界：
+每节播放前把「停止标志 / 暂停标志 / 是否到达时长上限」合成一个
+``should_stop: Callable[[], bool]`` 注入 ``PlaybackConfig``，``learn_lesson`` 每个轮询
+周期查一次，命中即**优雅收尾**（暂停 ``<video>``、不再等待）并返回
+:attr:`~core.playback.lesson_runner.LessonStatus.ABORTED`。
 
-已知限制：按下停止 / 暂停后，**当前课时会播完**（或按 M1 自己的判定结束）才生效，
-最长延迟 = 当前课时剩余时长；``skip()`` 跳过的是下一个边界上的那一节。UI/CLI 若要
-「课时内立即停」，需要 M1 给 ``learn_lesson`` 加一个 ``should_stop: Callable[[], bool]``
-注入点（本模块的 ``_checkpoint`` 已经收口，届时把回调接进来即可）。
+暂停的语义（本实现二选一里的「收尾等待」）：
+
+* 暂停命中 → 当前课时按 ABORTED 收尾（**不计失败**、不发 ``lesson.failed``）→ Runner 用
+  ``PAUSE_POLL_S`` 轮询 ``pause_requested`` 等待 ``resume()``；
+* ``resume()`` 后**重新进入同一课时**（重跑 ``learn_lesson``：重新激活、续播；平台进度
+  保留，所以不会把已看的进度丢掉），而不是记成失败或跳过；这次暂停中断不构成课时结论，
+  因此不计入 ``lessons_aborted``、也不进 ``RunState.outcomes``（只有最终结论进）；
+* 暂停等待期间按 ``stop()`` → 直接以 ``RunStopCause.USER_STOPPED`` 结束整轮。
+
+停止的语义：停止命中 → 当前课时 ABORTED 收尾（不计失败、不发 ``lesson.failed``）→
+记 ``lessons_aborted``，整轮以 ``USER_STOPPED`` 结束。时长上限的语义：上限在课时内命中 →
+同样 ABORTED 收尾，但整轮按 ``TIME_LIMIT`` **正常结束**（不是失败）。
+
+``skip()`` 仍只在课时边界生效（跳过的是边界上的下一节）：它的既有契约是「跳过下一节、
+不算失败」，改成课时内立即跳过会改变 ``test_skip_skips_next_lesson_only`` 的既定行为，
+所以本任务不动它。
+
+## 计数口径：aborted 与 failed 是两回事
+
+``LessonStatus.ABORTED`` 是**上层控制中止**，不是平台侧失败：``RunState.lessons_aborted``
+单独记账（新增字段的理由见下），``lessons_failed`` 不含它，``course.done.failed`` /
+``run.finished.lessons_failed`` 也不含它。``RunState.outcomes`` 记录 ABORTED 的最终结论
+（暂停中断的中间尝试会被撤掉，见上）。
+
+``course.done`` / ``run.finished`` 没有 aborted 字段（``core.events`` 契约冻结、本任务不改），
+所以这两条事件里 ``total`` 仍含被中止的课时，但 ``completed + failed`` 会小于 ``total``
+（差集包含 aborted、未跑、跳过）；精确的 aborted 数看 ``RunState.lessons_aborted``。
+CLI 汇总表的 ``not_run = planned - done - failed - skipped`` 会把 aborted 归到「未跑」
+（``tools/`` 不在本任务范围内，未改动）。
 
 ## 事件与计数口径
 
 * 每节：``lesson.start`` → ``lesson.done`` / ``lesson.failed``，由本模块统一发；
   ``learn_lesson`` 自己发的那三条会被 :class:`_LearnerSink` 过滤掉，保证 JSONL 里
   每节只有一对起止事件（lesson.retry / overlay.detected / human.required 原样转发）；
+  控制中止（ABORTED）的课时**不发终态事件**（不是完成也不是失败），表现为
+  ``lesson.start`` 后直接接 ``course.done`` / 下一节的 ``lesson.start``（与 skip 同口径）；
 * 每门课：``course.done``（有失败也发，E6）；
 * 整轮：``run.finished``（``run_id`` 必填；未分类异常也发，然后向上抛）。
 
-计数口径：:class:`core.events.CourseDone` / ``RunFinished`` **没有 skipped 字段**
+计数口径：:class:`core.events.CourseDone` / ``RunFinished`` **没有 skipped / aborted 字段**
 （事件契约冻结，本任务不改），所以 ``total`` 是计划节数，``completed`` / ``failed`` 是
-已跑完的结论，未跑部分由 ``total - completed - failed`` 体现；精确的跳过数在
-``RunState.lessons_skipped``，CLI 汇总表会单独打出来。
+已跑完的结论（failed **不含** aborted），未跑部分由 ``total - completed - failed`` 体现
+（差集含 aborted / skipped / 未跑）；精确的跳过数与中止数在 ``RunState.lessons_skipped`` /
+``RunState.lessons_aborted``，CLI 汇总表会单独打出来。
 
 与 T4 骨架的一处有意偏离：骨架里曾写「skip 发 lesson.failed(reason=UNKNOWN)」，实现时
 **不发**——跳过不是失败，而事件契约里没有 skipped 字段，发一条假失败会把真实失败数
@@ -278,17 +307,22 @@ class RunConfig:
 class RunState:
     '''一轮运行的可变状态（UI 只读快照，内核写）。
 
-    控制标志位由 :meth:`Runner.pause` / ``stop`` / ``skip`` 置位，由
-    :meth:`Runner._checkpoint` 在课时边界消费并清位——B9「按钮生效」的实现方式
-    （受 M1 接口限制只能到课时边界，见模块 docstring）。
+    控制标志位由 :meth:`Runner.pause` / ``stop`` / ``skip`` 置位；``pause`` / ``stop``
+    经 ``should_stop`` 注入在**课时内**即时生效（见模块 docstring），``skip`` 仍在
+    课时边界由 :meth:`Runner._checkpoint` 消费。
     '''
 
     phase: RunPhase = RunPhase.IDLE
     course_index: int = 0
     lesson_index: int | None = None
     lessons_done: int = 0
+    #: 失败节数（**不含**控制中止：aborted 单独记在 ``lessons_aborted``）。
     lessons_failed: int = 0
     lessons_skipped: int = 0
+    #: 控制中止（ABORTED）的课时数：用户停止 / 暂停中断未重入 / 课时内命中时长上限。
+    #: 新增字段的理由：``course.done.failed`` / ``run.finished.lessons_failed`` 的契约
+    #: （core.events，冻结不改）没有 aborted 字段，只能在本模块的状态里精确区分。
+    lessons_aborted: int = 0
     #: 本轮计划要跑的课时总数（各课程计划之和）。
     lessons_planned: int = 0
     #: 已经收尾的课程门数（含计划为空的课程）。
@@ -329,6 +363,7 @@ class RunState:
         self.lessons_done = 0
         self.lessons_failed = 0
         self.lessons_skipped = 0
+        self.lessons_aborted = 0
         self.lessons_planned = 0
         self.courses_done = 0
         self.consecutive_failures = 0
@@ -483,7 +518,10 @@ class Runner:
     # ---- 控制方法（同步、只置标志位）-----------------------------------
 
     def pause(self) -> None:
-        '''请求暂停（同步、立即返回）；空闲/结束态调用忽略，不报错。'''
+        '''请求暂停（同步、立即返回）；空闲/结束态调用忽略，不报错。
+
+        课时内即时生效：当前课时按 ABORTED 优雅收尾，resume 后重新进入该课时。
+        '''
         if not self.state.is_active:
             return
         self.state.pause_requested = True
@@ -497,7 +535,10 @@ class Runner:
             self.state.phase = RunPhase.RUNNING
 
     def stop(self) -> None:
-        '''请求停止整轮（同步、立即返回；课时边界生效）。'''
+        '''请求停止整轮（同步、立即返回；课时内即时生效）。
+
+        当前课时按 ABORTED 优雅收尾（不计失败），整轮以 USER_STOPPED 结束。
+        '''
         if not self.state.is_active:
             return
         self.state.stop_requested = True
@@ -634,31 +675,48 @@ class Runner:
         LOGGER.info('开始课程 %s：计划 %d 节', catalog.course_title or catalog.course_id, total)
         cause = RunStopCause.COMPLETED
         stopped_reason = StopReason.COMPLETED
+        stop = False
         for lesson in plan:
-            boundary = await self._checkpoint()
-            if boundary is not None:
-                cause = boundary
-                stopped_reason = _STOP_REASON[boundary]
-                break
-            if self.state.skip_requested:
-                self.state.skip_requested = False
-                self.state.lessons_skipped += 1
-                LOGGER.info('跳过课时（用户请求，课时边界生效）：%s', lesson.title)
-                continue
-            outcome = await self._run_lesson(
-                adapter=adapter, page=page, lesson=lesson, catalog=catalog
-            )
-            if outcome.ok:
-                completed += 1
-                continue
-            failed += 1
-            limit = self.config.max_consecutive_failures
-            if limit > 0 and self.state.consecutive_failures >= limit:
-                self.state.stop_detail = (
-                    f'连续 {self.state.consecutive_failures} 节课失败（上限 {limit}），停止整轮运行'
+            # 内层 while：暂停恢复后重入同一节；停止/上限/失败/跳过则结束本节
+            while not stop:
+                boundary = await self._checkpoint()
+                if boundary is not None:
+                    cause = boundary
+                    stopped_reason = _STOP_REASON[boundary]
+                    stop = True
+                    break
+                if self.state.skip_requested:
+                    self.state.skip_requested = False
+                    self.state.lessons_skipped += 1
+                    LOGGER.info('跳过课时（用户请求，课时边界生效）：%s', lesson.title)
+                    break
+                outcome = await self._run_lesson(
+                    adapter=adapter, page=page, lesson=lesson, catalog=catalog
                 )
-                cause = RunStopCause.CONSECUTIVE_FAILURES
-                stopped_reason = StopReason.FATAL_ERROR
+                if outcome.ok:
+                    completed += 1
+                    break
+                if outcome.status is LessonStatus.ABORTED:
+                    abort_cause, reenter = await self._handle_aborted(lesson, outcome)
+                    if abort_cause is not None:
+                        cause = abort_cause
+                        stopped_reason = _STOP_REASON[abort_cause]
+                        stop = True
+                        break
+                    if reenter:
+                        continue
+                    break
+                failed += 1
+                limit = self.config.max_consecutive_failures
+                if limit > 0 and self.state.consecutive_failures >= limit:
+                    self.state.stop_detail = (
+                        f'连续 {self.state.consecutive_failures} 节课失败（上限 {limit}），停止整轮运行'
+                    )
+                    cause = RunStopCause.CONSECUTIVE_FAILURES
+                    stopped_reason = StopReason.FATAL_ERROR
+                    stop = True
+                break
+            if stop:
                 break
         self._emit(
             self._course_done(
@@ -682,7 +740,12 @@ class Runner:
         lesson: Lesson,
         catalog: Catalog,
     ) -> LessonOutcome:
-        '''跑一节：发 lesson.start → 调播放函数 → 记结论并发终态事件。'''
+        '''跑一节：发 lesson.start → 调播放函数 → 记结论并发终态事件。
+
+        控制注入（B9）：把「停止 / 暂停 / 是否到时长上限」合成 ``should_stop`` 放进
+        :class:`PlaybackConfig` 再交给播放函数，播放层每个 poll 周期查一次，命中即
+        返回 ``ABORTED``（不计失败、不发 lesson.failed）。
+        '''
         self.state.phase = RunPhase.RUNNING
         self.state.lesson_index = lesson.index
         self._emit(
@@ -695,9 +758,10 @@ class Runner:
             )
         )
         started_at = self._clock()
+        playback_config = replace(self._playback_config, should_stop=self._playback_should_stop)
         try:
             outcome = await self._learner(
-                page, adapter, lesson, self._playback_config, _LearnerSink(self._sink, self._run_id)
+                page, adapter, lesson, playback_config, _LearnerSink(self._sink, self._run_id)
             )
         except Exception as err:
             # learn_lesson 契约上不抛异常；真抛了也按 FAILED_PLAYER 记账，绝不毁整轮（E6）。
@@ -723,6 +787,10 @@ class Runner:
                     duration_s=max(outcome.duration_s, 0.0),
                 )
             )
+        elif outcome.status is LessonStatus.ABORTED:
+            # 控制中止：不是失败，不计失败/连续失败，也不发 lesson.failed；
+            # 由 _run_course 的 _handle_aborted 决定「暂停后重入」还是「记 aborted 收尾」。
+            LOGGER.info('课时被控制中止（ABORTED，不计失败）：%s', lesson.title)
         else:
             self.state.lessons_failed += 1
             self.state.consecutive_failures += 1
@@ -738,24 +806,85 @@ class Runner:
             )
         return outcome
 
-    # ---- 检查点 / 限制 --------------------------------------------------
+    # ---- 控制中止 / 检查点 / 限制 --------------------------------------
+
+    def _playback_should_stop(self) -> bool:
+        '''课时内控制注入（B9）：停止 / 暂停 / 时长上限任一命中就让播放层优雅中止。
+
+        播放层每 poll 查一次；命中只是「当前课时收尾」，整轮怎么结束由
+        :meth:`_handle_aborted` 按标志位决定。
+        '''
+        if self.state.stop_requested or self.state.pause_requested:
+            return True
+        return self._limit_reached()
+
+    async def _wait_resume(self) -> RunStopCause | None:
+        '''暂停等待（课时内暂停的「收尾等待」语义）。
+
+        Returns:
+            ``None`` = 已 resume，可以继续；否则是等待期间按了停止（USER_STOPPED）。
+        '''
+        self.state.phase = RunPhase.PAUSED
+        while self.state.pause_requested and not self.state.stop_requested:
+            await self._sleep(PAUSE_POLL_S)
+        if self.state.stop_requested:
+            self.state.phase = RunPhase.STOPPING
+            self.state.stop_detail = '用户请求停止（暂停等待中立即生效）'
+            return RunStopCause.USER_STOPPED
+        self.state.phase = RunPhase.RUNNING
+        return None
+
+    async def _handle_aborted(
+        self, lesson: Lesson, outcome: LessonOutcome
+    ) -> tuple[RunStopCause | None, bool]:
+        '''消费一次「课时内控制中止」（B9）。
+
+        暂停 → 撤掉这条 ABORTED 记录并等 resume 之后重入同一节（平台进度保留，不算失败、
+        不计 aborted）；停止 → 记 aborted 并结束整轮；课时内命中时长上限 → 记 aborted 并
+        按 TIME_LIMIT 正常结束。
+
+        Returns:
+            ``(整轮结束原因, 是否重入同一节)``；原因为 ``None`` 表示整轮继续。
+        '''
+        if self.state.stop_requested:
+            self.state.lessons_aborted += 1
+            self.state.stop_detail = '用户请求停止（课时内即时生效）'
+            return RunStopCause.USER_STOPPED, False
+        if self.state.pause_requested:
+            # 暂停中断不构成课时结论：从历史里撤掉，resume 后重入同一节
+            if self.state.outcomes and self.state.outcomes[-1] is outcome:
+                self.state.outcomes.pop()
+            boundary = await self._wait_resume()
+            if boundary is not None:
+                self.state.lessons_aborted += 1
+                return boundary, False
+            LOGGER.info('暂停结束，重新进入课时（平台进度保留）：%s', lesson.title)
+            return None, True
+        if self._limit_reached():
+            self.state.lessons_aborted += 1
+            return RunStopCause.TIME_LIMIT, False
+        # 外部注入的 should_stop 命中、但本模块没有对应标志：按控制中止记账后继续下一节
+        self.state.lessons_aborted += 1
+        LOGGER.info('课时被外部控制回调中止但无控制标志（%s），继续下一节', lesson.title)
+        return None, False
 
     async def _checkpoint(self) -> RunStopCause | None:
         '''课时边界检查点：消费停止/暂停标志 + 判定时长上限。
 
+        课时内的判定在 :meth:`_playback_should_stop`；这里只在两节之间兜底（例如暂停恰好
+        打在课时结束时）。
+
         Returns:
-            ``None`` = 继续跑下一节；否则是让整轮停下的原因（STOPPING / TIME_LIMIT）。
+            ``None`` = 继续跑下一节；否则是让整轮停下的原因（USER_STOPPED / TIME_LIMIT）。
         '''
-        while True:
-            if self.state.stop_requested:
-                self.state.phase = RunPhase.STOPPING
-                self.state.stop_detail = '用户请求停止（课时边界生效）'
-                return RunStopCause.USER_STOPPED
-            if self.state.pause_requested:
-                self.state.phase = RunPhase.PAUSED
-                await self._sleep(PAUSE_POLL_S)
-                continue
-            break
+        if self.state.stop_requested:
+            self.state.phase = RunPhase.STOPPING
+            self.state.stop_detail = '用户请求停止'
+            return RunStopCause.USER_STOPPED
+        if self.state.pause_requested:
+            boundary = await self._wait_resume()
+            if boundary is not None:
+                return boundary
         if self._limit_reached():
             return RunStopCause.TIME_LIMIT
         self.state.phase = RunPhase.RUNNING

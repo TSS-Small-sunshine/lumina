@@ -34,6 +34,7 @@ from core.events import (
 )
 from core.platform.base import Lesson, Overlay, PlatformProgress, ProgressSource
 from core.playback.lesson_runner import (
+    JS_PAUSE_VIDEO,
     LessonOutcome,
     LessonStatus,
     PlaybackConfig,
@@ -86,6 +87,7 @@ class FakeVideo:
         self.playback_rate = 1.0
         self.reached_end = 0
         self.play_calls = 0
+        self.pause_calls = 0
         self.seek_calls: list[float] = []
         self.frozen = False
         self.freeze_after_s: float | None = None
@@ -114,6 +116,10 @@ class FakeVideo:
         self.paused = False
         return True
 
+    def pause(self) -> None:
+        self.pause_calls += 1
+        self.paused = True
+
     def seek(self, seconds: float) -> None:
         self.seek_calls.append(seconds)
         self.current_time = min(max(0.0, seconds), self.duration)
@@ -141,6 +147,7 @@ class FakeVideoPage:
         self.video = video
         self.settings_calls = 0
         self.play_requests = 0
+        self.pause_requests = 0
 
     async def evaluate(self, expression: str, arg: Any = None) -> Any:
         if self.video is None:
@@ -156,6 +163,10 @@ class FakeVideoPage:
         if expression is JS_PLAY:
             self.play_requests += 1
             return self.video.play()
+        if expression is JS_PAUSE_VIDEO:
+            self.pause_requests += 1
+            self.video.pause()
+            return True
         if expression is JS_SEEK:
             self.video.seek(float(arg[0]))
             return True
@@ -634,6 +645,9 @@ def test_config_defaults_and_rate_clamp() -> None:
     assert config.seek_back_margin_s == 2.0
     assert PlaybackConfig(rate=9.0).rate == 1.8
     assert PlaybackConfig(rate=0.1).rate == 0.5
+    # 控制注入默认关闭：M1 单独使用时行为与以前完全一致（不查任何外部标志）
+    assert config.should_stop is None
+    assert config.on_poll is None
     with pytest.raises(ValueError):
         PlaybackConfig(poll_s=0)
     with pytest.raises(ValueError):
@@ -692,3 +706,159 @@ async def test_every_wait_is_bounded_wall_clock_under_two_seconds() -> None:
         LessonStatus.FAILED_PROGRESS,
     ]
     assert time.perf_counter() - started < 2.0
+
+
+# =============================================================================
+# 9. 控制注入（B9）：should_stop 课时内即时生效、on_poll 每轮回调
+# =============================================================================
+
+
+async def test_should_stop_aborts_within_two_polls_and_pauses_video(
+    event_sink: MemorySink,
+) -> None:
+    """第 3 次读平台进度后置位 should_stop：1~2 个 poll 内退出、ABORTED、停住视频。
+
+    ABORTED **不是失败**：不发 lesson.failed（不计失败统计），这是与 FAILED_* 的核心区别。
+    """
+    clock = FakeClock()
+    video = FakeVideo(duration=100.0)
+    clock.on_tick(video.tick)
+    page = FakeVideoPage(video)
+    adapter = FakeAdapter(progress_fn=lambda: min(99.0, video.current_time))
+
+    def should_stop() -> bool:
+        # 播放到第 3 个 poll（第 3 次读平台进度）后由上层置位
+        return adapter.progress_calls >= 3
+
+    outcome = await learn_lesson(
+        page, adapter, LESSON, make_config(clock, should_stop=should_stop), event_sink
+    )
+
+    assert outcome.status is LessonStatus.ABORTED
+    assert outcome.ok is False
+    assert outcome.aborted is True
+    assert adapter.progress_calls == 3  # 命中后下一个 poll 就退出，不再读进度
+    assert video.paused is True  # 优雅收尾：停住视频
+    assert video.pause_calls == 1 and page.pause_requests == 1
+    assert 0.0 < (outcome.platform_progress or 0.0) < 100.0
+    assert "中止" in outcome.reason
+    # ABORTED 不发课时终态事件：既不是完成也不是失败
+    assert event_sink.kinds() == ("lesson.start",)
+
+
+async def test_should_stop_before_playback_is_aborted_not_activation_failure(
+    event_sink: MemorySink,
+) -> None:
+    """课时一开始就叫停：ABORTED，而不是 FAILED_ACTIVATION / FAILED_PLAYER。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: 0.0)
+
+    outcome = await _play(clock, video, adapter, event_sink, should_stop=lambda: True)
+
+    assert outcome.status is LessonStatus.ABORTED
+    assert adapter.activate_calls == 0 and adapter.progress_calls == 0
+    assert video.play_calls == 0
+    assert event_sink.kinds() == ("lesson.start",)
+
+
+async def test_should_stop_during_overlay_wait_aborts_not_fails(
+    event_sink: MemorySink,
+) -> None:
+    """干扰等待期间叫停：ABORTED，不是 INTERRUPTED_OVERLAY（人工超时才是失败）。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=100.0)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: 12.0, overlay_fn=lambda: (CAPTCHA,))
+
+    def should_stop() -> bool:
+        return adapter.overlay_calls >= 2
+
+    outcome = await _play(clock, video, adapter, event_sink, should_stop=should_stop)
+
+    assert outcome.status is LessonStatus.ABORTED
+    kinds = event_sink.kinds()
+    assert "human.required" in kinds  # 干扰已被识别（事件照常发出）
+    assert "lesson.failed" not in kinds  # 但控制中止不算失败
+    assert adapter.overlay_calls == 2
+    assert video.paused is True
+
+
+async def test_should_stop_during_confirm_window_aborts_without_retry(
+    event_sink: MemorySink,
+) -> None:
+    """播完后的确认窗口内叫停：ABORTED，不回退重播、不判 FAILED_PROGRESS。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=0.2)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: 65.0)
+    ended_polls = 0
+
+    def should_stop() -> bool:
+        nonlocal ended_polls
+        if video.ended:
+            ended_polls += 1
+        return ended_polls >= 2  # 到末尾后再过一个 poll：确认窗口内
+
+    outcome = await _play(clock, video, adapter, event_sink, should_stop=should_stop)
+
+    assert outcome.status is LessonStatus.ABORTED
+    assert video.ended is True
+    assert video.seek_calls == []  # 没有回退重播
+    kinds = event_sink.kinds()
+    assert "lesson.retry" not in kinds
+    assert "lesson.failed" not in kinds
+
+
+async def test_on_poll_is_called_every_poll_cycle(event_sink: MemorySink) -> None:
+    """on_poll 每个轮询周期回调一次（上层用它累计时长/心跳）。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+    reads = 0
+
+    def progress() -> float:
+        nonlocal reads
+        reads += 1
+        return 100.0 if reads >= 3 else 50.0
+
+    ticks: list[float] = []
+    outcome = await _play(
+        clock,
+        video,
+        FakeAdapter(progress_fn=progress),
+        event_sink,
+        on_poll=lambda: ticks.append(clock.now()),
+    )
+
+    assert outcome.status is LessonStatus.COMPLETED
+    assert reads == 3
+    assert len(ticks) >= reads  # 每个轮询周期都有回调（含完成那一轮）
+    assert ticks == sorted(ticks)
+
+
+async def test_control_callback_errors_do_not_break_playback(
+    event_sink: MemorySink,
+) -> None:
+    """回调抛异常只记 warning：should_stop 按未请求处理、on_poll 不影响播放。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+
+    def boom_stop() -> bool:
+        raise RuntimeError("should_stop 炸了")
+
+    def boom_poll() -> None:
+        raise RuntimeError("on_poll 炸了")
+
+    outcome = await _play(
+        clock,
+        video,
+        FakeAdapter(progress_fn=lambda: 100.0),
+        event_sink,
+        should_stop=boom_stop,
+        on_poll=boom_poll,
+    )
+
+    assert outcome.status is LessonStatus.COMPLETED

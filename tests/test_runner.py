@@ -4,7 +4,8 @@
 
 1. 学习模式跳过已完成；复习模式全量；start_from 生效；
 2. 失败隔离：1 节失败后继续；连续 2 节失败 → 停止（原因写明）；
-3. pause / stop 在课时边界生效（stop 后不再调用下一节）；
+3. pause / stop 在**课时内**即时生效（should_stop 注入）：stop 后当前课时按 ABORTED 收尾、
+   不再调用下一节；pause 收尾当前课时后等待 resume，再重入同一节（T15/B9）；
 4. 时长上限：limit_total_minutes=0.01 用虚拟时钟 → 正常停止（不是失败）；
 5. 事件序列包含 lesson.start / done / failed 与 course.done；
 6. 全部用例 < 2s（注入 clock / sleep，绝不真等）。
@@ -30,8 +31,20 @@ from core.events import (
     StopReason,
     parse_event,
 )
-from core.platform.base import Catalog, Lesson
-from core.playback.lesson_runner import LessonOutcome, LessonStatus, PlaybackConfig
+from core.platform.base import Catalog, Lesson, PlatformProgress, ProgressSource
+from core.playback.lesson_runner import (
+    JS_PAUSE_VIDEO,
+    LessonOutcome,
+    LessonStatus,
+    PlaybackConfig,
+    learn_lesson,
+)
+from core.playback.video_control import (
+    JS_APPLY_SETTINGS,
+    JS_PLAY,
+    JS_READ_STATE,
+    JS_SEEK,
+)
 from core.runner import (
     RunConfig,
     Runner,
@@ -177,6 +190,187 @@ class FakeLearner:
             )
         )
         return _failed(status)
+
+
+class ControlAwareLearner:
+    '''假 learn_lesson（控制感知版）：每个 poll 查 config.should_stop，命中返回 ABORTED。
+
+    与真 learn_lesson 对齐的三点：① 每个 poll 先回调 on_poll 再查 should_stop；
+    ② 命中返回 ``LessonStatus.ABORTED`` 且不发 lesson.failed；③ 每个 poll 推进虚拟时钟
+    （模拟播放耗时），这样「课时内命中时长上限」不用真等。
+    '''
+
+    def __init__(
+        self,
+        *,
+        clock: FakeClock | None = None,
+        polls_per_call: int = 6,
+        advance_s: float = 0.05,
+        on_poll: Callable[[int, int], None] | None = None,
+    ) -> None:
+        self.clock = clock
+        self.polls_per_call = polls_per_call
+        self.advance_s = advance_s
+        #: 测试钩子：每个 poll 回调 (lesson.index, poll)，用来在课时内按按钮
+        self.on_poll = on_poll
+        #: 每次调用实际跑过的 poll 数（验证「课时内就退出」）
+        self.poll_counts: list[int] = []
+        self.calls: list[int] = []
+
+    async def __call__(
+        self,
+        page: object,
+        adapter: object,
+        lesson: Lesson,
+        config: PlaybackConfig,
+        sink: object,
+    ) -> LessonOutcome:
+        self.calls.append(lesson.index)
+        polls = 0
+        sink.emit(LessonStart(lesson_index=lesson.index, lesson_title=lesson.title))
+        for poll in range(self.polls_per_call):
+            polls += 1
+            if self.on_poll is not None:
+                self.on_poll(lesson.index, poll)
+            if config.should_stop is not None and config.should_stop():
+                self.poll_counts.append(polls)
+                return LessonOutcome(
+                    status=LessonStatus.ABORTED,
+                    reason='控制中止（假 learner）',
+                    platform_progress=40.0,
+                )
+            if self.clock is not None:
+                self.clock.advance(self.advance_s)
+        self.poll_counts.append(polls)
+        sink.emit(
+            LessonDone(
+                lesson_index=lesson.index,
+                lesson_title=lesson.title,
+                platform_progress=100.0,
+                duration_s=600.0,
+            )
+        )
+        return _completed()
+
+
+# ---- 集成测试用迷你假页（真 learn_lesson + 真 Runner 的接线验证，不启浏览器）----
+
+
+class _MiniVideo:
+    '''迷你 ``<video>``：按虚拟时钟前进，支持 play / pause / seek。'''
+
+    def __init__(self, duration: float = 60.0) -> None:
+        self.duration = duration
+        self.current_time = 0.0
+        self.paused = True
+        self.ended = False
+        self.play_calls = 0
+        self.pause_calls = 0
+
+    def tick(self, elapsed: float) -> None:
+        if self.paused or self.ended:
+            return
+        self.current_time = min(self.duration, self.current_time + elapsed)
+        if self.current_time >= self.duration:
+            self.ended = True
+            self.paused = True
+
+    def snapshot(self) -> dict[str, object]:
+        return {
+            'currentTime': self.current_time,
+            'duration': self.duration,
+            'paused': self.paused,
+            'ended': self.ended,
+            'muted': False,
+            'playbackRate': 1.0,
+            'readyState': 4,
+        }
+
+
+class _MiniPage:
+    '''只实现 video_control / lesson_runner 需要的 ``evaluate``（按 JS 常量分发）。'''
+
+    def __init__(self, video: _MiniVideo) -> None:
+        self.video = video
+
+    async def evaluate(self, expression: str, arg: object = None) -> object:
+        if expression is JS_READ_STATE:
+            return self.video.snapshot()
+        if expression is JS_APPLY_SETTINGS:
+            return True
+        if expression is JS_PLAY:
+            self.video.play_calls += 1
+            self.video.paused = False
+            return True
+        if expression is JS_SEEK:
+            self.video.current_time = max(0.0, float(arg[0]))  # type: ignore[index]
+            self.video.ended = False
+            return True
+        if expression is JS_PAUSE_VIDEO:
+            self.video.pause_calls += 1
+            self.video.paused = True
+            return True
+        raise AssertionError(f'假 page 收到未知脚本：{expression[:40]}')
+
+
+class _MiniAdapter:
+    '''目录 + 播放都要的最小适配器（真 learn_lesson 走它，进度由可注入函数给）。'''
+
+    id = 'mini'
+    display_name = '迷你适配器'
+
+    def __init__(
+        self,
+        lessons: tuple[Lesson, ...] = (),
+        progress_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self.lessons = lessons
+        self.progress_fn = progress_fn
+        self.activate_calls = 0
+        self.progress_calls = 0
+
+    async def catalog(self, page: object) -> Catalog:
+        return Catalog(
+            platform_id=self.id,
+            lessons=self.lessons,
+            course_title='迷你课程',
+            course_id='mini',
+        )
+
+    async def activate(self, page: object, lesson: Lesson) -> None:
+        self.activate_calls += 1
+
+    async def is_active(self, page: object, lesson: Lesson) -> bool:
+        return True
+
+    async def progress(self, page: object, lesson: Lesson | None = None) -> PlatformProgress:
+        self.progress_calls += 1
+        if self.progress_fn is None:
+            percent = min(99.0, self.progress_calls * 10.0)
+        else:
+            percent = self.progress_fn()
+        return PlatformProgress(lesson_percent=percent, source=ProgressSource.DOM)
+
+    async def overlays(self, page: object) -> tuple[object, ...]:
+        return ()
+
+
+def _mini_playback(clock: FakeClock, video: _MiniVideo) -> PlaybackConfig:
+    '''给真 learn_lesson 的虚拟时钟配置：所有等待瞬时完成、播放按 sleep 前进。'''
+
+    async def fake_sleep(delay: float) -> None:
+        clock.advance(delay)
+        video.tick(delay)
+
+    return PlaybackConfig(
+        poll_s=0.05,
+        stall_s=10.0,
+        confirm_s=0.05,
+        activation_timeout_s=0.2,
+        video_ready_timeout_s=0.1,
+        clock=clock,
+        sleep=fake_sleep,
+    )
 
 
 def _runner(
@@ -596,3 +790,190 @@ def test_run_config_validation() -> None:
         RunConfig(max_consecutive_failures=-1)
     with pytest.raises(ValueError):
         RunConfig(courses=('   ',))
+
+
+# ---------------------------------------------------------------------------
+# 6. 课时内即时生效（T15/B9）：stop / pause / 时长上限不再等课时边界
+# ---------------------------------------------------------------------------
+
+
+async def test_stop_takes_effect_inside_lesson_not_at_boundary() -> None:
+    '''课时内第 3 个 poll 按停止：当前课时 ABORTED 收尾（不计失败），不再调用下一节。'''
+    sink = MemorySink()
+    clock = FakeClock()
+    holder: dict[str, Runner] = {}
+
+    def press_stop(index: int, poll: int) -> None:
+        if index == 0 and poll == 2:  # 第 3 个 poll
+            holder['runner'].stop()
+
+    learner = ControlAwareLearner(clock=clock, polls_per_call=50, on_poll=press_stop)
+    runner = _runner(_lessons(3), sink=sink, clock=clock, learner=learner)
+    holder['runner'] = runner
+    state = await runner.start()
+
+    assert learner.calls == [0]  # 停止后不再进入下一节
+    assert learner.poll_counts == [3]  # 第 3 个 poll 就退出（课时内，不是播完）
+    assert state.lessons_aborted == 1
+    assert state.lessons_failed == 0  # ABORTED 不计失败
+    assert state.lessons_done == 0
+    assert state.stop_cause is RunStopCause.USER_STOPPED
+    assert state.stop_reason is StopReason.USER_STOPPED
+    assert state.phase is RunPhase.FINISHED
+    assert '课时内' in state.stop_detail
+    # 事件序列：控制中止不发 lesson.failed（和 M1 的 ABORTED 口径一致）
+    assert _kinds(sink) == ('catalog.detected', 'lesson.start', 'course.done', 'run.finished')
+    course = [event for event in sink.events if event.kind == 'course.done'][0]
+    assert (course.total, course.completed, course.failed) == (3, 0, 0)
+    assert course.stopped_reason is StopReason.USER_STOPPED
+    finished = sink.events[-1]
+    assert isinstance(finished, RunFinished)
+    assert finished.lessons_failed == 0  # 整轮口径同样不含 aborted
+
+
+async def test_pause_takes_effect_inside_lesson_and_reenters_same_lesson() -> None:
+    '''课时内按暂停：收尾当前课时 → 等 resume → 重入同一节并播完（不记失败/不记 aborted）。'''
+    sink = MemorySink()
+    clock = FakeClock()
+    holder: dict[str, Runner] = {}
+    slept: list[float] = []
+    paused_once = {'done': False}
+
+    def press_pause(index: int, poll: int) -> None:
+        if index == 0 and poll == 2 and not paused_once['done']:
+            paused_once['done'] = True
+            holder['runner'].pause()
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+        holder['runner'].resume()
+
+    learner = ControlAwareLearner(clock=clock, polls_per_call=5, on_poll=press_pause)
+    runner = _runner(_lessons(2), sink=sink, clock=clock, learner=learner, sleep=fake_sleep)
+    holder['runner'] = runner
+    state = await runner.start()
+
+    assert slept  # 暂停等待发生在课时内（不是课时边界）
+    assert learner.calls == [0, 0, 1]  # 暂停后重入第 0 节，再跑第 1 节
+    assert state.lessons_done == 2
+    assert state.lessons_aborted == 0  # 暂停中断不构成课时结论
+    assert state.lessons_failed == 0
+    assert state.stop_cause is RunStopCause.COMPLETED
+    assert [outcome.status for outcome in state.outcomes] == [
+        LessonStatus.COMPLETED,
+        LessonStatus.COMPLETED,
+    ]
+    starts = [event for event in sink.events if event.kind == 'lesson.start']
+    assert [event.lesson_index for event in starts] == [0, 0, 1]
+    assert 'lesson.failed' not in _kinds(sink)
+
+
+async def test_time_limit_triggers_inside_lesson_and_ends_normally() -> None:
+    '''时长上限在课时内命中：正常结束（TIME_LIMIT）、aborted 不计失败。'''
+    sink = MemorySink()
+    clock = FakeClock()
+    learner = ControlAwareLearner(clock=clock, polls_per_call=100, advance_s=0.05)
+    config = RunConfig(courses=(COURSE_URL,), limit_total_minutes=0.005)  # 0.3s
+    state = await _runner(
+        _lessons(3), config=config, sink=sink, clock=clock, learner=learner
+    ).start()
+
+    assert learner.poll_counts[0] < 100  # 课时内就中止，没跑满假 learner 的 100 个 poll
+    assert state.stop_cause is RunStopCause.TIME_LIMIT
+    assert state.stop_reason is StopReason.TIME_LIMIT
+    assert state.phase is RunPhase.FINISHED  # 正常结束，不是 FAILED
+    assert '总时长上限' in state.stop_detail
+    assert state.lessons_aborted == 1
+    assert state.lessons_failed == 0
+    assert state.lessons_done == 0
+    course = [event for event in sink.events if event.kind == 'course.done'][0]
+    assert (course.completed, course.failed) == (0, 0)  # course.done 的失败数不含 aborted
+    finished = sink.events[-1]
+    assert isinstance(finished, RunFinished)
+    assert finished.lessons_failed == 0
+
+
+async def test_stop_inside_lesson_end_to_end_with_real_learner() -> None:
+    '''接线验证：Runner.stop() → PlaybackConfig.should_stop → 真 learn_lesson 优雅暂停。'''
+    clock = FakeClock()
+    video = _MiniVideo(duration=600.0)
+    page = _MiniPage(video)
+    sink = MemorySink()
+    holder: dict[str, Runner] = {}
+    adapter = _MiniAdapter(_lessons(2))
+
+    def progress() -> float:
+        if adapter.progress_calls >= 3:  # 第 3 个 poll 时按停止
+            holder['runner'].stop()
+        return min(99.0, adapter.progress_calls * 10.0)
+
+    adapter.progress_fn = progress
+    runner = Runner(
+        RunConfig(courses=(COURSE_URL,), max_lessons=1),
+        sink=sink,
+        page=page,
+        adapter=adapter,
+        learner=learn_lesson,
+        clock=clock,
+        playback_config=_mini_playback(clock, video),
+    )
+    holder['runner'] = runner
+    state = await runner.start()
+
+    assert adapter.progress_calls == 3  # 命中后一个 poll 内退出
+    assert video.play_calls == 1  # 已经播起来了（不是等课时播完）
+    assert video.pause_calls == 1  # 优雅收尾：暂停 <video>
+    assert video.paused is True
+    assert state.stop_cause is RunStopCause.USER_STOPPED
+    assert state.lessons_aborted == 1
+    assert state.lessons_failed == 0
+    assert state.lessons_done == 0
+    assert _kinds(sink) == ('catalog.detected', 'lesson.start', 'course.done', 'run.finished')
+
+
+async def test_pause_inside_lesson_end_to_end_reenters_same_lesson() -> None:
+    '''接线验证：课时内 pause → ABORTED 收尾 → resume 后真 learn_lesson 重入同一节并播完。'''
+    clock = FakeClock()
+    video = _MiniVideo(duration=600.0)
+    page = _MiniPage(video)
+    sink = MemorySink()
+    holder: dict[str, Runner] = {}
+    resumed = {'done': False}
+    adapter = _MiniAdapter(_lessons(1))
+
+    async def runner_sleep(delay: float) -> None:
+        # 暂停等待：第一次 sleep 就 resume（不真等）
+        resumed['done'] = True
+        holder['runner'].resume()
+
+    def progress() -> float:
+        if adapter.progress_calls == 3 and not resumed['done']:
+            holder['runner'].pause()
+        return min(100.0, adapter.progress_calls * 10.0)
+
+    adapter.progress_fn = progress
+    runner = Runner(
+        RunConfig(courses=(COURSE_URL,), max_lessons=1),
+        sink=sink,
+        page=page,
+        adapter=adapter,
+        learner=learn_lesson,
+        clock=clock,
+        sleep=runner_sleep,
+        playback_config=_mini_playback(clock, video),
+    )
+    holder['runner'] = runner
+    state = await runner.start()
+
+    assert adapter.activate_calls == 2  # resume 后重新进入同一课时
+    assert adapter.progress_calls >= 10  # 进度续上了（平台进度保留）
+    assert state.lessons_done == 1
+    assert state.lessons_aborted == 0  # 暂停中断不构成课时结论
+    assert state.lessons_failed == 0
+    assert state.stop_cause is RunStopCause.COMPLETED
+    assert [outcome.status for outcome in state.outcomes] == [LessonStatus.COMPLETED]
+    starts = [event for event in sink.events if event.kind == 'lesson.start']
+    assert [event.lesson_index for event in starts] == [0, 0]  # 两次进入同一节
+    assert 'lesson.failed' not in _kinds(sink)
+    assert video.pause_calls == 1
+    assert video.paused is False  # 重入后继续播放

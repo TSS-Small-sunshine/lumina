@@ -25,9 +25,32 @@
 | INTERRUPTED_OVERLAY | 干扰（验证码/弹窗）在 ``overlay_wait_s`` 内没消失 | ``lesson.failed`` / ``FailureReason.HUMAN_TIMEOUT`` |
 | FAILED_ACTIVATION | 选课/激活超时 | ``lesson.failed`` / ``FailureReason.ACTIVATE_TIMEOUT`` |
 | FAILED_PLAYER | ``<video>`` 不就绪 / 播放期异常（上游 F3/F8） | ``lesson.failed`` / ``FailureReason.PLAYBACK_ERROR`` |
+| ABORTED | 上层控制（停止 / 暂停 / 时长上限）在课时内命中 | **不发** ``lesson.failed``（不计失败统计） |
 
 事件契约：只发 :mod:`core.events` 里**已有**的事件（lesson.start / lesson.retry / lesson.done /
 lesson.failed / overlay.detected / human.required），不新增 kind、不改字段。
+
+## 控制注入：课时内即时生效（需求 B9）
+
+M2 的 ``Runner.pause/stop`` 与时长上限原本只能在课时边界生效（最长延迟 = 当前课时剩余
+时长）。本模块给 :class:`PlaybackConfig` 增加两个可注入回调：
+
+* ``should_stop: Callable[[], bool] | None`` —— **每个 poll 周期**查一次，覆盖：等激活、
+  等 ``<video>`` 就绪、干扰等待、播完后的确认窗口、回退重播前后、停滞恢复；
+  命中即**优雅收尾**：暂停 ``<video>``、不再读进度/不再等待、返回
+  :attr:`LessonStatus.ABORTED`，**不向上抛异常**；
+* ``on_poll: Callable[[], None] | None`` —— 每个 poll 周期回调一次，供上层做时长统计
+  （回调抛异常只记 warning，绝不影响播放）。
+
+``ABORTED`` 与 ``FAILED_*`` 的区别（上层记账口径依赖它）：
+
+* ``ABORTED`` = **上层主动叫停**（用户按停止/暂停、或到达时长上限），不是平台侧的失败：
+  不发 ``lesson.failed``、不进失败计数，由上层决定「暂停等待后重入该课时」还是「结束整轮」；
+* ``FAILED_*`` = 播放内核自己判定的失败：发 ``lesson.failed`` 并带 ``FailureReason``，
+  计入失败统计。
+
+中止时**不迁移内部 ``LessonState``**（state_machine 只有 7 个状态，本任务不新增）：
+状态停在当前阶段，中止只体现在 ``LessonOutcome.status`` 上（结论级状态，不是状态机状态）。
 
 状态机：内部按 :mod:`core.playback.state_machine` 的 ``LessonState`` 逐步迁移
 （SELECTING → ACTIVE → PLAYING → VERIFYING → COMPLETED / FAILED）；
@@ -44,6 +67,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from typing import Final
 
 from core.events import (
     EventSink,
@@ -69,6 +93,7 @@ from core.playback.video_control import (
 )
 
 __all__ = [
+    "JS_PAUSE_VIDEO",
     "LessonOutcome",
     "LessonStatus",
     "PlaybackConfig",
@@ -91,6 +116,21 @@ async def _default_sleep(delay: float) -> None:
     await asyncio.sleep(delay)
 
 
+#: 控制中止时暂停 ``<video>``（优雅收尾用；JS 片段与 video_control 的常量同风格暴露，
+#: 假 page 按常量分发即可证明测试跑的是同一段脚本）。
+JS_PAUSE_VIDEO: Final = """
+() => {
+  const v = document.querySelector('video');
+  if (!v) return false;
+  if (!v.paused) v.pause();
+  return true;
+}
+"""
+
+#: 控制中止的人话原因（ABORTED 结论里统一用它，具体触发方由上层解释）。
+_CONTROL_ABORT_REASON = "上层请求中止（停止 / 暂停 / 到达时长上限），课时内立即收尾"
+
+
 class LessonStatus(StrEnum):
     """单课时的结论（需求 B10：每次停止都要能读出一句人话）。"""
 
@@ -101,6 +141,9 @@ class LessonStatus(StrEnum):
     FAILED_ACTIVATION = "failed_activation"
     #: 补充项：``<video>`` 未就绪或播放期出现未分类异常（对应上游 F3/F8）。
     FAILED_PLAYER = "failed_player"
+    #: 控制中止（B9）：上层 ``should_stop`` 命中（停止 / 暂停 / 时长上限）后的优雅收尾。
+    #: **不是失败**：不发 ``lesson.failed``、不计入失败统计，由上层决定重入还是结束整轮。
+    ABORTED = "aborted"
 
 
 #: 失败状态 → 事件里的 ``FailureReason``（复用 core.events 已有词汇，不新增）。
@@ -136,6 +179,10 @@ class PlaybackConfig:
         overlay_episode_limit: 单课干扰「出现-消失」次数的上限（防抖动型死循环）。
         clock: 时间源（默认 ``time.monotonic``，测试注入虚拟时钟）。
         sleep: 等待函数（默认 ``asyncio.sleep``，测试注入快进实现）。
+        should_stop: 控制注入（B9）：每个 poll 周期查一次，返回 ``True`` 表示上层要求
+            停止 / 暂停 / 到达时长上限；命中后优雅收尾（暂停播放、不再等待）并返回
+            :attr:`LessonStatus.ABORTED`；``None`` = 不查（M1 单独使用时的默认）。
+        on_poll: 每个 poll 周期回调一次（供上层做时长统计）；抛异常只记 warning。
     """
 
     mute: bool = True
@@ -156,6 +203,8 @@ class PlaybackConfig:
     overlay_episode_limit: int = 20
     clock: ClockFn = _default_clock
     sleep: SleepFn = _default_sleep
+    should_stop: Callable[[], bool] | None = None
+    on_poll: Callable[[], None] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "rate", clamp_rate(self.rate))
@@ -220,6 +269,15 @@ class LessonOutcome:
         """是否成功完成（唯一成功态是 COMPLETED）。"""
         return self.status is LessonStatus.COMPLETED
 
+    @property
+    def aborted(self) -> bool:
+        """是否因上层控制（停止 / 暂停 / 时长上限）优雅中止。
+
+        **不是失败**：``aborted`` 与 ``ok`` 都返回 ``False`` 的是失败；``aborted`` 为
+        ``True`` 时上层不应把它计入失败统计（见 :class:`LessonStatus.ABORTED`）。
+        """
+        return self.status is LessonStatus.ABORTED
+
 
 @dataclass(slots=True)
 class _LessonRun:
@@ -281,6 +339,61 @@ def _failure(run: _LessonRun, status: LessonStatus, reason: str) -> LessonOutcom
 
 
 # ---------------------------------------------------------------------------
+# 控制注入（B9）：should_stop / on_poll 的读取与优雅收尾
+# ---------------------------------------------------------------------------
+
+
+def _stop_requested(config: PlaybackConfig) -> bool:
+    """查一次控制回调：未注入 = 不停止；回调抛异常按「未请求」处理（不能由回调炸掉播放）。"""
+    callback = config.should_stop
+    if callback is None:
+        return False
+    try:
+        return bool(callback())
+    except Exception as err:
+        LOGGER.warning("should_stop 回调抛异常（按未请求停止继续）：%r", err)
+        return False
+
+
+def _poll_tick(config: PlaybackConfig) -> None:
+    """通知上层一个轮询周期；回调抛异常只记 warning（统计不能影响播放）。"""
+    callback = config.on_poll
+    if callback is None:
+        return
+    try:
+        callback()
+    except Exception as err:
+        LOGGER.warning("on_poll 回调抛异常（忽略）：%r", err)
+
+
+async def _pause_video(page: VideoPage) -> bool:
+    """暂停 ``<video>``（优雅收尾用）；错误 / 页面上没有播放器都不抛给上层。"""
+    try:
+        return await page.evaluate(JS_PAUSE_VIDEO) is True
+    except Exception as err:
+        LOGGER.warning("控制中止时暂停播放失败（忽略，继续收尾）：%r", err)
+        return False
+
+
+def _aborted(run: _LessonRun, reason: str) -> LessonOutcome:
+    """构造控制中止结论：**不迁移内部状态机、不发 lesson.failed**（不计失败统计）。"""
+    return LessonOutcome(
+        status=LessonStatus.ABORTED,
+        reason=reason,
+        platform_progress=run.last_progress,
+        retries=run.retries,
+        duration_s=run.duration_s,
+    )
+
+
+async def _abort_gracefully(page: VideoPage, run: _LessonRun, reason: str) -> LessonOutcome:
+    """优雅收尾：暂停播放 → 返回 ABORTED（不再等待、不抛异常）。"""
+    paused = await _pause_video(page)
+    LOGGER.info("课时内控制中止（暂停播放=%s）：%s", paused, reason)
+    return _aborted(run, reason)
+
+
+# ---------------------------------------------------------------------------
 # 适配器调用：辅助信息读取失败要降级，不能因为一次读失败毁掉整节课
 # ---------------------------------------------------------------------------
 
@@ -318,9 +431,16 @@ async def _wait_activated(
     lesson: Lesson,
     config: PlaybackConfig,
 ) -> bool:
-    """轮询 ``is_active``，上限 ``activation_timeout_s``（替代上游「再点一次再说」）。"""
+    """轮询 ``is_active``，上限 ``activation_timeout_s``（替代上游「再点一次再说」）。
+
+    每个 poll 周期都查 :attr:`PlaybackConfig.should_stop`：命中返回 ``False``，
+    由调用方用 :func:`_stop_requested` 区分「控制在等激活时命中」与「激活超时」。
+    """
     deadline = config.now() + config.activation_timeout_s
     while True:
+        _poll_tick(config)
+        if _stop_requested(config):
+            return False
         if await adapter.is_active(page, lesson):
             return True
         remaining = deadline - config.now()
@@ -330,9 +450,16 @@ async def _wait_activated(
 
 
 async def _wait_video_ready(page: VideoPage, config: PlaybackConfig) -> VideoState | None:
-    """等 ``<video>`` 就绪（``duration`` > 0），上限 ``video_ready_timeout_s``。"""
+    """等 ``<video>`` 就绪（``duration`` > 0），上限 ``video_ready_timeout_s``。
+
+    每个 poll 周期都查 ``should_stop``：命中返回 ``None``（调用方据此判 ABORTED，
+    而不是 ``FAILED_PLAYER``）。
+    """
     deadline = config.now() + config.video_ready_timeout_s
     while True:
+        _poll_tick(config)
+        if _stop_requested(config):
+            return None
         state = await read_video_state(page)
         if state is not None and state.is_ready:
             return state
@@ -357,6 +484,10 @@ async def _recover_playback(
     if config.recover_attempts <= 0:
         return None
     for _ in range(config.recover_attempts):
+        _poll_tick(config)
+        if _stop_requested(config):
+            # 控制命中：别把「用户叫停」误判成 FAILED_STALL，交给调用方走 ABORTED
+            return None
         await play_video(page)
         await config.wait(config.poll_s * 2)
         state = await read_video_state(page)
@@ -405,7 +536,15 @@ def _emit_overlay_resolved(sink: EventSink, overlays: tuple[Overlay, ...]) -> No
 
 
 def _emit_terminal(sink: EventSink, lesson: Lesson, outcome: LessonOutcome) -> None:
-    """发终态事件：成功 → lesson.done；失败 → lesson.failed（带 FailureReason）。"""
+    """发终态事件：成功 → lesson.done；失败 → lesson.failed（带 FailureReason）。
+
+    ``ABORTED`` **不发任何课时终态事件**：控制中止不是失败，发 ``lesson.failed`` 会把
+    用户叫停混进失败统计；它也不是完成，发 ``lesson.done`` 会虚报进度。事件流里表现为
+    ``lesson.start`` 后直接接上层事件（与 skip 的处理口径一致，见 core/runner.py）。
+    """
+    if outcome.status is LessonStatus.ABORTED:
+        LOGGER.info("课时被上层控制中止，不发 lesson.failed（不计失败统计）：%s", lesson.title)
+        return
     if outcome.status is LessonStatus.COMPLETED:
         sink.emit(
             LessonDone(
@@ -475,6 +614,10 @@ async def _play_loop(
     overlay_episodes = 0
 
     while True:
+        # 控制注入（B9）：每个 poll 周期先查停止/暂停/时长上限，命中即优雅收尾。
+        _poll_tick(config)
+        if _stop_requested(config):
+            return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
         now = config.now()
         video = await read_video_state(page)
         if (
@@ -565,6 +708,9 @@ async def _play_loop(
                     LessonStatus.FAILED_PROGRESS,
                     _progress_failure_reason(config, run, percent, baseline, gained),
                 )
+            if _stop_requested(config):
+                # 回退重播前再查一次：别在用户叫停后又 seek/play 一轮
+                return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
             run.retries += 1
             progress_at_retry = percent
             target = seek_target_for_progress(percent, duration, config.seek_back_margin_s)
@@ -606,6 +752,9 @@ async def _play_loop(
             stall_at = now
         elif now - stall_at >= config.stall_s:
             recovered = await _recover_playback(page, config, stall_position)
+            if _stop_requested(config):
+                # 停在恢复探测期间被叫停：按控制中止收尾，不能误判成 FAILED_STALL
+                return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
             if recovered is not None:
                 stall_position = recovered
                 stall_at = config.now()
@@ -627,7 +776,13 @@ async def _drive_lesson(
     sink: EventSink,
     run: _LessonRun,
 ) -> LessonOutcome:
-    """跑完一节课的全部阶段，只返回结论；终态事件由 :func:`learn_lesson` 统一发。"""
+    """跑完一节课的全部阶段，只返回结论；终态事件由 :func:`learn_lesson` 统一发。
+
+    每个「等」的阶段（激活 / 播放器就绪 / 播放循环）都查 ``should_stop``：命中时
+    优雅收尾成 ``ABORTED``，不会被误判成 ``FAILED_ACTIVATION`` / ``FAILED_PLAYER``。
+    """
+    if _stop_requested(config):
+        return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
     run.advance(LessonState.SELECTING)
     try:
         await adapter.activate(page, lesson)
@@ -636,6 +791,8 @@ async def _drive_lesson(
         LOGGER.warning("激活课时失败（%s）：%s", lesson.title, err)
         return _failure(run, LessonStatus.FAILED_ACTIVATION, f"激活课时失败：{err!r}")
     if not activated:
+        if _stop_requested(config):
+            return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
         return _failure(
             run,
             LessonStatus.FAILED_ACTIVATION,
@@ -644,6 +801,8 @@ async def _drive_lesson(
     run.advance(LessonState.ACTIVE)
     video = await _wait_video_ready(page, config)
     if video is None:
+        if _stop_requested(config):
+            return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
         return _failure(
             run,
             LessonStatus.FAILED_PLAYER,
@@ -651,6 +810,8 @@ async def _drive_lesson(
         )
     run.duration_s = video.duration
     run.advance(LessonState.PLAYING)
+    if _stop_requested(config):
+        return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
     await _start_playback(page, config)
     return await _play_loop(page, adapter, lesson, config, sink, run, video)
 
@@ -666,6 +827,8 @@ async def learn_lesson(
 
     流程（每步都有上限）：
 
+    0. 每个 poll 周期先查 ``config.should_stop``：停止 / 暂停 / 时长上限命中 → 暂停播放、
+       不再等待，返回 ``ABORTED``（不发 ``lesson.failed``、不计失败统计，需求 B9）；
     1. ``adapter.activate`` → 轮询 ``is_active``（≤ ``activation_timeout_s``）；
     2. 等 ``<video>`` 就绪（``duration`` > 0，≤ ``video_ready_timeout_s``）；
     3. 静音 + 倍速 + play；
@@ -685,7 +848,8 @@ async def learn_lesson(
 
     Returns:
         :class:`LessonOutcome`；**不抛异常**（播放期异常统一归为 FAILED_PLAYER），
-        便于上层做失败隔离（需求 E6）。
+        便于上层做失败隔离（需求 E6）。控制回调命中时返回 ``ABORTED``（``ok`` 与
+        ``aborted`` 属性可区分三种结论：成功 / 失败 / 控制中止）。
 
     示例::
 
