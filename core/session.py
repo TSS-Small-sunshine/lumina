@@ -8,7 +8,12 @@
 * 页面默认超时显式设成**有限值**：上游把默认超时设成 24 小时（timing.yaml
   ``PAGE_DEFAULT_TIMEOUT_MS``），任何漏配的等待都可能挂一整天；
 * ``close()`` 必须幂等并吞掉 ``TargetClosedError``：用户手动关窗、浏览器崩溃、
-  程序退出三条路径都会走到 ``close()``，不能因为「已经关了」而抛异常盖住真实错误。
+  程序退出三条路径都会走到 ``close()``，不能因为「已经关了」而抛异常盖住真实错误；
+* **登录态双保险**（2026-12-15 真机证据，见 ``spec/auth.md`` §8）：智慧树关键 cookie
+  是 **session cookie**（没有 ``expires``），Chromium 一关就丢，持久 profile 只能保住
+  localStorage / 普通 cookie。所以 ``open()`` 启动后先把 storage_state 里的 cookies
+  注入上下文，``save_state()`` / ``close()`` 再导出；导出走「临时文件 + ``Path.replace``
+  原子替换」，失败只警告绝不抛。
 
 M0 只做生命周期，**不做登录自动化**（登录态判定见 :mod:`core.auth`）。
 """
@@ -17,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import sys
 import uuid
@@ -40,6 +46,7 @@ __all__ = [
     "BrowserSession",
     "BrowserSessionError",
     "SessionConfig",
+    "default_state_path",
     "main",
 ]
 
@@ -51,6 +58,18 @@ REPO_ROOT: Final = Path(__file__).resolve().parent.parent
 PROFILE_ROOT: Final = REPO_ROOT / "userdata"
 #: 默认 profile 目录：登录态跟随程序目录走，拷走即用。
 DEFAULT_PROFILE_DIR: Final = PROFILE_ROOT / "browser-profile"
+#: 登录态快照（Playwright ``storage_state``）文件名后缀：``<profile 目录名>-storage.json``。
+STATE_FILE_SUFFIX: Final = "-storage.json"
+
+
+def default_state_path(profile_dir: Path) -> Path:
+    """由 profile 目录推导默认登录态快照路径：``userdata/<profile 目录名>-storage.json``。
+
+    state 文件必须和 profile 目录分开：profile 里的 ``Network/Cookies`` 是 Chromium
+    私有格式，且**不保证**落 session cookie；导出成 JSON 才能稳定复用（spec/auth.md §8）。
+    """
+    directory = Path(profile_dir)
+    return directory.parent / f"{directory.name}{STATE_FILE_SUFFIX}"
 
 #: 支持的浏览器通道。二者都用系统已安装的浏览器，**不下载 Chrome for Testing**。
 SUPPORTED_CHANNELS: Final = ("msedge", "chrome")
@@ -100,6 +119,41 @@ def _version_hint(err: BaseException) -> str:
     return " ".join(hints)
 
 
+#: ``add_cookies`` 能吃、且 ``storage_state`` 会导出的 cookie 字段。其余字段（如新版才有的
+#: ``partitionKey``）在这里丢掉：整批 cookie 里只要有一条字段不被当前 Playwright 接受，
+#: 注入就会整批失败，宁可少带不可全废。
+_ADD_COOKIE_KEYS: Final = frozenset(
+    {"name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite", "url"}
+)
+
+
+def _cookie_for_add(raw: dict[str, object]) -> dict[str, object] | None:
+    """把 ``storage_state`` 的一条 cookie 收窄成 ``add_cookies`` 能吃的字段。
+
+    返回 ``None`` 表示这条不合法（没有名字 / 既没 url 也没 domain），调用方丢弃。
+    """
+    name = raw.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    if not raw.get("url") and not raw.get("domain"):
+        return None
+    return {key: raw[key] for key in _ADD_COOKIE_KEYS if key in raw}
+
+
+def _count_state_cookies(path: Path, state: object) -> int:
+    """数一下导出的 cookie 条数：优先用 ``storage_state`` 返回值，拿不到就回读文件。"""
+    if isinstance(state, dict):
+        cookies = state.get("cookies")
+        if isinstance(cookies, list):
+            return len(cookies)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    cookies = payload.get("cookies") if isinstance(payload, dict) else None
+    return len(cookies) if isinstance(cookies, list) else 0
+
+
 @dataclass(frozen=True, slots=True)
 class SessionConfig:
     """浏览器会话配置（可配项全部收在这里，UI 设置页以后直接映射）。
@@ -114,6 +168,8 @@ class SessionConfig:
         navigation_timeout_ms: 导航默认超时（ms），必须 > 0。
         locale: 浏览器语言（影响登录页/播放器文案）。
         slow_mo_ms: 每次操作的额外延迟（调试用，默认 0）。
+        state_path: 登录态快照（Playwright ``storage_state`` JSON）路径；``None`` 时
+            按 profile 目录推导成 ``userdata/<profile 目录名>-storage.json``。
     """
 
     profile_dir: Path = DEFAULT_PROFILE_DIR
@@ -125,8 +181,16 @@ class SessionConfig:
     navigation_timeout_ms: int = DEFAULT_NAVIGATION_TIMEOUT_MS
     locale: str = "zh-CN"
     slow_mo_ms: int = 0
+    state_path: Path | None = None
 
     def __post_init__(self) -> None:
+        # frozen dataclass：默认值依赖 profile_dir，只能在 __post_init__ 里补回去。
+        if not isinstance(self.profile_dir, Path):
+            object.__setattr__(self, "profile_dir", Path(self.profile_dir))
+        if self.state_path is None:
+            object.__setattr__(self, "state_path", default_state_path(self.profile_dir))
+        elif not isinstance(self.state_path, Path):
+            object.__setattr__(self, "state_path", Path(self.state_path))
         if not self.channel.strip():
             raise ValueError("channel 不能为空：msedge 或 chrome")
         width, height = self.window_size
@@ -159,6 +223,11 @@ class BrowserSession:
             await page.goto("https://onlineweb.zhihuishu.com/onlinestuh5")
 
     ``open()`` 可重复调用（已打开时直接返回自身），``close()`` 可重复调用。
+
+    登录态用「持久 profile + ``storage_state``」双保险：``open()`` 自动注入
+    :attr:`SessionConfig.state_path` 里的 cookies，``close()`` 前自动导出；登录成功后
+    调用方应立即 ``await session.save_state()``（见 :func:`core.auth.save_login_state`
+    与 ``spec/auth.md`` §8）。
     """
 
     __slots__ = (
@@ -168,6 +237,7 @@ class BrowserSession:
         "_playwright",
         "_session_id",
         "_sink",
+        "_state_cookies_loaded",
         "config",
     )
 
@@ -179,6 +249,7 @@ class BrowserSession:
         self._context: BrowserContext | None = None
         self._page: Page | None = None
         self._browser_version: str | None = None
+        self._state_cookies_loaded = 0
         self._session_id = f"session-{uuid.uuid4().hex[:12]}"
 
     @property
@@ -210,9 +281,16 @@ class BrowserSession:
         """浏览器版本号（读不到返回 ``None``，不抛错，用于快照 meta）。"""
         return self._browser_version
 
+    @property
+    def state_cookies_loaded(self) -> int:
+        """本次启动从 ``storage_state`` 注入的 cookie 条数（0 = 没有可复用登录态）。"""
+        return self._state_cookies_loaded
+
     async def open(self) -> BrowserSession:
         """启动浏览器并复用/创建主页面。
 
+        启动成功后、取页面之前先注入 ``state_path`` 里的登录态 cookies（session
+        cookie 的兜底，见 ``spec/auth.md`` §8）；注入条数见 :attr:`state_cookies_loaded`。
         失败时抛 :class:`BrowserSessionError`，消息里带可操作提示（装 Edge 或换通道）。
         已经打开时直接返回 ``self``（幂等）。
         """
@@ -237,14 +315,56 @@ class BrowserSession:
         context = self._context
         context.set_default_timeout(self.config.timeout_ms)
         context.set_default_navigation_timeout(self.config.navigation_timeout_ms)
+        # 必须在取页面之前注入：第一页导航出去时 cookies 就得带着，否则会被弹登录页。
+        self._state_cookies_loaded = await self._inject_state_cookies(context)
         pages = list(context.pages)
         self._page = pages[0] if pages else await context.new_page()
         self._browser_version = self._read_browser_version()
         self._emit_started()
         return self
 
+    async def save_state(self) -> int:
+        """把当前登录态导出成 ``storage_state`` JSON（原子写，失败只警告不抛）。
+
+        先写同目录临时文件再 :meth:`Path.replace` 原子替换，避免崩溃/断电留下半个
+        JSON；``storage_state`` 会把 **session cookie**（没有 ``expires``）一并写进
+        JSON，这是持久 profile 之外的第二道保险（spec/auth.md §8）。
+
+        Returns:
+            导出的 cookie 条数；未打开 / 没有 state 路径 / 导出失败都返回 ``0``（不抛）。
+        """
+        context = self._context
+        path = self.config.state_path
+        if context is None or path is None:
+            return 0
+        tmp_path: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_name(f"{path.name}.tmp")
+            state = await context.storage_state(path=str(tmp_path))
+            tmp_path.replace(path)
+        except Exception as err:
+            self._cleanup_tmp(tmp_path)
+            if _is_target_closed(err):
+                LOGGER.debug("上下文已关闭，跳过保存登录态：%s", err)
+            else:
+                LOGGER.warning("保存登录态失败（下次启动可能需重新登录）：%s", err)
+            return 0
+        count = _count_state_cookies(path, state)
+        LOGGER.debug("登录态已保存到 %s（%d 条 cookie）", path, count)
+        return count
+
     async def close(self) -> None:
-        """关闭上下文并停掉 Playwright；重复调用安全，已关闭不算错误。"""
+        """关闭上下文并停掉 Playwright；重复调用安全，已关闭不算错误。
+
+        关闭前 best-effort 导出登录态（用户手动关窗 / 异常退出也走这里）；
+        :meth:`save_state` 自己吞异常，绝不因保存失败把关闭流程带崩。
+        """
+        if self._context is not None:
+            try:
+                await self.save_state()
+            except Exception as err:
+                LOGGER.warning("关闭前保存登录态失败：%s", err)
         context, self._context = self._context, None
         self._page = None
         if context is not None:
@@ -261,6 +381,7 @@ class BrowserSession:
                 if not _is_target_closed(err):
                     LOGGER.warning("停止 Playwright 失败：%s", err)
         self._browser_version = None
+        self._state_cookies_loaded = 0
 
     async def __aenter__(self) -> BrowserSession:
         return await self.open()
@@ -308,6 +429,54 @@ class BrowserSession:
                 await playwright.stop()
             except PlaywrightError:
                 pass
+
+    async def _inject_state_cookies(self, context: BrowserContext) -> int:
+        """把 ``storage_state`` 里的 cookies 注入新上下文（坏文件只警告，按未登录继续）。
+
+        Args:
+            context: 刚启动好的持久化上下文。
+
+        Returns:
+            实际注入条数；没有 state 文件 / 文件损坏 / 注入失败都返回 ``0``。
+        """
+        path = self.config.state_path
+        if path is None or not path.is_file():
+            return 0
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as err:
+            LOGGER.warning("登录态文件读取失败，按未登录继续（%s）：%s", path, err)
+            return 0
+        raw_cookies = payload.get("cookies") if isinstance(payload, dict) else payload
+        if not isinstance(raw_cookies, list):
+            LOGGER.warning("登录态文件格式不认识（没有 cookies 数组），按未登录继续：%s", path)
+            return 0
+        cookies = [
+            cookie
+            for cookie in (
+                _cookie_for_add(raw) for raw in raw_cookies if isinstance(raw, dict)
+            )
+            if cookie is not None
+        ]
+        if not cookies:
+            return 0
+        try:
+            await context.add_cookies(cookies)  # type: ignore[arg-type]
+        except PlaywrightError as err:
+            LOGGER.warning("注入登录态 cookie 失败（按未登录继续）：%s", err)
+            return 0
+        LOGGER.debug("已注入登录态 cookie %d 条（%s）", len(cookies), path)
+        return len(cookies)
+
+    @staticmethod
+    def _cleanup_tmp(tmp_path: Path | None) -> None:
+        """删掉导出失败的临时文件（删不掉也不影响主流程）。"""
+        if tmp_path is None:
+            return
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def build_parser() -> argparse.ArgumentParser:

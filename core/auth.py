@@ -17,11 +17,20 @@
 
 M0 **不做登录自动化**（不填账号密码、不点提交）：只负责「判断要不要人工登录」和
 「在有限时间内等用户登录完成」。
+
+**登录成功后必须落盘**（2026-12-15 真机证据，见 ``spec/auth.md`` §8）：智慧树关键 cookie
+是 session cookie（没有 ``expires``），Chromium 一关就丢，持久 profile 保不住。本模块
+**自己不 import Playwright、也不自己写盘**（保持纯函数便于单测），只提供
+:func:`save_login_state` 这个便利函数：调用方在 ``wait_for_login`` / ``probe_login``
+判定已登录后，**立即** ``await save_login_state(session)``（等价于
+``await session.save_state()``），把登录态导出成 ``storage_state`` JSON。
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -45,6 +54,7 @@ __all__ = [
     "is_login_url",
     "is_platform_url",
     "probe_login",
+    "save_login_state",
     "wait_for_login",
 ]
 
@@ -69,6 +79,8 @@ DEFAULT_LOGIN_POLL_S: Final = 1.0
 
 #: ``on_tick(已等待秒数, 当前 URL)``：CLI 用来打「还在等登录」的进度提示。
 TickCallback = Callable[[float, str], None]
+
+LOGGER = logging.getLogger(__name__)
 
 
 class LoginState(StrEnum):
@@ -239,6 +251,10 @@ async def wait_for_login(
     Returns:
         登录完成后的 :class:`LoginProbe`（``evidence`` 里带等待耗时）。
 
+    Note:
+        本函数**不落盘**：登录跳转成功不等于 cookie 已保存。调用方拿到「已登录」
+        后应立即 ``await save_login_state(session)``（见 ``spec/auth.md`` §8）。
+
     Raises:
         LoginTimeoutError: 超时仍停留在登录域。
         ValueError: 参数非法。
@@ -274,3 +290,31 @@ async def wait_for_login(
         if now >= deadline:
             raise LoginTimeoutError(timeout_s, last_url)
         await asyncio.sleep(min(poll_s, max(deadline - now, 0.0)))
+
+
+async def save_login_state(session: object) -> int:
+    """登录成功后立刻把登录态导出成 ``storage_state``（失败只警告，不抛）。
+
+    智慧树关键 cookie 是 **session cookie**（没有 ``expires``），Chromium 关闭即丢，
+    持久 profile 保不住 → 登录跳转成功后必须马上导出一次（``spec/auth.md`` §8）。
+    本模块不 import Playwright：这里只按鸭子类型调用 ``session.save_state()``，
+    单测可传任何带该方法的桩。
+
+    Args:
+        session: 带 ``async save_state() -> int`` 的会话对象（通常是
+            :class:`core.session.BrowserSession`）。
+
+    Returns:
+        导出的 cookie 条数；会话不支持保存 / 保存抛异常都返回 ``0``（不抛）。
+    """
+    saver = getattr(session, "save_state", None)
+    if not callable(saver):
+        return 0
+    try:
+        result = saver()
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception as err:
+        LOGGER.warning("登录后保存登录态失败（下次启动可能需重新登录）：%s", err)
+        return 0
+    return result if isinstance(result, int) else 0

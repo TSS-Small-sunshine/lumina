@@ -35,6 +35,11 @@ v2 相比 v1 修的三件事（2026-12-15 真机事故）：
 注意：``*.html`` 是页面原始 DOM，可能含用户名、课程名等个人信息（不含 cookie/密码）；
 外发诊断包前请人工过一眼。URL 一律由 :func:`core.diagnose.snapshot.redact_url` 脱敏。
 
+登录态用「持久 profile + storage_state」双保险（``spec/auth.md`` §8）：启动时把
+``--state``（默认 ``userdata/<profile 目录名>-storage.json``）里的 cookies 注入，
+登录成功后与退出前各导出一次——智慧树关键 cookie 是 session cookie，Chromium
+一关就丢，只靠持久 profile 会反复被弹回登录页。
+
 退出码：0 成功；1 其它错误（参数/浏览器等）；2 需要登录但等待超时；
 3 已进课程页但 5 类课型一个都没命中；4 没能进入课程页（导航校验失败/被弹回首页）；
 5 首页没找到指定课程（--enter-by-name/--course-index 选不中）。
@@ -44,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import sys
 import time
@@ -99,7 +105,12 @@ from core.diagnose.course_probe import (  # noqa: E402
 )
 from core.diagnose.dom_candidates import build_dom_candidates_document  # noqa: E402
 from core.diagnose.snapshot import capture, redact_url  # noqa: E402
-from core.session import DEFAULT_PROFILE_DIR, BrowserSession, SessionConfig  # noqa: E402
+from core.session import (  # noqa: E402
+    DEFAULT_PROFILE_DIR,
+    BrowserSession,
+    SessionConfig,
+    default_state_path,
+)
 
 __all__ = [
     "EXIT_COURSE_NOT_FOUND",
@@ -243,6 +254,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="用户数据目录（默认仓库下 userdata/browser-profile；相对路径按仓库根解析）",
+    )
+    parser.add_argument(
+        "--state",
+        type=Path,
+        default=None,
+        help=(
+            "登录态 storage_state 文件（默认按 --profile 推导："
+            "userdata/<profile 目录名>-storage.json；相对路径按仓库根解析）"
+        ),
     )
     parser.add_argument(
         "--headless",
@@ -404,6 +424,29 @@ def _tick_printer(total_s: float) -> Callable[[float, str], None]:
         _print(f"    ... 等待登录中：已等 {elapsed:.0f}s / 剩余 {remaining:.0f}s（当前 {where}）")
 
     return tick
+
+
+def _injected_count(session: object) -> int:
+    """读本次启动从 storage_state 注入的 cookie 条数（桩会话没有该属性时算 0）。"""
+    value = getattr(session, "state_cookies_loaded", 0)
+    return value if isinstance(value, int) else 0
+
+
+async def _save_state(session: object) -> int:
+    """把登录态导出成 storage_state 并打印条数（失败只警告，不打断探测）。"""
+    saver = getattr(session, "save_state", None)
+    if not callable(saver):
+        return 0
+    try:
+        result = saver()
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception as err:
+        _print(f"  ! 登录态保存失败：{type(err).__name__}: {err}")
+        return 0
+    count = result if isinstance(result, int) else 0
+    _print(f"  登录态已保存（{count} 条）")
+    return count
 
 
 async def _ensure_login(page: object, timeout_s: float, headless: bool) -> LoginProbe | None:
@@ -1222,9 +1265,15 @@ async def run_probe(
     out_dir = _resolve_output_dir(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     profile_dir = _resolve_path(args.profile, DEFAULT_PROFILE_DIR)
+    state_path = _resolve_path(args.state, default_state_path(profile_dir))
     factory: SessionFactory = session_factory or BrowserSession
     session = factory(
-        SessionConfig(profile_dir=profile_dir, channel=args.channel, headless=args.headless)
+        SessionConfig(
+            profile_dir=profile_dir,
+            channel=args.channel,
+            headless=args.headless,
+            state_path=state_path,
+        )
     )
     page: object | None = None
     warnings: list[str] = []
@@ -1238,6 +1287,10 @@ async def run_probe(
         _print(
             f"[1/6] 浏览器已启动：channel={args.channel} headless={args.headless} 版本={version}"
         )
+        injected = _injected_count(session)
+        _print(f"  登录态注入 {injected} 条（{state_path}）")
+        if injected == 0:
+            _print("  （没有可复用的登录态：首次登录成功后会写入该文件）")
         _print(f"  模式：{mode}")
         _print("[2/6] 探测登录态（学生端首页）")
         login = await _ensure_login(page, args.login_timeout, args.headless)
@@ -1252,6 +1305,9 @@ async def run_probe(
                 browser_version=session.browser_version,
             )
             return EXIT_LOGIN_TIMEOUT
+        if login.is_logged_in:
+            # 登录成功后立刻落盘：智慧树的 session cookie 撑不过一次 Chromium 关闭。
+            await _save_state(session)
         selected: CourseCard | None = None
         if mode == _MODE_DIRECT_URL:
             _print("[3/6] 抓学生端首页快照（登录证据）")
@@ -1391,6 +1447,8 @@ async def run_probe(
                 _print(f"  ! 异常快照也失败：{type(snap_err).__name__}: {snap_err}")
         return EXIT_ERROR
     finally:
+        # 结束时再保存一次：把本次运行期间续期/新增的 cookie 也写回去。
+        await _save_state(session)
         await session.close()
 
 
