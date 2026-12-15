@@ -116,6 +116,14 @@ DRY_RUN_WAIT_S: Final = 15.0
 DRY_RUN_POLL_S: Final = 0.25
 #: 打开课程页的导航上限（毫秒；与 probe_catalog 的 COURSE_NAV_TIMEOUT_MS 一致）。
 COURSE_NAV_TIMEOUT_MS: Final = 45_000
+
+#: 打开课程页的最大尝试次数。登录探针把页面带到学生首页后，首页 SPA 有时还会再跳一次
+#: （首页 → 登录域 → 首页），正好和我们的 goto 撞上，Playwright 会抛
+#: `Navigation ... is interrupted by another navigation`；等它跳完再重试即可。
+COURSE_NAV_ATTEMPTS: Final = 4
+
+#: 被自身跳转打断后的基础等待（秒），按尝试次数线性放大。
+COURSE_NAV_RETRY_S: Final = 1.5
 #: 默认输出根目录（相对仓库根；``_诊断/`` 属于项目容器层，不进仓库）。
 DEFAULT_OUT_ROOT: Final = _REPO_ROOT / "_诊断"
 #: 事件文件名（与 UI / 诊断包同一份 JSONL 契约）。
@@ -546,12 +554,47 @@ async def _ensure_login(
     return None
 
 
-async def _open_course_page(page: object, url: str) -> bool:
-    """直连课程播放页并等 SPA 渲染；失败返回 ``False``（调用方给退出码 1）。"""
+async def _settle_page(page: object, timeout_ms: int = 8000) -> None:
+    """尽力等当前页把自身的跳转走完（失败忽略：页面可能已经在目标地址）。"""
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=COURSE_NAV_TIMEOUT_MS)  # type: ignore[attr-defined]
-    except Exception as err:
-        _print(f"  [X] 打开课程页失败：{type(err).__name__}: {err}")
+        await page.wait_for_load_state("load", timeout=timeout_ms)  # type: ignore[attr-defined]
+    except Exception:
+        return
+
+
+async def _open_course_page(page: object, url: str) -> bool:
+    """直连课程播放页并等 SPA 渲染；失败返回 ``False``（调用方给退出码 1）。
+
+    登录探针会把页面带到学生首页；首页 SPA 常在这之后**再跳一次**（首页 → 登录域 → 首页）。
+    这次跳转如果正好和我们的 ``goto`` 撞上，Playwright 抛
+    ``Navigation ... is interrupted by another navigation``（真机 2026-12-16 01:00 复现）。
+    所以这里先等页面稳定，再重试若干次；只有非「被自身跳转打断」的错误才立即失败。
+    """
+    await _settle_page(page)
+    last_error: BaseException | None = None
+    for attempt in range(1, COURSE_NAV_ATTEMPTS + 1):
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=COURSE_NAV_TIMEOUT_MS)  # type: ignore[attr-defined]
+        except Exception as err:
+            last_error = err
+            message = str(err)
+            if "interrupted by another navigation" in message and attempt < COURSE_NAV_ATTEMPTS:
+                delay = COURSE_NAV_RETRY_S * attempt
+                _print(
+                    f"  ! 第 {attempt}/{COURSE_NAV_ATTEMPTS} 次打开课程页被页面自身跳转打断，"
+                    f"{delay:g}s 后重试（首页 SPA 还在跳）"
+                )
+                await asyncio.sleep(delay)
+                await _settle_page(page)
+                continue
+            _print(f"  [X] 打开课程页失败：{type(err).__name__}: {err}")
+            return False
+        if last_error is not None:
+            _print(f"  [OK] 第 {attempt} 次重试后成功打开课程页")
+        last_error = None
+        break
+    if last_error is not None:
+        _print(f"  [X] 打开课程页失败（已重试 {COURSE_NAV_ATTEMPTS} 次）：{last_error}")
         return False
     if _PAGE_SETTLE_S > 0:
         await asyncio.sleep(_PAGE_SETTLE_S)
