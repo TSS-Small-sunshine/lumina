@@ -38,6 +38,7 @@ __all__ = [
     "CatalogSelectors",
     "LessonProbe",
     "build_catalog_document",
+    "build_catalogs_section",
     "catalog_status",
     "detect_catalog",
     "parse_progress",
@@ -274,6 +275,37 @@ def _lesson_dump(lesson: LessonProbe) -> dict[str, Any]:
     }
 
 
+def build_catalogs_section(
+    results: Sequence[CatalogProbeResult],
+    preview_limit: int = LESSON_PREVIEW_LIMIT,
+) -> dict[str, Any]:
+    """组装 catalogs 段（5 类课型逐项的探测结果）。
+
+    抽出来给 catalog.json（v1）与课程页探测文档（v2）共用，避免两处结构漂移。
+
+    Args:
+        results: 探测结果（缺的课型按「未探测」处理）。
+        preview_limit: 每个课型最多落几个课时。
+
+    Returns:
+        platform_id 到探测结果字典的映射。
+    """
+    results_by_id = {result.platform_id: result for result in results}
+    catalogs: dict[str, Any] = {}
+    for platform_id, spec in CATALOG_SPECS.items():
+        result = results_by_id.get(platform_id, CatalogProbeResult(platform_id=platform_id))
+        catalogs[platform_id] = {
+            "display_name": spec.display_name,
+            "status": catalog_status(spec, result),
+            "item_selector": spec.item,
+            "count": result.count,
+            "lessons": [_lesson_dump(lesson) for lesson in result.lessons[:preview_limit]],
+            "error": result.error,
+            "selectors": _selector_dump(spec),
+        }
+    return catalogs
+
+
 def build_catalog_document(
     *,
     url: str,
@@ -316,19 +348,7 @@ def build_catalog_document(
         raise ValueError(f"candidate_order 里有未知课型：{unknown}")
     if detected is not None and detected not in CATALOG_SPECS:
         raise ValueError(f"detected 不是已知课型：{detected}")
-    results_by_id = {result.platform_id: result for result in results}
-    catalogs: dict[str, Any] = {}
-    for platform_id, spec in CATALOG_SPECS.items():
-        result = results_by_id.get(platform_id, CatalogProbeResult(platform_id=platform_id))
-        catalogs[platform_id] = {
-            "display_name": spec.display_name,
-            "status": catalog_status(spec, result),
-            "item_selector": spec.item,
-            "count": result.count,
-            "lessons": [_lesson_dump(lesson) for lesson in result.lessons[:preview_limit]],
-            "error": result.error,
-            "selectors": _selector_dump(spec),
-        }
+    catalogs = build_catalogs_section(results, preview_limit)
     moment = captured_at or datetime.now(UTC)
     return {
         "schema": "lumina.catalog/1",

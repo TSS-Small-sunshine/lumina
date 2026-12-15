@@ -1,20 +1,43 @@
-"""课程目录探测 CLI（M0 垂直切片：进课 → 判登录 → 认课型 → 采目录 → 落快照）。
+"""课程页探测 CLI（v2：从首页按名进入 + 导航校验 + iframe 遍历 + DOM 候选导出）。
 
 用法（在仓库根执行）::
 
-    uv run python tools/probe_catalog.py --url <课程播放页 URL>
+    # 从学生端首页按课程名进入（推荐；会打印首页课程列表）
+    uv run python tools/probe_catalog.py --enter-by-name "舌尖上的云南"
 
-流程（每步都会打印进度）：
+    # 不知道名字时按序号进入（--course-index 对应列表里的 #N）
+    uv run python tools/probe_catalog.py --course-index 0
 
-1. 启动持久化浏览器（系统 Edge/Chrome，profile 默认 userdata/browser-profile）；
-2. 打开学生端首页探登录态：已登录直接继续；需要登录则提示用户在浏览器里手动登录，
-   并有限等待（默认 300s，超时退出码 2）；M0 不自动填账号密码；
-3. 打开课程页，domcontentloaded + 固定稳定等待（默认 2.5s），再探一次登录态；
-4. 按 spec 的候选顺序探测 5 类课型（legacy/wisdom/fusion/hike/ai_smart），统计
-   item 数量与前 3 个课时的标题/进度；
-5. 写 catalog.json + 页面快照（page.html / page.png / meta.json，URL 已脱敏）。
+    # 直连课程页（保留旧行为；仍做导航校验，被弹回首页/登录页会以退出码 4 结束）
+    uv run python tools/probe_catalog.py --url "<课程页 URL>"
 
-退出码：0 成功；2 需要登录但等待超时；3 未识别到任何课型；1 其它错误。
+v2 相比 v1 修的三件事（2026-12-15 真机事故）：
+
+1. **导航校验**：点击/跳转后必须验证 ``page.url`` 的 host 在课程/播放域；
+   不是首页、不是登录域。不满足就重试（最多 3 次尝试），每次 URL/耗时/结论
+   都写进 ``catalog.json`` 的 ``navigation.attempts``；最终失败退出码 4。
+2. **iframe 遍历**：进入课程页后枚举 ``page.frames``，逐帧跑 5 类课型选择器，
+   取命中最多的一帧的结果（融合/共享课目录常在 iframe 里，只看主帧必然 0 命中）。
+3. **DOM 候选导出**：写 ``dom_candidates.json``（class 频次 top 80 +
+   chapter/lesson/item/study/video/section 关键字 class 的 CSS 路径），供人工定选择器。
+
+产物（输出目录默认 ``_诊断/probe-<时间戳>``）：
+
+* ``homepage.html/.png`` + ``homepage.meta.json`` —— 学生端首页快照（登录后、进课前）；
+* ``course.html/.png`` + ``course.meta.json`` —— 课程页快照（进入成功后**立刻**抓，
+  避免等到 20 秒超时后页面已经被弹回首页）；内容在 iframe 时另存
+  ``course-frame.html``；
+* ``catalog.json`` —— 只描述课程页结果（含 frames/navigation/快照索引）；
+* ``courses.json`` —— 仅进入模式：首页解析到的分区/课程卡/选中项；
+* ``dom_candidates.json`` —— class 频次与关键字 class 的 CSS 路径；
+* ``last-attempt.html/.png`` —— 进入失败时最后停在的页面（便于解释退出码 4）。
+
+注意：``*.html`` 是页面原始 DOM，可能含用户名、课程名等个人信息（不含 cookie/密码）；
+外发诊断包前请人工过一眼。URL 一律由 :func:`core.diagnose.snapshot.redact_url` 脱敏。
+
+退出码：0 成功；1 其它错误（参数/浏览器等）；2 需要登录但等待超时；
+3 已进课程页但 5 类课型一个都没命中；4 没能进入课程页（导航校验失败/被弹回首页）；
+5 首页没找到指定课程（--enter-by-name/--course-index 选不中）。
 """
 
 from __future__ import annotations
@@ -24,75 +47,150 @@ import asyncio
 import json
 import sys
 import time
-from collections.abc import Sequence
-from datetime import datetime
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Any, Final, Protocol
 
 _REPO_ROOT: Final = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from core.auth import (  # noqa: E402
+    STUDENT_HOME_URL,
     LoginProbe,
     LoginState,
     LoginTimeoutError,
+    classify_login,
     probe_login,
     wait_for_login,
 )
 from core.diagnose.catalog_spec import (  # noqa: E402
     CATALOG_SPECS,
     DETECT_TIMEOUT_MS,
-    LESSON_PREVIEW_LIMIT,
-    CatalogProbeResult,
-    CatalogSelectors,
-    LessonProbe,
-    build_catalog_document,
     detect_catalog,
-    parse_progress,
     resolve_candidate_order,
 )
+from core.diagnose.course_list import (  # noqa: E402
+    COURSE_LIST_JS,
+    PARTITION_IDS,
+    CourseCard,
+    CourseList,
+    CourseSelectionError,
+    PartitionSummary,
+    normalize_course_rows,
+    parse_course_list,
+    select_course,
+)
+from core.diagnose.course_nav import (  # noqa: E402
+    NavAttempt,
+    NavVerdict,
+    classify_course_nav,
+    summarize_attempts,
+)
+from core.diagnose.course_probe import (  # noqa: E402
+    build_course_document,
+    choose_best_frame,
+    frames_of,
+    poll_catalog_items,
+    probe_catalogs_in_frame,
+    probe_frames,
+)
+from core.diagnose.dom_candidates import build_dom_candidates_document  # noqa: E402
 from core.diagnose.snapshot import capture, redact_url  # noqa: E402
 from core.session import DEFAULT_PROFILE_DIR, BrowserSession, SessionConfig  # noqa: E402
 
 __all__ = [
+    "EXIT_COURSE_NOT_FOUND",
     "EXIT_ERROR",
     "EXIT_LOGIN_TIMEOUT",
+    "EXIT_NAV_FAILED",
     "EXIT_OK",
     "EXIT_UNRECOGNIZED",
+    "EntryOutcome",
     "build_parser",
     "main",
     "run_probe",
 ]
 
-#: 成功：识别到课型并写出 catalog.json。
+#: 成功：进入课程页并识别到课型，写出 catalog.json。
 EXIT_OK: Final = 0
 #: 其它错误（参数非法、浏览器起不来、页面异常等）。
 EXIT_ERROR: Final = 1
 #: 需要登录但等待超时（或 headless 下无法人工登录）。
 EXIT_LOGIN_TIMEOUT: Final = 2
-#: 打开了页面，但 5 类课型的选择器一个都没命中。
+#: 已进课程页，但 5 类课型的选择器一个都没命中。
 EXIT_UNRECOGNIZED: Final = 3
+#: 没能进入课程页：导航校验失败 / 被弹回首页或登录页 / 重试耗尽。
+EXIT_NAV_FAILED: Final = 4
+#: 首页里找不到指定课程（--enter-by-name 匹配不到或 --course-index 越界）。
+EXIT_COURSE_NOT_FOUND: Final = 5
 
 #: 人工登录等待上限（秒），与 core.auth.DEFAULT_LOGIN_TIMEOUT_S 对齐。
 DEFAULT_LOGIN_TIMEOUT_S: Final = 300.0
 #: 进课后固定稳定等待（秒）：spec 说上游固定 1500ms 偏激进（timing.yaml SPA_READY_WAIT_MS）。
 DEFAULT_PAGE_SETTLE_S: Final = 2.5
+#: 进入课程页后观察「有没有被弹回」的时长（秒）。
+DEFAULT_HOLD_AFTER_NAV_S: Final = 6.0
+#: 等首页课程卡渲染出来的上限（秒；首页列表是异步拉的）。
+DEFAULT_CARD_WAIT_S: Final = 15.0
+#: 点击/跳转后等 URL 变成课程页的上限（毫秒）。
+DEFAULT_NAV_WAIT_MS: Final = 15_000
+#: 进入课程页的最多尝试次数（首次 + 2 次重试，任务要求）。
+NAV_ATTEMPTS: Final = 3
+#: 两次尝试之间的退避（秒）。
+NAV_RETRY_BACKOFF_S: Final = 0.5
+#: 单击卡片的单次超时（毫秒）。
+CLICK_TIMEOUT_MS: Final = 5_000
+#: 打开课程页/首页的导航上限（毫秒）。
+COURSE_NAV_TIMEOUT_MS: Final = 45_000
 #: 默认输出根目录（相对仓库根；_诊断/ 属于项目容器层，不进仓库）。
 DEFAULT_OUT_ROOT: Final = _REPO_ROOT / "_诊断"
-#: 读标题/进度的单次上限（ms）：探测阶段不允许继承 30s 默认超时卡住。
-LOCATOR_TIMEOUT_MS: Final = 2_000
-#: 打开课程页的导航上限（ms）。
-COURSE_NAV_TIMEOUT_MS: Final = 45_000
+#: 登录探针的稳定等待（秒）；单测把它 patch 成 0 提速。
+_PROBE_SETTLE_S: Final = 1.5
+
+_MODE_ENTER_BY_NAME: Final = "enter-by-name"
+_MODE_COURSE_INDEX: Final = "course-index"
+_MODE_DIRECT_URL: Final = "direct-url"
+
+
+class _SessionLike(Protocol):
+    """CLI 用到的会话能力（BrowserSession 与单测桩都满足）。"""
+
+    @property
+    def page(self) -> object:
+        """主页面。"""
+
+    @property
+    def browser_version(self) -> str | None:
+        """浏览器版本。"""
+
+    async def open(self) -> object:
+        """打开浏览器。"""
+
+    async def close(self) -> None:
+        """关闭浏览器。"""
+
+
+SessionFactory = Callable[[SessionConfig], _SessionLike]
+
+
+@dataclass(frozen=True, slots=True)
+class EntryOutcome:
+    """一次「进入课程页」的结果。"""
+
+    entered: bool
+    page: object
+    attempts: tuple[NavAttempt, ...]
+    selected: CourseCard | None
+    final_url: str
+    reason: str
+    login_required: bool = False
 
 
 def _make_output_safe() -> None:
-    """把 stdout/stderr 改成 errors=replace。
-
-    Windows 控制台默认 GBK：页面标题里只要出现一个 GBK 编码不了的字符（emoji、
-    解码失败的替换符等），直接 print 会抛 UnicodeEncodeError 把整个探测打断。
-    这里保留原编码、只把不能编码的字符替换成 ?，保证探测不会因为日志而失败。
-    """
+    """把 stdout/stderr 改成 errors=replace（Windows 控制台 GBK 不会打断探测）。"""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is None:
@@ -113,16 +211,33 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python tools/probe_catalog.py",
         description=(
-            "课程目录探测：启动持久化浏览器 → 判登录态（需要时人工登录）→ 打开课程页 → "
-            "探测 5 类课型/课时/进度 → 写 catalog.json 与页面快照。"
+            "课程页探测 v2：从学生端首页按课程名/序号进入（或直连 URL）→ 导航校验 → "
+            "iframe 遍历探测 5 类课型 → 写 catalog.json / 两份快照 / DOM 候选。"
         ),
         epilog=(
-            "退出码：0=成功；2=需要登录但等待超时；3=未识别到任何课型；1=其它错误。"
-            "示例：uv run python tools/probe_catalog.py --url <课程播放页 URL>"
+            "退出码：0=成功；1=其它错误；2=需要登录但等待超时；3=已进课程页但课型未命中；"
+            "4=没能进入课程页（导航校验失败/被弹回首页）；5=首页没找到指定课程。\n"
+            "示例：\n"
+            '  uv run python tools/probe_catalog.py --enter-by-name "舌尖上的云南"\n'
+            "  uv run python tools/probe_catalog.py --course-index 0\n"
+            "  uv run python tools/probe_catalog.py --url <课程页 URL>"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--url", required=True, help="课程播放页 URL（必填）")
+    parser.add_argument("--url", default=None, help="课程播放页 URL（直连模式；与进入模式二选一）")
+    parser.add_argument(
+        "--enter-by-name",
+        default=None,
+        metavar="课程名",
+        help="从学生端首页按课程名进入（推荐；课程名来自 --help 打印的首页课程列表）",
+    )
+    parser.add_argument(
+        "--course-index",
+        type=int,
+        default=None,
+        metavar="N",
+        help="从学生端首页按课程卡序号进入（0 起；对应列表里的 #N）",
+    )
     parser.add_argument(
         "--profile",
         type=Path,
@@ -170,11 +285,73 @@ def build_parser() -> argparse.ArgumentParser:
         help="等目录 item 出现的超时毫秒数（默认 20000）",
     )
     parser.add_argument(
+        "--nav-wait",
+        type=int,
+        default=DEFAULT_NAV_WAIT_MS,
+        metavar="MS",
+        help="点击/跳转后等课程页 URL 的上限毫秒数（默认 15000）",
+    )
+    parser.add_argument(
+        "--hold-after-nav",
+        type=float,
+        default=DEFAULT_HOLD_AFTER_NAV_S,
+        metavar="SECONDS",
+        help="进入课程页后再观察多久确认没被弹回（默认 6）",
+    )
+    parser.add_argument(
+        "--card-wait",
+        type=float,
+        default=DEFAULT_CARD_WAIT_S,
+        metavar="SECONDS",
+        help="等首页课程卡渲染的秒数上限（默认 15）",
+    )
+    parser.add_argument(
         "--note",
         default="",
         help="写入 catalog.json / meta.json 的备注（不要放凭证）",
     )
     return parser
+
+
+def _resolve_mode(args: argparse.Namespace) -> str:
+    """由参数决定探测模式（调用前已通过校验）。"""
+    if args.url:
+        return _MODE_DIRECT_URL
+    if args.enter_by_name is not None:
+        return _MODE_ENTER_BY_NAME
+    return _MODE_COURSE_INDEX
+
+
+def _validate_args(args: argparse.Namespace) -> str | None:
+    """参数校验：返回错误文案；``None`` 表示通过。"""
+    has_enter = args.enter_by_name is not None or args.course_index is not None
+    if args.url and has_enter:
+        return "不能同时给 --url 与 --enter-by-name/--course-index：--url 是直连模式"
+    if not args.url and not has_enter:
+        return "必须给一个入口：--enter-by-name 课程名 / --course-index 序号 / --url 课程页链接"
+    if args.enter_by_name is not None and args.course_index is not None:
+        return "只能给一个：--enter-by-name 或 --course-index"
+    if args.enter_by_name is not None and not str(args.enter_by_name).strip():
+        return "--enter-by-name 不能是空字符串"
+    if args.course_index is not None and args.course_index < 0:
+        return f"--course-index 必须 >= 0：{args.course_index}"
+    if args.url:
+        url = str(args.url).strip()
+        if not url.lower().startswith(("http://", "https://")):
+            return f"--url 不是合法 http(s) 链接：{args.url}"
+    if args.login_timeout <= 0:
+        return f"--login-timeout 必须为正数：{args.login_timeout}"
+    if args.detect_timeout <= 0:
+        return f"--detect-timeout 必须为正数：{args.detect_timeout}"
+    if args.nav_wait <= 0:
+        return f"--nav-wait 必须为正数：{args.nav_wait}"
+    if args.hold_after_nav < 0:
+        return f"--hold-after-nav 不能为负：{args.hold_after_nav}"
+    if args.card_wait <= 0:
+        return f"--card-wait 必须为正数：{args.card_wait}"
+    if args.settle < 0:
+        return f"--settle 不能为负：{args.settle}"
+    return None
 
 
 def _resolve_path(raw: Path | None, default: Path) -> Path:
@@ -192,7 +369,29 @@ def _resolve_output_dir(raw: Path | None) -> Path:
     return DEFAULT_OUT_ROOT / f"probe-{stamp}"
 
 
-def _tick_printer(total_s: float):
+def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """写 JSON（UTF-8、缩进 2、末尾换行）。"""
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _page_url(page: object) -> str:
+    """读页面 URL（异常时返回空串，不打断探测）。"""
+    try:
+        return str(getattr(page, "url", "") or "").strip()
+    except Exception:
+        return ""
+
+
+async def _page_title(page: object) -> str | None:
+    """读页面标题（失败返回 None，不打断探测）。"""
+    try:
+        title = await page.title()  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    return str(title).strip() or None
+
+
+def _tick_printer(total_s: float) -> Callable[[float, str], None]:
     """wait_for_login 的进度回调：每约 10s 打一行剩余时间。"""
     last = {"elapsed": -1.0}
 
@@ -207,35 +406,22 @@ def _tick_printer(total_s: float):
     return tick
 
 
-async def _page_title(page: object) -> str | None:
-    """读页面标题（失败返回 None，不打断探测）。"""
-    try:
-        title = await page.title()  # type: ignore[attr-defined]
-    except Exception:
-        return None
-    return str(title).strip() or None
-
-
 async def _ensure_login(page: object, timeout_s: float, headless: bool) -> LoginProbe | None:
-    """确保登录态可用：已登录直接返回；需要登录则提示人工登录并有限等待。
-
-    Returns:
-        登录态探测结果；None 表示「需要人工登录但没法等/等超时」，调用方以退出码 2 结束。
-    """
-    probe = await probe_login(page)
+    """确保登录态可用：已登录直接返回；需要登录则提示人工登录并有限等待。"""
+    probe = await probe_login(page, settle_s=_PROBE_SETTLE_S)
     _print(f"  登录态：{probe.state.value}（探针耗时 {probe.elapsed_s:.1f}s）— {probe.evidence}")
     if probe.is_logged_in:
         return probe
     if probe.state is LoginState.UNKNOWN:
-        _print("  ! 登录态未知，先继续；若课程页把页面跳到登录页，会再给一次人工登录机会。")
+        _print("  ! 登录态未知，先继续；若页面跳到登录页，会再给一次人工登录机会。")
         return probe
     if headless:
         _print("  [X] 需要登录，但 --headless 模式无法人工登录。")
         _print("    请去掉 --headless 重跑一次，在打开的浏览器窗口里手动完成登录。")
         return None
     _print("  " + "=" * 64)
-    _print("  需要人工登录智慧树（M0 不做登录自动化，本工具不会填账号密码）：")
-    _print("    1) 在刚刚打开的浏览器窗口里手动登录（推荐扫码）；")
+    _print("  需要人工登录智慧树（本工具不填账号密码）：")
+    _print("    1) 在刚打开的浏览器窗口里手动登录（推荐扫码）；")
     _print("    2) 登录成功后不用操作，脚本会自动继续；")
     _print(f"    3) 最多等 {timeout_s:g} 秒，超时退出码=2。")
     _print("  " + "=" * 64)
@@ -248,110 +434,8 @@ async def _ensure_login(page: object, timeout_s: float, headless: bool) -> Login
     return done
 
 
-async def _open_course(page: object, url: str, settle_s: float) -> None:
-    """打开课程页并等 SPA 稳定（domcontentloaded + 固定等待）。"""
-    _print(f"  打开课程页：{redact_url(url)}")
-    await page.goto(url, wait_until="domcontentloaded", timeout=COURSE_NAV_TIMEOUT_MS)  # type: ignore[attr-defined]
-    if settle_s > 0:
-        await asyncio.sleep(settle_s)
-    title = await _page_title(page)
-    current = redact_url(str(getattr(page, "url", "")))
-    _print(f"  当前页面：{current or "未知"}（title={title or "未知"}）")
-
-
-async def _wait_for_catalog(page: object, order: Sequence[str], timeout_ms: int) -> tuple[int, bool]:
-    """等候选课型的 item 出现：返回 (等待毫秒, 是否超时)。"""
-    selectors = [CATALOG_SPECS[pid].item for pid in order if CATALOG_SPECS[pid].item]
-    if not selectors:
-        return 0, False
-    expression = ", ".join(selectors)
-    started = time.monotonic()
-    try:
-        await page.wait_for_selector(expression, state="attached", timeout=timeout_ms)  # type: ignore[attr-defined]
-    except Exception:
-        return int((time.monotonic() - started) * 1000), True
-    return int((time.monotonic() - started) * 1000), False
-
-
-async def _probe_lesson(node: object, spec: CatalogSelectors, index: int) -> LessonProbe:
-    """从单个课时节点读标题与进度（读不到只记 error，不抛出）。"""
-    errors: list[str] = []
-    title: str | None = None
-    if spec.title:
-        try:
-            target = node.locator(spec.title).first  # type: ignore[attr-defined]
-            title = await target.get_attribute("title", timeout=LOCATOR_TIMEOUT_MS)
-            if not title:
-                text = await target.inner_text(timeout=LOCATOR_TIMEOUT_MS)
-                title = text.strip() or None
-        except Exception as err:
-            errors.append(f"读标题失败：{type(err).__name__}")
-    raw_progress: str | None = None
-    progress: float | None = None
-    if spec.progress:
-        try:
-            target = node.locator(spec.progress).first  # type: ignore[attr-defined]
-            if spec.progress_attribute:
-                raw_progress = await target.get_attribute(
-                    spec.progress_attribute, timeout=LOCATOR_TIMEOUT_MS
-                )
-            else:
-                raw_progress = await target.inner_text(timeout=LOCATOR_TIMEOUT_MS)
-            progress = parse_progress(raw_progress)
-        except Exception as err:
-            errors.append(f"读进度失败：{type(err).__name__}")
-    return LessonProbe(
-        index=index,
-        title=title,
-        progress=progress,
-        raw_progress=raw_progress,
-        error="；".join(errors) or None,
-    )
-
-
-async def _probe_catalog(page: object, spec: CatalogSelectors) -> CatalogProbeResult:
-    """统计一个课型的 item 数量，并抽样前 N 个课时的标题/进度。"""
-    if not spec.has_selectors or spec.item is None:
-        return CatalogProbeResult(
-            spec.platform_id,
-            count=0,
-            error="spec 未给出选择器（上游未适配，观察位）",
-        )
-    try:
-        items = page.locator(spec.item)  # type: ignore[attr-defined]
-        count = int(await items.count())
-    except Exception as err:
-        return CatalogProbeResult(
-            spec.platform_id,
-            count=0,
-            error=f"统计 item 失败：{type(err).__name__}: {err}",
-        )
-    lessons: list[LessonProbe] = []
-    for index in range(min(count, LESSON_PREVIEW_LIMIT)):
-        lessons.append(await _probe_lesson(items.nth(index), spec, index))
-    return CatalogProbeResult(spec.platform_id, count=count, lessons=tuple(lessons))
-
-
-def _describe_result(result: CatalogProbeResult) -> str:
-    """把一个课型的探测结果压成一行（CLI 输出）。"""
-    spec = CATALOG_SPECS[result.platform_id]
-    if not spec.has_selectors:
-        return "无选择器（上游未适配，观察位）"
-    if result.error:
-        return f"探测失败：{result.error}"
-    if result.count == 0:
-        return "未命中（0 个）"
-    previews: list[str] = []
-    for lesson in result.lessons:
-        name = lesson.title or "（标题读不到）"
-        percent = f"{lesson.progress:g}%" if lesson.progress is not None else "进度未知"
-        previews.append(f"{name} {percent}")
-    joined = "；".join(previews)
-    return f"命中 {result.count} 个课时；前 {len(previews)} 个：{joined}"
-
-
 def _snapshot_selectors() -> dict[str, str]:
-    """给快照统计用的选择器表（5 课型 × 6 字段，命名 <课型>.<字段>）。"""
+    """给快照统计用的课程页选择器表（5 课型 × 6 字段，命名 <课型>.<字段>）。"""
     names = ("item", "active", "complete", "progress", "title", "course_title")
     selectors: dict[str, str] = {}
     for platform_id, spec in CATALOG_SPECS.items():
@@ -362,138 +446,947 @@ def _snapshot_selectors() -> dict[str, str]:
     return selectors
 
 
-async def _write_snapshot(
+def _homepage_selectors() -> dict[str, str]:
+    """首页快照要统计的选择器（课程卡/分区/重要提醒）。"""
+    selectors = {
+        "home.card": ".hoverList",
+        "home.card.name": ".courseName",
+        "home.card.progress": ".processNum",
+        "home.card.menu": ".right-item-course",
+        "home.remember.item": ".course-name",
+    }
+    for index, (section_id, _partition) in enumerate(PARTITION_IDS):
+        selectors[f"home.section.{index}"] = f"#{section_id}"
+    return selectors
+
+
+async def _capture_snapshot(
     page: object,
     out_dir: Path,
     note: str,
-    browser_version: str | None,
+    stem: str,
     warnings: list[str],
-) -> None:
-    """落页面快照（HTML/PNG/meta），把快照自己的告警并进 warnings。"""
-    snapshot = await capture(
+    *,
+    selectors: Mapping[str, str],
+    browser_version: str | None,
+    url_override: str | None = None,
+    screenshot: bool = True,
+) -> dict[str, Any]:
+    """落一份快照（失败只记警告，不打断探测）。"""
+    try:
+        snapshot = await capture(
+            page,
+            out_dir,
+            note,
+            selectors=selectors,
+            browser_version=browser_version,
+            stem=stem,
+            url_override=url_override,
+            screenshot=screenshot,
+        )
+    except Exception as err:
+        message = f"{stem} 快照失败：{type(err).__name__}: {err}"
+        warnings.append(message)
+        return {"html": None, "screenshot": None, "meta": None, "error": message}
+    warnings.extend(snapshot.warnings)
+    shot = snapshot.screenshot_path.name if snapshot.screenshot_path else None
+    _print(
+        f"  快照（{stem}）：{snapshot.html_path.name} / {shot or '（截图失败）'} / {snapshot.meta_path.name}"
+    )
+    return {
+        "html": snapshot.html_path.name,
+        "screenshot": shot,
+        "meta": snapshot.meta_path.name,
+        "error": None,
+    }
+
+
+def _navigation_doc(entered: bool, reason: str, attempts: Sequence[NavAttempt]) -> dict[str, Any]:
+    """组装 catalog.json 的 navigation 段（尝试序号按总顺序重排，避免重进后重复编号）。"""
+    items: list[dict[str, Any]] = []
+    for index, attempt in enumerate(attempts, start=1):
+        item = attempt.to_json()
+        item["attempt"] = index
+        items.append(item)
+    return {
+        "entered": entered,
+        "reason": reason or None,
+        "attempt_limit": NAV_ATTEMPTS,
+        "final_url": redact_url(attempts[-1].url) if attempts else "",
+        "attempts": items,
+    }
+
+
+def _partition_summary(cards: Sequence[CourseCard]) -> tuple[PartitionSummary, ...]:
+    """按固定分区顺序统计卡片数（空分区也要列出来）。"""
+    counts = [0] * len(PARTITION_IDS)
+    for card in cards:
+        if 0 <= card.section_index < len(counts):
+            counts[card.section_index] += 1
+    return tuple(
+        PartitionSummary(section_index=index, partition=name, card_count=counts[index])
+        for index, (_section_id, name) in enumerate(PARTITION_IDS)
+    )
+
+
+def _courses_document(
+    courses: CourseList,
+    *,
+    mode: str,
+    source_url: str,
+    selected: CourseCard | None,
+    warnings: Sequence[str],
+) -> dict[str, Any]:
+    """组装 courses.json 文档（首页课程列表，不含任何凭证）。"""
+    cards = tuple(courses.cards)
+    return {
+        "schema": "lumina.courses/1",
+        "captured_at": datetime.now(UTC).isoformat(),
+        "mode": mode,
+        "source_url": redact_url(source_url),
+        "partitions": [item.to_json() for item in _partition_summary(cards)],
+        "cards": [card.to_json() for card in cards],
+        "selected": selected.to_json() if selected is not None else None,
+        "warnings": list(warnings),
+    }
+
+
+def _write_courses_json(
+    out_dir: Path,
+    courses: CourseList,
+    *,
+    mode: str,
+    source_url: str,
+    selected: CourseCard | None,
+    warnings: Sequence[str],
+) -> Path:
+    """写 courses.json 并返回路径。"""
+    path = out_dir / "courses.json"
+    _write_json(
+        path,
+        _courses_document(
+            courses,
+            mode=mode,
+            source_url=source_url,
+            selected=selected,
+            warnings=warnings,
+        ),
+    )
+    return path
+
+
+def _print_course_list(courses: CourseList) -> None:
+    """打印首页课程列表（分区 + 卡片 + 进度 + 是否需点击）。"""
+    _print("  首页课程列表：")
+    for item in _partition_summary(courses.cards):
+        _print(f"    [{item.section_index}] {item.partition}：{item.card_count} 门")
+    for card in courses.cards:
+        if card.progress is None:
+            progress = "进度未知"
+        else:
+            progress = f"{card.progress:g}%"
+        entry = "有入口链接" if card.has_entry else "需点击进入"
+        _print(f"    #{card.index} {card.name}（{card.partition}，{progress}，{entry}）")
+
+
+async def _extract_course_rows(page: object) -> list[Mapping[str, Any]]:
+    """用浏览器版脚本抽课程行（主路径）。"""
+    try:
+        result = await page.evaluate(COURSE_LIST_JS)  # type: ignore[attr-defined]
+    except Exception:
+        return []
+    if not isinstance(result, list):
+        return []
+    return [row for row in result if isinstance(row, Mapping)]
+
+
+async def _parse_courses_from_html(page: object) -> CourseList:
+    """退化路径：拿页面 HTML 用纯函数解析（脚本被禁/执行失败时）。"""
+    try:
+        html = await page.content()  # type: ignore[attr-defined]
+    except Exception:
+        return CourseList()
+    return parse_course_list(html)
+
+
+async def _collect_courses(page: object, wait_s: float, warnings: list[str]) -> CourseList:
+    """等首页课程卡渲染并解析（JS 主路径，HTML 退化）。"""
+    deadline = time.monotonic() + max(wait_s, 0.0)
+    last = CourseList()
+    while True:
+        rows = await _extract_course_rows(page)
+        if rows:
+            cards = normalize_course_rows(rows)
+            if cards:
+                return CourseList(cards=cards, partitions=_partition_summary(cards))
+        parsed = await _parse_courses_from_html(page)
+        if parsed.cards:
+            return parsed
+        last = parsed
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        await asyncio.sleep(min(1.0, max(deadline - now, 0.05)))
+    warnings.append(f"首页等了 {wait_s:g}s 仍没解析到课程卡")
+    return last
+
+
+def _match_card(courses: CourseList, target: CourseCard) -> CourseCard | None:
+    """在重新抽取的列表里找回目标课程（优先同名，其次原序号）。"""
+    for card in courses.cards:
+        if card.name == target.name:
+            return card
+    if 0 <= target.index < len(courses.cards):
+        return courses.cards[target.index]
+    for card in courses.cards:
+        if target.name and target.name in card.name:
+            return card
+    return None
+
+
+async def _ensure_home(page: object, settle_s: float) -> None:
+    """确保页面在学生端首页（已在首页就不重复导航）。"""
+    verdict, _evidence = classify_course_nav(_page_url(page))
+    if verdict is NavVerdict.HOME:
+        return
+    await page.goto(  # type: ignore[attr-defined]
+        STUDENT_HOME_URL, wait_until="domcontentloaded", timeout=COURSE_NAV_TIMEOUT_MS
+    )
+    if settle_s > 0:
+        await asyncio.sleep(settle_s)
+
+
+async def _click_card(page: object, card: CourseCard) -> tuple[bool, str | None]:
+    """点课程卡（优先带 data-lumina-card 标记的卡片，退化点封面/课名）。"""
+    selectors = [
+        f'[data-lumina-card="{card.index}"]',
+        f'[data-lumina-card="{card.index}"] .dd-in',
+        f'[data-lumina-card="{card.index}"] .courseName',
+    ]
+    detail = ""
+    for selector in selectors:
+        try:
+            await page.locator(selector).first.click(timeout=CLICK_TIMEOUT_MS)  # type: ignore[attr-defined]
+            return True, None
+        except Exception as err:
+            detail = f"{type(err).__name__}: {err}"
+    try:
+        await page.locator(".hoverList dl").nth(card.index).click(timeout=CLICK_TIMEOUT_MS)  # type: ignore[attr-defined]
+        return True, None
+    except Exception as err:
+        detail = f"{detail}；nth 兜底也失败：{type(err).__name__}"
+    return False, f"点击课程卡失败（{detail}）"
+
+
+def _context_pages(page: object) -> list[object]:
+    """同一上下文里的其他页面（点卡片可能开新标签页）。"""
+    try:
+        context = getattr(page, "context", None)
+        pages = getattr(context, "pages", None)
+        return [other for other in list(pages) if other is not page]
+    except Exception:
+        return []
+
+
+def _nav_check(page: object) -> Callable[[], tuple[NavVerdict, str]]:
+    """构造 poll_catalog_items 的导航校验回调（绑定当前 page，避免闭包捕获循环变量）。"""
+
+    def check() -> tuple[NavVerdict, str]:
+        return classify_course_nav(_page_url(page))
+
+    return check
+
+
+async def _wait_for_course(
+    page: object,
+    timeout_ms: int,
+    *,
+    fail_fast: bool = False,
+) -> tuple[NavVerdict, str, str, object]:
+    """轮询等页面进入课程域；返回 (结论, 依据, URL, 真正在课程页的那个 page)。
+
+    Args:
+        page: 当前页面。
+        timeout_ms: 等待上限（毫秒）。
+        fail_fast: True 时一旦发现停在首页/登录页立即返回（直连模式用）。
+    """
+    deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
+    while True:
+        current = _page_url(page)
+        verdict, evidence = classify_course_nav(current)
+        if verdict is NavVerdict.COURSE:
+            return verdict, evidence, current, page
+        for other in _context_pages(page):
+            other_url = _page_url(other)
+            other_verdict, other_evidence = classify_course_nav(other_url)
+            if other_verdict is NavVerdict.COURSE:
+                return other_verdict, f"{other_evidence}（新标签页）", other_url, other
+        if fail_fast and verdict in (NavVerdict.HOME, NavVerdict.LOGIN):
+            return verdict, evidence, current, page
+        if time.monotonic() >= deadline:
+            return verdict, evidence, current, page
+        await asyncio.sleep(0.25)
+
+
+async def _hold_course(page: object, seconds: float) -> tuple[bool, int, str]:
+    """进入课程页后再观察一段时间，确认没有被弹回首页。"""
+    started = time.monotonic()
+    if seconds <= 0:
+        return True, 0, _page_url(page)
+    deadline = started + seconds
+    while True:
+        current = _page_url(page)
+        verdict, _evidence = classify_course_nav(current)
+        if verdict is not NavVerdict.COURSE:
+            return False, int((time.monotonic() - started) * 1000), current
+        if time.monotonic() >= deadline:
+            return True, int((time.monotonic() - started) * 1000), current
+        await asyncio.sleep(0.5)
+
+
+async def _enter_course(
+    page: object,
+    selected: CourseCard,
+    args: argparse.Namespace,
+    warnings: list[str],
+    *,
+    max_attempts: int = NAV_ATTEMPTS,
+) -> EntryOutcome:
+    """从学生端首页点卡片进入课程页（默认最多 3 次尝试，每次记 URL/耗时/结论）。"""
+    attempts: list[NavAttempt] = []
+    active = page
+    limit = max(max_attempts, 1)
+    for attempt in range(1, limit + 1):
+        started = time.monotonic()
+        _print(f"  第 {attempt}/{limit} 次尝试：从首页点进「{selected.name}」")
+        await _ensure_home(active, args.settle)
+        courses = await _collect_courses(active, min(args.card_wait, 8.0), warnings)
+        target = _match_card(courses, selected)
+        action = "none"
+        detail: str | None = None
+        clicked = False
+        current_url = _page_url(active)
+        if target is None:
+            detail = f"首页里找不到课程「{selected.name}」"
+        else:
+            clicked, click_detail = await _click_card(active, target)
+            action = "click" if clicked else "none"
+            detail = click_detail
+            if not clicked and target.entry_url:
+                action = "goto-entry-url"
+                try:
+                    await active.goto(  # type: ignore[attr-defined]
+                        target.entry_url,
+                        wait_until="domcontentloaded",
+                        timeout=COURSE_NAV_TIMEOUT_MS,
+                    )
+                    clicked = True
+                except Exception as err:
+                    detail = f"{detail or ''}；退化跳转入口链接也失败：{type(err).__name__}"
+        verdict, evidence, current_url, active = await _wait_for_course(active, args.nav_wait)
+        held_ms = 0
+        if verdict is NavVerdict.COURSE:
+            stable, held_ms, held_url = await _hold_course(active, args.hold_after_nav)
+            if not stable:
+                current_url = held_url
+                verdict, evidence = classify_course_nav(held_url)
+                evidence = f"进入后 {held_ms}ms 被弹回：{evidence}"
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        attempts.append(
+            NavAttempt(
+                attempt=attempt,
+                action=action,
+                url=current_url,
+                elapsed_ms=elapsed_ms,
+                verdict=verdict,
+                evidence=evidence,
+                held_ms=held_ms,
+                detail=detail,
+            )
+        )
+        _print(f"    → {verdict.value}：{evidence}（{elapsed_ms}ms）")
+        if verdict is NavVerdict.COURSE:
+            return EntryOutcome(True, active, tuple(attempts), selected, current_url, "")
+        if verdict is NavVerdict.LOGIN:
+            login = await _ensure_login(active, args.login_timeout, args.headless)
+            if login is None:
+                return EntryOutcome(
+                    False,
+                    active,
+                    tuple(attempts),
+                    selected,
+                    current_url,
+                    "进入课程页时落到登录域，且等待人工登录超时",
+                    login_required=True,
+                )
+        if attempt < limit:
+            await asyncio.sleep(NAV_RETRY_BACKOFF_S)
+    return EntryOutcome(
+        False,
+        active,
+        tuple(attempts),
+        selected,
+        _page_url(active),
+        f"按名进入课程页失败：{summarize_attempts(attempts)}",
+    )
+
+
+async def _enter_direct(
+    page: object,
+    url: str,
+    args: argparse.Namespace,
+    warnings: list[str],
+    *,
+    max_attempts: int = NAV_ATTEMPTS,
+) -> EntryOutcome:
+    """直连课程页并做导航校验（默认最多 3 次尝试）。"""
+    attempts: list[NavAttempt] = []
+    active = page
+    limit = max(max_attempts, 1)
+    for attempt in range(1, limit + 1):
+        started = time.monotonic()
+        _print(f"  第 {attempt}/{limit} 次尝试：直连 {redact_url(url)}")
+        detail: str | None = None
+        try:
+            await active.goto(  # type: ignore[attr-defined]
+                url, wait_until="domcontentloaded", timeout=COURSE_NAV_TIMEOUT_MS
+            )
+        except Exception as err:
+            detail = f"打开课程页失败：{type(err).__name__}: {err}"
+        if args.settle > 0:
+            await asyncio.sleep(args.settle)
+        verdict, evidence, current_url, active = await _wait_for_course(
+            active, args.nav_wait, fail_fast=True
+        )
+        held_ms = 0
+        if verdict is NavVerdict.COURSE:
+            stable, held_ms, held_url = await _hold_course(active, args.hold_after_nav)
+            if not stable:
+                current_url = held_url
+                verdict, evidence = classify_course_nav(held_url)
+                evidence = f"进入后 {held_ms}ms 被弹回：{evidence}"
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        attempts.append(
+            NavAttempt(
+                attempt=attempt,
+                action="goto-url",
+                url=current_url,
+                elapsed_ms=elapsed_ms,
+                verdict=verdict,
+                evidence=evidence,
+                held_ms=held_ms,
+                detail=detail,
+            )
+        )
+        _print(f"    → {verdict.value}：{evidence}（{elapsed_ms}ms）")
+        if verdict is NavVerdict.COURSE:
+            return EntryOutcome(True, active, tuple(attempts), None, current_url, "")
+        if verdict is NavVerdict.LOGIN:
+            login = await _ensure_login(active, args.login_timeout, args.headless)
+            if login is None:
+                return EntryOutcome(
+                    False,
+                    active,
+                    tuple(attempts),
+                    None,
+                    current_url,
+                    "直连课程页被重定向到登录域，且等待人工登录超时",
+                    login_required=True,
+                )
+        if attempt < limit:
+            await asyncio.sleep(NAV_RETRY_BACKOFF_S)
+    return EntryOutcome(
+        False,
+        active,
+        tuple(attempts),
+        None,
+        _page_url(active),
+        f"直连课程页导航校验失败（页面不在课程域）：{summarize_attempts(attempts)}",
+    )
+
+
+async def _write_nav_failure(
+    *,
+    out_dir: Path,
+    page: object,
+    args: argparse.Namespace,
+    mode: str,
+    attempts: Sequence[NavAttempt],
+    reason: str,
+    warnings: list[str],
+    browser_version: str | None,
+    snapshots: dict[str, Any],
+    exit_code: int = EXIT_NAV_FAILED,
+) -> int:
+    """导出导航失败的证据：最后停在的页面 + catalog.json（entered=false）。"""
+    _print(f"[X] 没能进入课程页（退出码 {exit_code}）：{reason}")
+    _print(f"  尝试记录：{summarize_attempts(tuple(attempts))}")
+    snapshots["last_attempt"] = await _capture_snapshot(
         page,
         out_dir,
-        note,
+        "进入课程页失败时停在这里",
+        "last-attempt",
+        warnings,
         selectors=_snapshot_selectors(),
         browser_version=browser_version,
     )
-    warnings.extend(snapshot.warnings)
-    shot = snapshot.screenshot_path.name if snapshot.screenshot_path else "（截图失败）"
-    _print(f"  快照：{snapshot.html_path.name} / {shot} / {snapshot.meta_path.name}")
+    frame_html: str | None = None
+    try:
+        frame_html = await page.content()  # type: ignore[attr-defined]
+    except Exception:
+        frame_html = None
+    dom_doc = build_dom_candidates_document(
+        frame_html or "",
+        source={"kind": "homepage-fallback", "url": _page_url(page), "note": reason},
+    )
+    _write_json(out_dir / "dom_candidates.json", dom_doc)
+    document = build_course_document(
+        mode=mode,
+        url=_page_url(page),
+        page_title=await _page_title(page),
+        candidate_order=(),
+        detection_frame=None,
+        frames=(),
+        results=(),
+        detected=None,
+        navigation=_navigation_doc(False, reason, attempts),
+        wait_timeout_ms=args.detect_timeout,
+        waited_ms=0,
+        wait_timed_out=False,
+        url_drifted=True,
+        snapshots=snapshots,
+        dom_candidates={
+            "path": "dom_candidates.json",
+            "source": dom_doc["source"],
+            "top_class_count": len(dom_doc["top_classes"]),
+        },
+        browser={
+            "channel": args.channel,
+            "headless": bool(args.headless),
+            "version": browser_version,
+        },
+        note=args.note,
+        warnings=warnings,
+    )
+    _write_json(out_dir / "catalog.json", document)
+    _print(f"  证据已写入：{out_dir}（catalog.json / last-attempt.* / dom_candidates.json）")
+    return exit_code
 
 
-async def run_probe(args: argparse.Namespace) -> int:
+async def _probe_and_write(
+    *,
+    page: object,
+    out_dir: Path,
+    args: argparse.Namespace,
+    mode: str,
+    selected: CourseCard | None,
+    attempts: list[NavAttempt],
+    snapshots: dict[str, Any],
+    warnings: list[str],
+    browser_version: str | None,
+) -> int:
+    """课程页探测主流程：落快照 → 等目录（防弹回）→ iframe 遍历 → 写 catalog.json。"""
+    active = page
+    attempts_used = len(attempts)
+    snapshots["course"] = await _capture_snapshot(
+        active,
+        out_dir,
+        "课程页（进入成功后立即抓取）",
+        "course",
+        warnings,
+        selectors=_snapshot_selectors(),
+        browser_version=browser_version,
+    )
+    order = resolve_candidate_order(_page_url(active))
+    poll = await poll_catalog_items(
+        active,
+        order,
+        args.detect_timeout,
+        url_check=_nav_check(active),
+    )
+    url_drifted = False
+    while poll.abort_reason is not None:
+        url_drifted = True
+        warnings.append(poll.abort_reason)
+        _print(f"  ! {poll.abort_reason}")
+        if classify_course_nav(_page_url(active))[0] is NavVerdict.LOGIN:
+            _print("  登录态失效：给一次人工登录机会，登录后会重新进入课程页")
+            relogin = await _ensure_login(active, args.login_timeout, args.headless)
+            if relogin is None:
+                exit_code = await _write_nav_failure(
+                    out_dir=out_dir,
+                    page=active,
+                    args=args,
+                    mode=mode,
+                    attempts=attempts,
+                    reason="探测期间登录态失效，且等待人工登录超时",
+                    warnings=warnings,
+                    browser_version=browser_version,
+                    snapshots=snapshots,
+                    exit_code=EXIT_LOGIN_TIMEOUT,
+                )
+                return exit_code
+        if attempts_used >= NAV_ATTEMPTS:
+            return await _write_nav_failure(
+                out_dir=out_dir,
+                page=active,
+                args=args,
+                mode=mode,
+                attempts=attempts,
+                reason=f"探测期间页面离开课程域且重试次数用尽：{poll.abort_reason}",
+                warnings=warnings,
+                browser_version=browser_version,
+                snapshots=snapshots,
+            )
+        _print("  页面被弹回，重新进入课程页后再探一次……")
+        remaining = max(1, NAV_ATTEMPTS - attempts_used)
+        if mode == _MODE_DIRECT_URL:
+            outcome = await _enter_direct(
+                active, str(args.url).strip(), args, warnings, max_attempts=remaining
+            )
+        elif selected is None:
+            outcome = EntryOutcome(
+                False, active, (), None, _page_url(active), "重进时丢失了目标课程信息"
+            )
+        else:
+            courses = await _collect_courses(active, min(args.card_wait, 8.0), warnings)
+            target = _match_card(courses, selected)
+            if target is None:
+                outcome = EntryOutcome(
+                    False,
+                    active,
+                    (),
+                    selected,
+                    _page_url(active),
+                    f"重进时首页里找不到课程「{selected.name}」",
+                )
+            else:
+                outcome = await _enter_course(
+                    active, target, args, warnings, max_attempts=remaining
+                )
+        attempts.extend(outcome.attempts)
+        attempts_used = len(attempts)
+        if not outcome.entered:
+            exit_code = await _write_nav_failure(
+                out_dir=out_dir,
+                page=outcome.page,
+                args=args,
+                mode=mode,
+                attempts=attempts,
+                reason=outcome.reason,
+                warnings=warnings,
+                browser_version=browser_version,
+                snapshots=snapshots,
+                exit_code=EXIT_LOGIN_TIMEOUT if outcome.login_required else EXIT_NAV_FAILED,
+            )
+            return exit_code
+        active = outcome.page
+        if selected is None and outcome.selected is not None:
+            selected = outcome.selected
+        snapshots["course"] = await _capture_snapshot(
+            active,
+            out_dir,
+            "课程页（重进后重新抓取）",
+            "course",
+            warnings,
+            selectors=_snapshot_selectors(),
+            browser_version=browser_version,
+        )
+        order = resolve_candidate_order(_page_url(active))
+        poll = await poll_catalog_items(
+            active,
+            order,
+            args.detect_timeout,
+            url_check=_nav_check(active),
+        )
+    if poll.timed_out:
+        warning = f"等待候选目录 item 超时（{args.detect_timeout}ms）"
+        warnings.append(warning)
+        _print(f"  ! {warning}；仍继续做 iframe 遍历与 5 类课型统计。")
+    else:
+        frame_text = "/".join(str(index) for index in poll.frame_hits) or "?"
+        _print(f"  候选目录 item 已出现（等待 {poll.waited_ms}ms，命中帧 {frame_text}）")
+    _print("[5/6] iframe 遍历 + 5 类课型探测")
+    probes = await probe_frames(active)
+    for probe in probes:
+        hits = ", ".join(f"{key}={value}" for key, value in probe.item_hits.items())
+        main_tag = "主帧" if probe.is_main else f"iframe#{probe.index}"
+        _print(f"  - {main_tag} {redact_url(probe.url) or '（空地址）'}：{hits}")
+    best = choose_best_frame(probes)
+    frame_list = frames_of(active)
+    if best is None:
+        detection_frame = None
+        chosen = frame_list[0] if frame_list else active
+        frame_url = _page_url(active)
+        _print("  ! 所有帧都没命中任何课型 item（等人工定选择器，见 dom_candidates.json）")
+    else:
+        detection_frame = best.index
+        chosen = frame_list[best.index] if best.index < len(frame_list) else active
+        frame_url = best.url
+        frame_kind = "主帧" if best.is_main else "iframe"
+        _print(
+            f"  命中帧：#{best.index}（{frame_kind}）"
+            f" 课型={best.best_platform} 命中 {best.best_count} 个"
+        )
+    results = await probe_catalogs_in_frame(chosen)
+    order = resolve_candidate_order(frame_url or _page_url(active))
+    detected = detect_catalog(order, results)
+    for result in results:
+        _print(f"  - {result.platform_id:<9} 命中 {result.count} 个")
+    detected_text = detected or "未识别到任何课型"
+    _print(f"  识别结果：{detected_text}")
+    frame_html: str | None = None
+    if best is not None and not best.is_main:
+        snapshots["course_frame"] = await _capture_snapshot(
+            chosen,
+            out_dir,
+            "课程页（命中帧 DOM）",
+            "course-frame",
+            warnings,
+            selectors=_snapshot_selectors(),
+            browser_version=browser_version,
+            url_override=frame_url,
+            screenshot=False,
+        )
+        try:
+            frame_html = await chosen.content()  # type: ignore[attr-defined]
+        except Exception:
+            frame_html = None
+    if frame_html is None:
+        try:
+            frame_html = await active.content()  # type: ignore[attr-defined]
+        except Exception:
+            frame_html = None
+    dom_source = {
+        "kind": "course-frame" if best is not None and not best.is_main else "course",
+        "url": frame_url or _page_url(active),
+        "frame_index": detection_frame,
+    }
+    dom_doc = build_dom_candidates_document(frame_html or "", source=dom_source)
+    _write_json(out_dir / "dom_candidates.json", dom_doc)
+    top_count = len(dom_doc["top_classes"])
+    keyword_count = len(dom_doc["keyword_classes"])
+    _print(f"  dom_candidates.json：{top_count} 个高频 class / {keyword_count} 个关键字 class")
+    document = build_course_document(
+        mode=mode,
+        url=_page_url(active),
+        page_title=await _page_title(active),
+        frame_url=frame_url,
+        candidate_order=order,
+        detection_frame=detection_frame,
+        frames=probes,
+        results=results,
+        detected=detected,
+        navigation=_navigation_doc(True, "", attempts),
+        wait_timeout_ms=args.detect_timeout,
+        waited_ms=poll.waited_ms,
+        wait_timed_out=poll.timed_out,
+        url_drifted=url_drifted,
+        snapshots=snapshots,
+        dom_candidates={
+            "path": "dom_candidates.json",
+            "source": dom_doc["source"],
+            "top_class_count": top_count,
+        },
+        browser={
+            "channel": args.channel,
+            "headless": bool(args.headless),
+            "version": browser_version,
+        },
+        note=args.note,
+        warnings=warnings,
+    )
+    catalog_path = out_dir / "catalog.json"
+    _write_json(catalog_path, document)
+    _print(f"  catalog.json：{catalog_path}")
+    if detected is None:
+        _print(f"[X] 已进入课程页，但 5 类课型一个都没命中（退出码 {EXIT_UNRECOGNIZED}）。")
+        _print("    请把输出目录发给内核代理：dom_candidates.json + course.html 足够定新选择器。")
+        return EXIT_UNRECOGNIZED
+    _print(f"[OK] 探测完成：课型={detected}，命中帧=#{detection_frame}，输出目录={out_dir}")
+    return EXIT_OK
+
+
+async def run_probe(
+    args: argparse.Namespace,
+    *,
+    session_factory: SessionFactory | None = None,
+) -> int:
     """主流程（返回退出码；所有异常都转成可读输出）。"""
     _make_output_safe()
-    url = str(args.url or "").strip()
-    if not url.lower().startswith(("http://", "https://")):
-        _print(f"[X] --url 不是合法 http(s) 链接：{args.url}")
+    error = _validate_args(args)
+    if error is not None:
+        _print(f"[X] {error}")
         return EXIT_ERROR
-    if args.login_timeout <= 0:
-        _print(f"[X] --login-timeout 必须为正数：{args.login_timeout}")
-        return EXIT_ERROR
-    if args.detect_timeout <= 0:
-        _print(f"[X] --detect-timeout 必须为正数：{args.detect_timeout}")
-        return EXIT_ERROR
-    if args.settle < 0:
-        _print(f"[X] --settle 不能为负：{args.settle}")
-        return EXIT_ERROR
-
+    mode = _resolve_mode(args)
     out_dir = _resolve_output_dir(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     profile_dir = _resolve_path(args.profile, DEFAULT_PROFILE_DIR)
-    _print(f"输出目录：{out_dir}")
-    _print(f"用户数据目录：{profile_dir}")
-
-    session = BrowserSession(
+    factory: SessionFactory = session_factory or BrowserSession
+    session = factory(
         SessionConfig(profile_dir=profile_dir, channel=args.channel, headless=args.headless)
     )
     page: object | None = None
     warnings: list[str] = []
+    snapshots: dict[str, Any] = {}
     try:
         await session.open()
         page = session.page
         version = session.browser_version or "未知"
+        _print(f"输出目录：{out_dir}")
+        _print(f"用户数据目录：{profile_dir}")
         _print(
-            f"[1/5] 浏览器已启动：channel={args.channel} "
-            f"headless={args.headless} 版本={version}"
+            f"[1/6] 浏览器已启动：channel={args.channel} headless={args.headless} 版本={version}"
         )
-        _print("[2/5] 探测登录态（学生端首页）")
+        _print(f"  模式：{mode}")
+        _print("[2/6] 探测登录态（学生端首页）")
         login = await _ensure_login(page, args.login_timeout, args.headless)
         if login is None:
-            await _write_snapshot(page, out_dir, "登录失败/超时", session.browser_version, warnings)
+            snapshots["homepage"] = await _capture_snapshot(
+                page,
+                out_dir,
+                "登录失败/超时",
+                "homepage",
+                warnings,
+                selectors=_homepage_selectors(),
+                browser_version=session.browser_version,
+            )
             return EXIT_LOGIN_TIMEOUT
-
-        _print("[3/5] 打开课程页")
-        await _open_course(page, url, args.settle)
-        recheck = await probe_login(page)
-        if recheck.needs_login:
-            _print(f"  ! 课程页被重定向到登录页（{recheck.evidence}）")
-            login = await _ensure_login(page, args.login_timeout, args.headless)
-            if login is None:
-                note = "登录失败/超时（课程页重定向）"
-                await _write_snapshot(page, out_dir, note, session.browser_version, warnings)
-                return EXIT_LOGIN_TIMEOUT
-            await _open_course(page, url, args.settle)
-        current_url = str(getattr(page, "url", "") or url)
-
-        order = resolve_candidate_order(current_url)
-        order_text = ", ".join(order)
-        _print(f"[4/5] 探测课型：候选顺序 {order_text}")
-        _print("  （候选顺序来源：spec/selectors.yaml detection.candidate_resolution）")
-        waited_ms, timed_out = await _wait_for_catalog(page, order, args.detect_timeout)
-        if timed_out:
-            warning = f"等待候选目录 item 超时（{args.detect_timeout}ms）"
-            warnings.append(warning)
-            _print(f"  ! {warning}；仍继续统计 5 类课型命中数。")
+        selected: CourseCard | None = None
+        if mode == _MODE_DIRECT_URL:
+            _print("[3/6] 抓学生端首页快照（登录证据）")
+            snapshots["homepage"] = await _capture_snapshot(
+                page,
+                out_dir,
+                "学生端首页",
+                "homepage",
+                warnings,
+                selectors=_homepage_selectors(),
+                browser_version=session.browser_version,
+            )
+            _print("[4/6] 直连课程页并做导航校验")
+            entry = await _enter_direct(page, str(args.url).strip(), args, warnings)
+            if not entry.entered:
+                exit_code = await _write_nav_failure(
+                    out_dir=out_dir,
+                    page=entry.page,
+                    args=args,
+                    mode=mode,
+                    attempts=entry.attempts,
+                    reason=entry.reason,
+                    warnings=warnings,
+                    browser_version=session.browser_version,
+                    snapshots=snapshots,
+                    exit_code=EXIT_LOGIN_TIMEOUT if entry.login_required else EXIT_NAV_FAILED,
+                )
+                return exit_code
+            active = entry.page
+            attempts = list(entry.attempts)
         else:
-            _print(f"  候选目录 item 已出现（等待 {waited_ms}ms）")
-        results: list[CatalogProbeResult] = []
-        for platform_id in CATALOG_SPECS:
-            result = await _probe_catalog(page, CATALOG_SPECS[platform_id])
-            results.append(result)
-            _print(f"  - {platform_id:<9} {_describe_result(result)}")
-        detected = detect_catalog(order, results)
-        _print(f"  识别结果：{detected or "未识别到任何课型"}")
-
-        _print("[5/5] 写快照与 catalog.json")
-        await _write_snapshot(
-            page, out_dir, args.note or "课程目录探测", session.browser_version, warnings
-        )
-        document = build_catalog_document(
-            url=current_url,
-            results=results,
-            candidate_order=order,
-            detected=detected,
-            note=args.note,
-            browser={
-                "channel": args.channel,
-                "headless": bool(args.headless),
-                "version": session.browser_version,
-            },
-            page_title=await _page_title(page),
-            wait_timeout_ms=args.detect_timeout,
-            waited_ms=waited_ms,
-            wait_timed_out=timed_out,
+            _print("[3/6] 打开学生端首页并解析课程列表")
+            await _ensure_home(page, args.settle)
+            courses = await _collect_courses(page, args.card_wait, warnings)
+            if (
+                not courses.cards
+                and classify_login(_page_url(page))[0] is LoginState.LOGIN_REQUIRED
+            ):
+                _print("  ! 首页列表加载期间被重定向到登录页：登录态已失效，需要重新登录")
+                relogin = await _ensure_login(page, args.login_timeout, args.headless)
+                if relogin is None:
+                    snapshots["homepage"] = await _capture_snapshot(
+                        page,
+                        out_dir,
+                        "登录态失效/等待超时",
+                        "homepage",
+                        warnings,
+                        selectors=_homepage_selectors(),
+                        browser_version=session.browser_version,
+                    )
+                    return EXIT_LOGIN_TIMEOUT
+                await _ensure_home(page, args.settle)
+                courses = await _collect_courses(page, args.card_wait, warnings)
+            snapshots["homepage"] = await _capture_snapshot(
+                page,
+                out_dir,
+                "学生端首页（课程列表）",
+                "homepage",
+                warnings,
+                selectors=_homepage_selectors(),
+                browser_version=session.browser_version,
+            )
+            _print_course_list(courses)
+            source_url = _page_url(page)
+            courses_path = _write_courses_json(
+                out_dir,
+                courses,
+                mode=mode,
+                source_url=source_url,
+                selected=None,
+                warnings=warnings,
+            )
+            _print(f"  courses.json：{courses_path}")
+            if not courses.cards:
+                _print(f"[X] 首页没有解析到任何课程卡（退出码 {EXIT_COURSE_NOT_FOUND}）。")
+                _print("    确认持久化 profile 已登录且首页「共享课」有课程；也可改用 --url 直连。")
+                return EXIT_COURSE_NOT_FOUND
+            _print("[4/6] 选中目标课程")
+            try:
+                selected = select_course(courses, name=args.enter_by_name, index=args.course_index)
+            except CourseSelectionError as err:
+                _print(f"[X] {err}（退出码 {EXIT_COURSE_NOT_FOUND}）")
+                return EXIT_COURSE_NOT_FOUND
+            _print(f"  目标：[{selected.index}] {selected.name}（{selected.partition}）")
+            courses_path = _write_courses_json(
+                out_dir,
+                courses,
+                mode=mode,
+                source_url=source_url,
+                selected=selected,
+                warnings=warnings,
+            )
+            entry = await _enter_course(page, selected, args, warnings)
+            if not entry.entered:
+                exit_code = await _write_nav_failure(
+                    out_dir=out_dir,
+                    page=entry.page,
+                    args=args,
+                    mode=mode,
+                    attempts=entry.attempts,
+                    reason=entry.reason,
+                    warnings=warnings,
+                    browser_version=session.browser_version,
+                    snapshots=snapshots,
+                    exit_code=EXIT_LOGIN_TIMEOUT if entry.login_required else EXIT_NAV_FAILED,
+                )
+                return exit_code
+            active = entry.page
+            attempts = list(entry.attempts)
+        _print("[5/6] 探测课程页（等目录 → iframe 遍历 → 5 类课型）")
+        return await _probe_and_write(
+            page=active,
+            out_dir=out_dir,
+            args=args,
+            mode=mode,
+            selected=selected,
+            attempts=attempts,
+            snapshots=snapshots,
             warnings=warnings,
+            browser_version=session.browser_version,
         )
-        catalog_path = out_dir / "catalog.json"
-        catalog_path.write_text(
-            json.dumps(document, ensure_ascii=False, indent=2) + chr(10),
-            encoding="utf-8",
-        )
-        _print(f"  catalog.json：{catalog_path}")
-        if detected is None:
-            _print("[X] 未识别到任何课型（退出码 3）。请把 catalog.json 与本目录快照发给内核代理。")
-            return EXIT_UNRECOGNIZED
-        _print(f"[OK] 探测完成：课型={detected}，结果目录={out_dir}")
-        return EXIT_OK
     except Exception as err:
         _print(f"[X] 探测失败：{type(err).__name__}: {err}")
         if page is not None:
             note = f"异常：{type(err).__name__}"
             try:
-                await _write_snapshot(page, out_dir, note, session.browser_version, warnings)
+                await _capture_snapshot(
+                    page,
+                    out_dir,
+                    note,
+                    "last-attempt",
+                    warnings,
+                    selectors=_snapshot_selectors(),
+                    browser_version=session.browser_version,
+                )
             except Exception as snap_err:
                 _print(f"  ! 异常快照也失败：{type(snap_err).__name__}: {snap_err}")
         return EXIT_ERROR

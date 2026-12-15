@@ -215,6 +215,8 @@ async def capture(
     browser_version: str | None = None,
     strip_scripts: bool = False,
     screenshot: bool = True,
+    stem: str = "page",
+    url_override: str | None = None,
 ) -> Snapshot:
     """把当前页面落成 ``page.html`` + ``page.png`` + ``meta.json``。
 
@@ -226,15 +228,20 @@ async def capture(
         browser_version: 浏览器版本（来自 :class:`core.session.BrowserSession`）。
         strip_scripts: 是否去掉 ``<script>`` 后再归档 HTML（默认保留原始 DOM）。
         screenshot: 是否截图（页面关闭/截图失败只记警告，不让快照失败）。
+        stem: 文件名主干（默认 ``page`` → page.html/page.png/meta.json；
+            传 ``homepage`` → homepage.html/homepage.png/homepage.meta.json，
+            供一次探测里分别落首页与课程页快照）。
+        url_override: 写进 meta 的 URL（拷帧快照时传 frame.url；默认读页面 URL）。
 
     Raises:
         SnapshotError: 拿不到页面 HTML（页面已关闭等），此时没有归档价值。
     """
     target = Path(out_dir).expanduser()
     target.mkdir(parents=True, exist_ok=True)
-    html_path = target / "page.html"
-    screenshot_path: Path | None = target / "page.png" if screenshot else None
-    meta_path = target / "meta.json"
+    stem_text = (stem or "page").strip() or "page"
+    html_path = target / f"{stem_text}.html"
+    screenshot_path: Path | None = target / f"{stem_text}.png" if screenshot else None
+    meta_path = target / ("meta.json" if stem_text == "page" else f"{stem_text}.meta.json")
 
     try:
         html = await page.content()  # type: ignore[attr-defined]
@@ -263,7 +270,8 @@ async def capture(
         "schema": "lumina.snapshot/1",
         "captured_at": datetime.now(UTC).isoformat(),
         "note": note,
-        "url": redact_url(_read_url(page)),
+        "stem": stem_text,
+        "url": redact_url(url_override or _read_url(page)),
         "title": str(title) if title is not None else None,
         "user_agent": str(user_agent) if user_agent is not None else None,
         "browser_version": browser_version,
