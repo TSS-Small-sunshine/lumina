@@ -17,6 +17,9 @@ pytest.out
 .ruff_cache/
 *.log
 
+# 探测/截图等运行产物
+_诊断/
+
 # 运行期数据（便携目录 userdata）
 logs/
 userdata/
