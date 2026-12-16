@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import FluentIcon, TransparentToolButton
 
 from app.components.badge import repolish
 from app.components.progress_ring import css_color
@@ -138,12 +139,17 @@ class LogPanel(QFrame):
         footer_right: str = "",
         body_height: int = 300,
         max_lines: int = 500,
+        collapsible: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("LogPanel")
         self._max_lines = max_lines
         self._rows: list[LogRow] = []
+        #: 是否在头部放一个折叠按钮（T30：窄窗口下把纵向空间让给进度卡）
+        self._collapsible = collapsible
+        self._collapsed = False
+        self._body_height = body_height
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -156,7 +162,7 @@ class LogPanel(QFrame):
         self.view.setWidgetResizable(True)
         self.view.setFrameShape(QFrame.Shape.NoFrame)
         self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.view.setFixedHeight(body_height)
+        self.view.setFixedHeight(self._body_height)
         self.content = LogBody()
         self.content.setObjectName("LogContent")
         self.view.setWidget(self.content)
@@ -186,8 +192,47 @@ class LogPanel(QFrame):
         layout.setSpacing(8)
         layout.addWidget(_label(title, "LogHeaderTitle"), 1)
         self.header_hint = _label(hint, "LogHeaderHint")
+        self._header_hint_text = hint
         layout.addWidget(self.header_hint, 0, Qt.AlignmentFlag.AlignRight)
+        #: 折叠 / 展开按钮（collapsible=False 时为 None）
+        self.collapse_button: TransparentToolButton | None = None
+        if self._collapsible:
+            self.collapse_button = TransparentToolButton(FluentIcon.UP, header)
+            self.collapse_button.setToolTip("折叠日志")
+            self.collapse_button.clicked.connect(self.toggle_collapsed)
+            layout.addWidget(self.collapse_button, 0, Qt.AlignmentFlag.AlignVCenter)
         return header
+
+    # ---------- 折叠 / 展开（T30） ----------
+
+    def is_collapsed(self) -> bool:
+        """日志区是否收起来了（收起时只留页头与页脚）。"""
+        return self._collapsed
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        """收起 / 展开日志区；收起不会丢日志行，展开后原样还在。"""
+        if not self._collapsible or collapsed == self._collapsed:
+            return
+        self._collapsed = collapsed
+        self.view.setVisible(not collapsed)
+        if self.collapse_button is not None:
+            self.collapse_button.setIcon(
+                (FluentIcon.DOWN if collapsed else FluentIcon.UP).icon()
+            )
+            self.collapse_button.setToolTip("展开日志" if collapsed else "折叠日志")
+        if collapsed:
+            self.header_hint.setText(f"已折叠 · {len(self._rows)} 行")
+        else:
+            self.header_hint.setText(self._header_hint_text)
+
+    def toggle_collapsed(self) -> None:
+        """折叠 ↔ 展开（头部按钮的槽）。"""
+        self.set_collapsed(not self._collapsed)
+
+    def set_body_height(self, height: int) -> None:
+        """改日志可视区高度（断点切换时窄屏用矮一点）。"""
+        self._body_height = max(int(height), 80)
+        self.view.setFixedHeight(self._body_height)
 
     def append(self, level: str, message: str, time_text: str | None = None) -> None:
         """追加一行日志；``time_text`` 省略时取当前时间。"""

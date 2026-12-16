@@ -1,0 +1,32 @@
+/* 版式辅助（T30）· dark 主题。契约：#StatusBar / #StatusCaption / #TimerValue / #TableHeader / #EmptyHint */
+/* 状态条、计时、表格表头、空状态提示：只这些 objectName，不碰全局选择器 */
+
+QFrame#StatusBar {
+    background-color: {{surface}};
+    border: 1px solid {{border}};
+    border-left: 3px solid {{accent}};
+    border-radius: {{radius_card}}px;
+}
+
+QLabel#StatusCaption {
+    color: {{text_muted}};
+    font-size: {{font_size_xs}}px;
+}
+
+QLabel#TimerValue {
+    color: {{text}};
+    font-family: {{font_mono}};
+    font-size: {{font_size_lg}}px;
+    font-weight: 600;
+}
+
+QLabel#TableHeader {
+    color: {{text_muted}};
+    font-family: {{font_mono}};
+    font-size: {{font_size_xs}}px;
+}
+
+QLabel#EmptyHint {
+    color: {{text_muted}};
+    font-size: {{font_size_sm}}px;
+}

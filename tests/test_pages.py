@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QFrame, QLabel, QProgressBar, QPushB
 from qfluentwidgets import Slider, SwitchButton
 from qfluentwidgets.components.navigation.navigation_widget import NavigationTreeWidget
 
-from app.components import LogPanel, ProgressRing, StatusBadge
+from app.components import LogEntry, LogPanel, ProgressRing, StatusBadge
 from app.main_window import MainWindow
 from app.pages import AboutPage, CoursesPage, LibraryPage, RunPage, SettingsPage
 from app.theme import is_dark
@@ -65,15 +65,19 @@ def _prepare_fonts() -> None:
 
 
 @pytest.fixture(scope="module")
-def window(qapp: QApplication) -> MainWindow:
+def window(qapp: QApplication, tmp_path_factory: pytest.TempPathFactory) -> MainWindow:
     """整个模块共用一个主窗口（深色主题，离屏显示）。
 
     刻意用 module 作用域：``apply_theme`` 每次都会重设应用级样式表，Qt 会把已有
     控件全部重新 polish 一遍——每造一个新窗口都要多花 0.4s 且线性变慢，17 个用例
     各造一个就要 70s。共用一个窗口只付一次代价，用例里只读断言，改动状态自己还原。
+
+    配置路径注入临时目录：设置页落盘的 config.json 与运行页的 history.json 都进临时
+    目录（T30 起「最近运行」读真实历史，不隔离的话会读到本机 userdata 里的旧记录）。
     """
     _prepare_fonts()
-    win = MainWindow(dark=True)
+    config_path = tmp_path_factory.mktemp("lumina-ui-pages") / "config.json"
+    win = MainWindow(dark=True, config_path=config_path)
     win.resize(1180, 860)
     win.show()
     qapp.processEvents()
@@ -198,25 +202,28 @@ def test_run_page_log_panel_and_recent_runs(window: MainWindow) -> None:
 
 
 def test_courses_page_cards(window: MainWindow) -> None:
-    """汇总条 + 三张课程卡 + 虚线添加卡。"""
+    """T28：首屏是空状态（没有任何假课程），只有「还没有课程数据」+「刷新课程列表」。"""
     page = window.courses_page
-    assert len(page.course_cards) == 3
-    assert page.findChild(QFrame, "AddCard") is not None
+    assert page.course_cards == []
+    assert page.course_names == []
+    assert not page.empty_card.isHidden()
     assert len(page.summary_chips) == 4
-
-    bars = page.findChildren(QProgressBar, "Progress")
-    assert len(bars) == 3
-    assert {bar.value() for bar in bars} == {61, 100, 17}
-
-    states = {badge.property("state") for badge in page.findChildren(QLabel, "Badge")}
-    assert {"running", "ok", "info"} <= states
+    # 四个汇总 chip 全是「—」（没数据之前不编数字）
+    assert [label.text() for label in page.summary_values] == ["—", "—", "—", "—"]
+    assert page.findChildren(QProgressBar, "Progress") == []
 
     texts = {label.text() for label in page.findChildren(QLabel)}
-    assert "添加课程链接" in texts
-    assert any(text.startswith("19 / 31 节") for text in texts)
+    assert "还没有课程数据" in texts
+    # 旧版那三张演示卡与它们的假数据都不该再出现
+    assert "中国饮食文化" not in texts
+    assert "人工智能与信息社会" not in texts
+    assert "大学生心理健康" not in texts
 
     primary = {button.text() for button in page.findChildren(QPushButton, "PrimaryButton")}
-    assert {"全部开始", "开始"} <= primary
+    assert "刷新课程列表" in primary
+    assert "全部开始" not in primary
+    # 「用这门课开始」只在真实课程卡里出现
+    assert "用这门课开始" not in primary
 
 
 # ---------- 资料页 ----------
@@ -245,16 +252,22 @@ def test_library_page_placeholders(window: MainWindow) -> None:
 # ---------- 设置页 ----------
 
 
-def test_settings_page_has_six_groups(window: MainWindow) -> None:
-    """分组顺序：浏览器 / 账号与凭证 / 播放 / 调度与通知 / AI / 诊断。"""
+def test_settings_page_has_five_groups(window: MainWindow) -> None:
+    """T30 的信息架构：外观 / 播放 / 运行 / 数据 / 关于（五组，顺序固定）。"""
     page = window.settings_page
     kickers = [label.text() for label in page.findChildren(QLabel, "SectionKicker")]
-    group_titles = ["浏览器", "账号与凭证", "播放", "调度与通知", "AI", "诊断"]
-    # 六组按文档顺序在前；AI 卡里的 chat / embedding 子标题排在「诊断」之前
-    assert kickers[:5] == group_titles[:5]
-    assert group_titles[5] in kickers
+    group_titles = ["外观", "播放", "运行", "数据", "关于"]
     assert set(group_titles) <= set(kickers)
-    assert {"问答模型 · chat", "向量模型 · embedding"} <= set(kickers)
+    positions = [kickers.index(title) for title in group_titles]
+    assert positions == sorted(positions), kickers
+    # 组内二级小标题：浏览器与账号 / 调度并进「运行」，AI 与日志并进「数据」
+    assert {
+        "浏览器与账号",
+        "调度",
+        "问答模型 · chat",
+        "向量模型 · embedding",
+        "日志与诊断",
+    } <= set(kickers)
 
 
 def test_settings_page_controls(window: MainWindow) -> None:
@@ -331,7 +344,9 @@ def test_theme_toggle_keeps_pages(window: MainWindow) -> None:
 # ---------- 截图与组件级用例 ----------
 
 
-def test_offscreen_screenshot(window: MainWindow, qapp: QApplication) -> None:
+def test_offscreen_screenshot(
+    window: MainWindow, qapp: QApplication, tmp_path: Path
+) -> None:
     """离屏截图留档：``_诊断/ui-smoke.png``（运行页）+ 其余四页各一张。
 
     offscreen 平台没有 DWM，Mica 毛玻璃会退化成纯白块（侧栏选中项、标题栏按钮周围
@@ -340,7 +355,7 @@ def test_offscreen_screenshot(window: MainWindow, qapp: QApplication) -> None:
     SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
     # offscreen 平台没有 DWM，Mica 毛玻璃会退化成纯白块（侧栏选中项、标题栏按钮周围）
     # 所以专门开一个 mica=False 的窗口拍照；真实窗口里 Mica 仍是开的。
-    shot = MainWindow(dark=is_dark(), mica=False)
+    shot = MainWindow(dark=is_dark(), mica=False, config_path=tmp_path / "config.json")
     # 比默认窗口高一点，单张图能多露出下面的分组/卡片，方便人工核对
     shot.resize(1180, 1000)
     shot.show()
@@ -386,3 +401,89 @@ def test_log_panel_caps_lines(qapp: QApplication) -> None:
         panel.append("info", f"line {index}", "10:00:00")
     assert len(panel.entries()) == 3
     assert panel.entries()[-1].message == "line 4"
+
+
+# ---------- T30：三档宽度 / 自适应 / 折叠 ----------
+
+
+@pytest.mark.parametrize(
+    ("width", "expected"),
+    [(1180, "compact"), (1440, "normal"), (1600, "wide")],
+    ids=["1180-compact", "1440-normal", "1600-wide"],
+)
+def test_no_horizontal_overflow_at_three_widths(
+    window: MainWindow, qapp: QApplication, width: int, expected: str
+) -> None:
+    """T30 硬要求：三档宽度下四页都没有横向滚动条（真机 1180 右侧被裁的直接验收）。"""
+    try:
+        window.resize(width, 900)
+        qapp.processEvents()
+        pages = (
+            window.run_page,
+            window.settings_page,
+            window.about_page,
+            window.library_page,
+        )
+        for page in pages:
+            window.switch_to(page)
+            qapp.processEvents()
+            qapp.processEvents()
+            assert page.breakpoint == expected, f"{type(page).__name__} 档位不对"
+            assert page.horizontalScrollBar().maximum() == 0, (
+                f"{type(page).__name__} 在 {width}px 宽下出现横向溢出"
+            )
+    finally:
+        window.resize(1180, 860)
+        qapp.processEvents()
+
+
+def test_run_log_panel_collapses(window: MainWindow) -> None:
+    """T30：实时日志能折叠 / 展开，折叠不丢行（窄窗口先把纵向空间让给进度卡）。"""
+    panel = window.run_page.log_panel
+    try:
+        assert panel.is_collapsed() is False
+        panel.set_entries([LogEntry("10:00:00", "info", "第一行")])
+        panel.toggle_collapsed()
+        assert panel.is_collapsed() is True
+        assert panel.view.isHidden()
+        assert len(panel.entries()) == 1
+        panel.toggle_collapsed()
+        assert panel.is_collapsed() is False
+        assert not panel.view.isHidden()
+        assert len(panel.entries()) == 1
+        assert "已订阅内核事件流" in panel.footer_left.text()
+    finally:
+        panel.set_collapsed(False)
+        panel.clear()
+
+
+def test_settings_rows_stack_only_when_compact(
+    window: MainWindow, qapp: QApplication
+) -> None:
+    """compact（< 1200）时设置行改成「标签在上、控件在下」，其余档位左右排。"""
+    page = window.settings_page
+    try:
+        # 隐藏页在 resize 时不一定收到 resizeEvent，切到它再断言（切页会触发 showEvent 补算）
+        window.switch_to(page)
+        window.resize(1180, 860)
+        qapp.processEvents()
+        window.switch_to(page)
+        qapp.processEvents()
+        assert page.breakpoint == "compact"
+        assert page._rows, "设置行没登记"
+        assert all(row.is_compact for row in page._rows)
+
+        window.resize(1440, 860)
+        qapp.processEvents()
+        assert page.breakpoint == "normal"
+        assert not any(row.is_compact for row in page._rows)
+    finally:
+        window.resize(1180, 860)
+        qapp.processEvents()
+
+
+def test_run_page_idle_shows_guidance_not_blank(window: MainWindow) -> None:
+    """空状态不留白：未开始时进度卡里有引导文案。"""
+    page = window.run_page
+    assert not page.empty_hint.isHidden()
+    assert "开始" in page.empty_hint.text()

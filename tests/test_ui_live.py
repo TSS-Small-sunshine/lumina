@@ -29,6 +29,7 @@ from PySide6.QtWidgets import QApplication, QLabel
 
 from app.bus import EventBus, QtEventSink
 from app.config import DEFAULT_COURSE_URL, AppConfig, load_config, save_config
+from app.history import load as load_history
 from app.main_window import MainWindow
 from app.pages import RunPage
 from core.events import (
@@ -223,8 +224,12 @@ def test_idle_run_page_has_no_fake_data(fresh_page: Any, qapp: QApplication) -> 
     assert page.log_panel.entries() == []
     assert page.recent_rows == []
     assert page.recent_empty_label.text() == "暂无记录"
+    # T30：只留两个真值统计（今日已学 / 待学课时），本轮时长改由状态条计时显示
+    assert len(page.stats) == 2
+    assert page.stats[0].value_label.text() == "0m"
     assert page.stats[1].value_label.text() == "—"
-    assert page.stats[2].value_label.text() == "0m"
+    assert page.elapsed_label.text() == "00:00"
+    assert not page.empty_hint.isHidden()  # 空状态有引导文案，不是一块空白
     assert page.start_button.isEnabled()
     assert not page.pause_button.isEnabled()
     assert not page.stop_button.isEnabled()
@@ -385,9 +390,9 @@ def test_events_update_run_page(live: Any, qapp: QApplication) -> None:
     assert page.lesson_bar.value() == 100
     assert page.lesson_value_label.text() == "100%"
 
-    # 三项统计
-    assert page.stats[0].value_label.text() == "2m"  # 137s 累计
-    assert page.stats[1].value_label.text() == "30"  # 31 - 1 完成
+    # 两项统计：今日已学读 history（本轮还没收尾 → 仍是 0m），待学 = 31 - 1
+    assert page.stats[0].value_label.text() == "0m"
+    assert page.stats[1].value_label.text() == "30"
     assert "共 31 节" in page.stats[1].hint_label.text()
 
     # 日志：开始运行(INFO) / 目录(INFO) / 开始学习(INFO) / 重试(WARN) / 完成(OK)
@@ -512,7 +517,8 @@ def test_catalog_and_lesson_progress_drive_metrics(
     assert page.course_value_label.text() == "9 / 52"
     assert page.lesson_bar.value() == 100
     assert page.stats[1].value_label.text() == "43"
-    assert page.stats[0].value_label.text() == "7m"  # 450s 累计
+    # 今日已学只认 history（run.finished 落一条），运行中的课时完成数不往里累加
+    assert page.stats[0].value_label.text() == "0m"
 
     # lesson.failed：失败计数（待学再 -1）+ 状态胶囊提示
     bus.publish(
@@ -537,7 +543,7 @@ def test_run_timer_increments_while_running_and_stops_after_finish(
     page = fresh_page.page
     clock: FakeClock = fresh_page.clock
     bus: EventBus = fresh_page.bus
-    assert page.stats[2].value_label.text() == "0m"
+    assert page.elapsed_label.text() == "00:00"
 
     assert page.start_run() is True
     qapp.processEvents()
@@ -545,11 +551,11 @@ def test_run_timer_increments_while_running_and_stops_after_finish(
 
     clock.advance(65.0)
     page.tick()  # 等价于 QTimer.timeout 触发一次
-    assert page.stats[2].value_label.text() == "1m"
+    assert page.elapsed_label.text() == "01:05"
 
     clock.advance(61.0)
     page.tick()
-    assert page.stats[2].value_label.text() == "2m"
+    assert page.elapsed_label.text() == "02:06"
 
     bus.publish(
         RunFinished(
@@ -567,11 +573,71 @@ def test_run_timer_increments_while_running_and_stops_after_finish(
     # 停表后时间继续走，界面不再变（冻结在收尾时刻）
     clock.advance(600.0)
     page.tick()
-    assert page.stats[2].value_label.text() == "2m"
+    assert page.elapsed_label.text() == "02:06"
     # 真实 run.finished 才产生「最近运行」记录
     assert len(page.recent_rows) == 1
     assert not page.recent_empty_label.isVisible()
     assert "1 次" in page.recent_count_label.text()
+    # 收尾时落一行 history：今日已学 = 126s → 2m
+    assert page.stats[0].value_label.text() == "2m"
+
+
+def test_run_finished_appends_history_record(fresh_page: Any, qapp: QApplication) -> None:
+    """T30：run.finished → history.json 落一条完整记录，「最近运行」跟着多一行。"""
+    page = fresh_page.page
+    bus: EventBus = fresh_page.bus
+    assert page.start_run() is True
+    qapp.processEvents()
+    bus.publish(
+        CatalogDetected(
+            platform_id="wisdom",
+            lesson_count=10,
+            course_id="c1",
+            course_title="中国饮食文化",
+            completed_count=2,
+            pending_count=8,
+        )
+    )
+    bus.publish(
+        LessonDone(
+            lesson_index=0,
+            lesson_title="1.1 绪论",
+            platform_progress=100.0,
+            duration_s=200.0,
+        )
+    )
+    bus.publish(
+        RunFinished(
+            run_id="run-t30-history",
+            mode=RunMode.LEARN,
+            lessons_done=1,
+            lessons_failed=0,
+            courses_done=1,
+            duration_s=321.0,
+            stopped_reason=StopReason.COMPLETED,
+        )
+    )
+    qapp.processEvents()
+
+    records = load_history(page.history_path)
+    assert len(records) == 1
+    record = records[0]
+    assert record.course_title == "中国饮食文化"
+    assert record.platform_id == "wisdom"
+    assert record.mode == "learn"
+    assert record.planned == 8  # 目录给的待学节数
+    assert (record.completed, record.failed) == (1, 0)
+    assert record.stop_cause == "completed"
+    assert record.duration_s == pytest.approx(321.0)
+    assert record.finished_at is not None
+    assert record.started_at
+
+    # 「最近运行」表格多一行，课程名来自本轮事件
+    assert len(page.recent_rows) == 1
+    texts = [label.text() for label in page.recent_rows[0].findChildren(QLabel)]
+    assert "中国饮食文化" in texts
+    assert "1 节完成" in texts
+    assert page.recent_count_label.text().endswith("1 次")
 
 
 def test_pause_resume_stop_calls_worker(live: Any, qapp: QApplication) -> None:

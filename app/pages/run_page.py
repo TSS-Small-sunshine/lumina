@@ -1,13 +1,20 @@
-"""运行页：真实事件流驱动的运行看板（T6 静态版 → T25 M3-a 接线 → T27 进度数据）。
+"""运行页：真实事件流驱动的运行看板（T6 静态版 → T25 接线 → T27 进度 → T30 重排）。
 
 版式照 原型/ui-fluent/截图/run-react-dark.png，数据来源只有一种：**真实事件流**。
 
-* 首屏（还没点过「开始」）是**空状态**：课程名「未开始」、三条进度全 0、日志为空、
-  「最近运行」显示「暂无记录」，按钮只有「开始」可用——不显示任何假课程 / 假日志；
-* 点「开始」之后整页切到真实事件流：订阅 app.bus.EventBus，按 core.events 的 kind
-  更新课程名 / 课时与序号 / 本节进度 / 课程进度 / 进度环 / 三项统计 / 日志；
-  「本次运行」由本地 QTimer 每秒刷新（不依赖内核事件），run.finished 时停表；
-* 真实跑完一轮（run.finished）才往「最近运行」插一行；没有真实记录就显示「暂无记录」。
+T30 重排（真机 1180×760 下右侧被裁、一张卡塞太多信息）：
+
+* **顶部状态条**（`#StatusBar`）只放「当前课程 + 状态胶囊 + 本次运行计时 + 四个按钮」，
+  窄窗口下按钮换行成 2×2，宽屏下与课程名同一行；
+* **主区**拆成两张卡：进度卡（进度环 + 课程进度 + 本节进度 + 两个关键统计）与实时日志。
+  wide（>1500）左右分栏，normal / compact 上下叠——1180 下绝不出现横向滚动条；
+  进度环在三档里都跟进度信息左右排（竖排会让卡片高到把日志挤出 760 的屏幕）；
+* **统计只留两个真值**：「今日已学」读 :mod:`app.history`（今天跑过的轮次累加），
+  「待学课时」读目录；「本次运行」这种与进度环语义重复的第三块去掉了，
+  本轮时长改由状态条里的计时显示；
+* **最近运行**改成真表格，数据来自 `userdata/history.json`（run.finished 落一条），
+  首屏没有历史就是「暂无记录」，不再有静态假数据；
+* 未开始时有引导文案（`EMPTY_HINT`），不是一块空白。
 
 事件 → 界面的映射（需求 T25 / T27 验收口径）：
 
@@ -23,10 +30,10 @@ lesson.done      完成数 +1（课程进度环前进、待学 -1）、本节进
 lesson.failed    失败计数 +1、待学 -1、状态「有课时失败」、日志 ERROR
 overlay.detected / human.required  日志 WARN + 状态胶囊「需要你处理」
 course.done      状态「已完成」、暂停禁用
-run.finished     状态「已完成」/「已停止」、停表、往「最近运行」插一行真实记录
+run.finished     状态「已完成」/「已停止」、停表、往 history 追加一条并刷新「最近运行」
 ================ ==========================================================
 
-按钮接线：
+按钮接线（T30 未改动，契约照旧）：
 
 * 「开始」→ 读 app.config（设置页「运行」分组落盘的 userdata/config.json）→
   worker.start_run(course_url, rate, mute, max_lessons, mode)；
@@ -49,6 +56,7 @@ from typing import Any, Final
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QProgressBar,
@@ -65,7 +73,22 @@ from qfluentwidgets import (
 
 from app.bus import EventBus
 from app.components import LogPanel, ProgressRing, StatBlock, StatusBadge
+from app.components.breakpoints import (
+    BP_COMPACT,
+    BP_WIDE,
+    ResponsivePage,
+    layout_columns,
+    place,
+)
 from app.config import AppConfig, load_config
+from app.history import (
+    RunRecord,
+    append_run,
+    iso_now,
+    recent,
+    resolve_history_path,
+    today_stats,
+)
 from app.pages.base import (
     Page,
     make_card,
@@ -79,6 +102,18 @@ from core.runner import RunStopCause
 
 #: 空闲态文案（首屏不显示任何假课程 / 假日志；点「开始」后由真实事件填充）
 IDLE_COURSE_TITLE: Final = "未开始"
+
+#: 启动中的占位课程名（不是真课程名，落历史时不要写进去）
+STARTING_COURSE_TITLE: Final = "正在启动浏览器…"
+
+#: 未开始时的引导文案（空状态不留白）
+EMPTY_HINT: Final = (
+    "还没有开始运行：先到「设置 → 运行」粘贴课程链接，再点上方「开始」。"
+    "课程目录、课时进度与实时日志会在运行中自动填入。"
+)
+
+#: 「最近运行」显示几行（history 里留住 200 条，页面只露最近几次）
+RECENT_LIMIT: Final = 5
 
 #: 运行页内部状态机（按钮可用性 / 文案都按它判断）
 STATE_IDLE: Final = "idle"
@@ -104,7 +139,7 @@ def format_span(seconds: float) -> str:
 
 
 def format_clock(seconds: float) -> str:
-    """秒 → 播放器式时钟（02:31 / 1:02:03；进度读数里用）。"""
+    """秒 → 播放器式时钟（02:31 / 1:02:03；状态条计时与进度读数里用）。"""
     total = int(max(seconds, 0.0))
     minutes, secs = divmod(total, 60)
     if minutes < 60:
@@ -119,7 +154,7 @@ def short_url(url: str, width: int = 56) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-class RunPage(Page):
+class RunPage(ResponsivePage, Page):
     """运行页：一眼看懂「现在在干什么」，并且按钮真的能开/停一轮运行。"""
 
     page_id = "RunPage"
@@ -133,16 +168,22 @@ class RunPage(Page):
         bus: EventBus | None = None,
         worker_factory: Callable[[], Any] | None = None,
         config_path: Path | str | None = None,
+        history_path: Path | str | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         """bus 与运行页共用（主窗口装配）；worker_factory 懒创建，第一次点「开始」才调。
 
-        ``clock`` 是「本次运行」计时用的时间源（默认 ``time.monotonic``；测试注入虚拟时钟，
+        `clock` 是「本次运行」计时用的时间源（默认 `time.monotonic`；测试注入虚拟时钟，
         这样计时递增 / 停表可以确定性地断言，不用真等一秒）。
+
+        `history_path` 省略时跟着 `config_path` 走（测试注入临时配置 → 历史也进临时目录），
+        两个都省略才是用户数据目录里的那份。
         """
         super().__init__(parent)
         #: 配置文件路径（None = userdata/config.json；测试注入临时文件）
         self._config_path = config_path
+        #: 运行历史文件路径（与配置文件同目录：测试不会污染真实 userdata）
+        self._history_path = resolve_history_path(history_path, config_path=config_path)
         #: 事件总线（不传就自己建一个，页面也能单独用/单独测）
         self.bus = bus if bus is not None else EventBus(self)
         self._worker_factory = worker_factory
@@ -152,12 +193,19 @@ class RunPage(Page):
         self._lesson_total = 0
         self._done = 0
         self._failed = 0
-        self._learned_s = 0.0
         #: 目录基线：已完成数 / 本次计划待学数（catalog.detected 的 completed_count / pending_count）
         self._completed_base = 0
         self._pending_total = 0
+        #: 本轮的真实信息（落 history 用）：课型 / 计划节数 / 模式 / 开始时刻
+        self._platform_id: str | None = None
+        self._planned_lessons = 0
+        self._run_mode = "learn"
+        self._run_started_wall: datetime | None = None
+        self._last_config: AppConfig = AppConfig()
         #: 最近一次 lesson.progress 的平台读数（None = 本轮还没读到，不拿 0 冒充）
         self._platform_progress: float | None = None
+        #: 今日汇总缓存（history 读盘只发生在启动 / 收尾，不在每秒 tick 里）
+        self._today = today_stats(path=self._history_path)
         #: 「本次运行」计时用的时间源（测试注入虚拟时钟）
         self._clock: Callable[[], float] = clock or time.monotonic
         self._run_started_mono: float | None = None
@@ -181,14 +229,21 @@ class RunPage(Page):
 
         #: 首屏是空状态（没有真实运行前不显示「运行中」的假状态）
         self.status_pill = StatusBadge("● 未开始", state="info", pill=True)
-        self.header_actions.addWidget(self.status_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.status_card = self._build_status_card()
+        self.body.addWidget(self.status_card)
 
-        self.hero_card = self._build_hero()
-        self.body.addWidget(self.hero_card)
-        self.body.addLayout(self._build_toolbar())
-
+        self.main_area = QWidget()
+        self.main_grid = QGridLayout(self.main_area)
+        self.main_grid.setContentsMargins(0, 0, 0, 0)
+        self.main_grid.setHorizontalSpacing(16)
+        self.main_grid.setVerticalSpacing(16)
+        self.progress_card = self._build_progress_card()
         self.log_panel = self._build_log_panel()
-        self.body.addWidget(self.log_panel)
+        place(self.main_grid, self.progress_card, 0, 0)
+        place(self.main_grid, self.log_panel, 1, 0)
+        self.body.addWidget(self.main_area)
+
+        self.body.addWidget(self._build_toolbar())
 
         self.recent_card = self._build_recent_card()
         self.body.addWidget(self.recent_card)
@@ -201,8 +256,12 @@ class RunPage(Page):
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self.tick)
         self._set_run_controls(False)
+        self._refresh_history_views()
+        self._update_timer()
         # 订阅放最后：首屏空状态不会被事件处理干扰
         self.bus.subscribe(self._on_event)
+        # 三档断点（宽窗口左右分栏，窄窗口上下叠；1180 下不允许横向滚动）
+        self.install_breakpoints()
 
     # ---------- 对外属性 ----------
 
@@ -216,72 +275,71 @@ class RunPage(Page):
         """当前 worker（懒创建；测试可注入替身）。"""
         return self._worker
 
-    # ---------- 当前运行卡 ----------
+    @property
+    def history_path(self) -> Path:
+        """运行历史文件路径（测试/诊断用）。"""
+        return self._history_path
 
-    def _build_hero(self) -> QFrame:
-        card = make_card("HeroCard")
-        layout = QHBoxLayout(card)
-        layout.setContentsMargins(26, 22, 26, 22)
-        layout.setSpacing(30)
+    # ---------- 顶部状态条 ----------
 
-        left = QVBoxLayout()
-        left.setSpacing(8)
-        left.addWidget(make_label("当前课程", "SectionKicker"))
+    def _build_status_card(self) -> QFrame:
+        """顶部状态条：当前课程 + 状态胶囊 + 本次运行计时 + 四个按钮（窄宽换行）。"""
+        card = make_card("StatusBar")
+        self.status_grid = QGridLayout(card)
+        self.status_grid.setContentsMargins(24, 18, 24, 18)
+        self.status_grid.setHorizontalSpacing(18)
+        self.status_grid.setVerticalSpacing(12)
+        self.status_grid.setColumnStretch(0, 1)
+
+        # 左：当前课程（kicker + 课程名 + 课型 / 课时 / 平台读数）
+        title_box = QWidget(card)
+        title_layout = QVBoxLayout(title_box)
+        title_layout.setContentsMargins(0, 0, 0, 0)
+        title_layout.setSpacing(6)
+        title_layout.addWidget(make_label("当前课程", "SectionKicker"))
         # 首屏空状态：没有真实事件前不显示任何假课程名
-        self.course_title = SubtitleLabel(IDLE_COURSE_TITLE)
+        self.course_title = SubtitleLabel(IDLE_COURSE_TITLE, title_box)
         self.course_title.setObjectName("HeroTitle")
-        left.addWidget(self.course_title)
+        title_layout.addWidget(self.course_title)
 
-        meta = QHBoxLayout()
-        meta.setSpacing(10)
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(10)
         self.course_badge = StatusBadge("空闲", state="info")
-        meta.addWidget(self.course_badge)
+        meta_row.addWidget(self.course_badge)
         #: 当前课时与序号（lesson.start 更新成「第 N 节 · 标题」）
         self.lesson_label = make_label("等待开始", "Muted")
-        meta.addWidget(self.lesson_label)
         #: 平台读数（lesson.progress 更新成「平台 62% · 06:12 / 10:00」；空闲时为空）
         self.platform_label = make_label("", "Muted")
-        meta.addWidget(self.platform_label)
-        meta.addStretch(1)
-        left.addLayout(meta)
-        left.addSpacing(12)
+        # 课时名可能很长：允许换行，别把它顶成横向滚动条
+        self.lesson_label.setWordWrap(True)
+        self.platform_label.setWordWrap(True)
+        meta_row.addWidget(self.lesson_label, 1)
+        meta_row.addWidget(self.platform_label, 0)
+        title_layout.addLayout(meta_row)
+        self.status_title_box = title_box
 
-        lesson_row, self.lesson_bar, self.lesson_value_label = self._progress_row(
-            "本节进度", 0, "0%"
-        )
-        course_row, self.course_bar, self.course_value_label = self._progress_row(
-            "课程进度", 0, "0 / 0"
-        )
-        left.addLayout(lesson_row)
-        left.addLayout(course_row)
-        layout.addLayout(left, 3)
+        # 右：状态胶囊 + 本次运行计时
+        meta_box = QWidget(card)
+        meta_layout = QHBoxLayout(meta_box)
+        meta_layout.setContentsMargins(0, 0, 0, 0)
+        meta_layout.setSpacing(14)
+        meta_layout.addWidget(self.status_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        timer_box = QWidget(meta_box)
+        timer_layout = QVBoxLayout(timer_box)
+        timer_layout.setContentsMargins(0, 0, 0, 0)
+        timer_layout.setSpacing(2)
+        timer_layout.addWidget(make_label("本次运行", "StatusCaption"))
+        self.elapsed_label = make_label("00:00", "TimerValue")
+        timer_layout.addWidget(self.elapsed_label)
+        meta_layout.addWidget(timer_box, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.status_meta_box = meta_box
 
-        ring_column = QVBoxLayout()
-        ring_column.addStretch(1)
-        self.ring = ProgressRing(0, caption="总进度")
-        ring_column.addWidget(self.ring, 0, Qt.AlignmentFlag.AlignCenter)
-        ring_column.addStretch(1)
-        layout.addLayout(ring_column, 0)
-
-        right = QVBoxLayout()
-        right.setSpacing(16)
-        stats_row = QHBoxLayout()
-        stats_row.setSpacing(20)
-        # 三项统计（数值, 标签, 提示）：首屏 0，运行后由 _update_stats 刷新
-        self.stats: list[StatBlock] = []
-        for value, label, hint in (
-            ("0m", "今日已学", "本次运行累计"),
-            ("—", "待学课时", "等待目录"),
-            ("0m", "本次运行", "已完成 0 节"),
-        ):
-            block = StatBlock(value, label, hint=hint)
-            self.stats.append(block)
-            stats_row.addWidget(block, 1)
-        right.addLayout(stats_row)
-        right.addStretch(1)
-
-        buttons_row = QHBoxLayout()
-        buttons_row.setSpacing(9)
+        # 下：四个按钮（compact 时 2×2 换行）
+        self.button_box = QWidget(card)
+        self.button_grid = QGridLayout(self.button_box)
+        self.button_grid.setContentsMargins(0, 0, 0, 0)
+        self.button_grid.setHorizontalSpacing(9)
+        self.button_grid.setVerticalSpacing(9)
         # 开始：读设置页配置 → worker.start_run（静态首屏也留着，点了才真正起线程）
         self.start_button = make_push_button("开始", "PrimaryButton", FluentIcon.PLAY)
         # FluentIcon.PAUSE 在本机图标字体里缺字（渲染成两个方框），PAUSE_BOLD 才是两条竖杠
@@ -294,13 +352,92 @@ class RunPage(Page):
         self.pause_button.clicked.connect(self._on_pause_clicked)
         self.stop_button.clicked.connect(self._on_stop_clicked)
         self.skip_button.clicked.connect(self._on_skip_clicked)
-        buttons_row.addWidget(self.start_button)
-        buttons_row.addWidget(self.pause_button)
-        buttons_row.addWidget(self.stop_button)
-        buttons_row.addWidget(self.skip_button)
-        buttons_row.addStretch(1)
-        right.addLayout(buttons_row)
-        layout.addLayout(right, 3)
+        self.action_buttons: list[QWidget] = [
+            self.start_button,
+            self.pause_button,
+            self.stop_button,
+            self.skip_button,
+        ]
+        layout_columns(self.button_grid, self.action_buttons, 4)
+
+        place(self.status_grid, title_box, 0, 0)
+        place(
+            self.status_grid,
+            meta_box,
+            0,
+            1,
+            alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+        )
+        place(
+            self.status_grid,
+            self.button_box,
+            1,
+            0,
+            column_span=2,
+            alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+        )
+        return card
+
+    # ---------- 进度卡 ----------
+
+    def _build_progress_card(self) -> QFrame:
+        """进度卡：进度环 + 课程进度 + 本节进度 + 两个关键统计（+ 空状态引导）。"""
+        card = make_card("HeroCard")
+        self.progress_grid = QGridLayout(card)
+        self.progress_grid.setContentsMargins(24, 20, 24, 20)
+        self.progress_grid.setHorizontalSpacing(24)
+        self.progress_grid.setVerticalSpacing(14)
+        self.progress_grid.setColumnStretch(1, 1)
+
+        self.ring = ProgressRing(0, caption="总进度")
+
+        info = QWidget(card)
+        info_layout = QVBoxLayout(info)
+        info_layout.setContentsMargins(0, 0, 0, 0)
+        info_layout.setSpacing(12)
+        # 首尾各一个弹簧：wide 模式下卡片被日志撑高，进度信息居中而不是贴顶留一大块空
+        info_layout.addStretch(1)
+        info_layout.addWidget(make_label("运行进度", "SectionKicker"))
+
+        course_row, self.course_bar, self.course_value_label = self._progress_row(
+            "课程进度", 0, "0 / 0"
+        )
+        lesson_row, self.lesson_bar, self.lesson_value_label = self._progress_row(
+            "本节进度", 0, "0%"
+        )
+        info_layout.addLayout(course_row)
+        info_layout.addLayout(lesson_row)
+
+        # 两项统计（都是真值）：今日已学读 history，待学课时读目录。
+        self.stats: list[StatBlock] = []
+        stats_holder = QWidget(info)
+        self.stats_grid = QGridLayout(stats_holder)
+        self.stats_grid.setContentsMargins(0, 0, 0, 0)
+        self.stats_grid.setHorizontalSpacing(20)
+        self.stats_grid.setVerticalSpacing(8)
+        for value, label, hint in (
+            ("0m", "今日已学", "历史记录"),
+            ("—", "待学课时", "等待目录"),
+        ):
+            block = StatBlock(value, label, hint=hint)
+            self.stats.append(block)
+        layout_columns(self.stats_grid, self.stats, 2)
+        info_layout.addWidget(stats_holder)
+
+        # 空状态引导（未开始时显示，跑起来就隐藏）
+        self.empty_hint = make_label(EMPTY_HINT, "EmptyHint", wrap=True)
+        info_layout.addWidget(self.empty_hint)
+        info_layout.addStretch(1)
+        self.progress_info = info
+
+        place(
+            self.progress_grid,
+            self.ring,
+            0,
+            0,
+            alignment=Qt.AlignmentFlag.AlignCenter,
+        )
+        place(self.progress_grid, info, 0, 1)
         return card
 
     def _progress_row(
@@ -326,39 +463,72 @@ class RunPage(Page):
         row.addWidget(value_label, 0, Qt.AlignmentFlag.AlignVCenter)
         return row, bar, value_label
 
-    # ---------- 分段控件 ----------
-
-    def _build_toolbar(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        self.tabs = SegmentedWidget()
-        self.tabs.addItem("current", "当前运行", lambda: None)
-        self.tabs.addItem("history", "运行记录", lambda: None)
-        self.tabs.addItem("plan", "定时计划", lambda: None)
-        self.tabs.setCurrentItem("current")
-        row.addWidget(self.tabs)
-        row.addStretch(1)
-        self.open_logs_button = TransparentToolButton(FluentIcon.FOLDER)
-        self.open_logs_button.setToolTip("打开日志目录")
-        row.addWidget(self.open_logs_button)
-        self.export_button = make_push_button("导出诊断包", "SecondaryButton", FluentIcon.DOWNLOAD)
-        row.addWidget(self.export_button)
-        return row
-
-    # ---------- 日志与最近运行 ----------
+    # ---------- 日志与工具条 ----------
 
     def _build_log_panel(self) -> LogPanel:
-        """实时日志面板：首屏为空，只显示真实内核事件（没有假日志）。"""
+        """实时日志面板：首屏为空，只显示真实内核事件（没有假日志）。
+
+        T30：头部的折叠按钮让日志能收起来——窄窗口里先把纵向空间让给进度卡。
+        """
         return LogPanel(
             title="实时日志",
             hint="logs/（运行后生成）",
             footer_left="已订阅内核事件流 · JSONL",
             footer_right="0 行 · 自动滚动",
-            body_height=290,
+            body_height=300,
+            collapsible=True,
         )
 
+    def _build_toolbar(self) -> QWidget:
+        """工具条：分段视图 + 「打开日志目录 / 导出诊断包」（窄宽换行，别被裁）。"""
+        holder = QWidget()
+        self.toolbar_grid = QGridLayout(holder)
+        self.toolbar_grid.setContentsMargins(0, 0, 0, 0)
+        self.toolbar_grid.setHorizontalSpacing(10)
+        self.toolbar_grid.setVerticalSpacing(8)
+        self.toolbar_grid.setColumnStretch(0, 1)
+
+        # 包一层：网格给的是「整格宽度」，分段控件要按自己的宽度靠左，不能被拉长
+        tabs_holder = QWidget(holder)
+        tabs_layout = QHBoxLayout(tabs_holder)
+        tabs_layout.setContentsMargins(0, 0, 0, 0)
+        tabs_layout.setSpacing(0)
+        self.tabs = SegmentedWidget(tabs_holder)
+        self.tabs.addItem("current", "当前运行", lambda: None)
+        self.tabs.addItem("history", "运行记录", lambda: None)
+        self.tabs.addItem("plan", "定时计划", lambda: None)
+        self.tabs.setCurrentItem("current")
+        tabs_layout.addWidget(self.tabs, 0, Qt.AlignmentFlag.AlignLeft)
+        tabs_layout.addStretch(1)
+        self.toolbar_tabs = tabs_holder
+
+        actions = QWidget(holder)
+        actions_layout = QHBoxLayout(actions)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        actions_layout.setSpacing(9)
+        self.open_logs_button = TransparentToolButton(FluentIcon.FOLDER, actions)
+        self.open_logs_button.setToolTip("打开日志目录")
+        self.export_button = make_push_button(
+            "导出诊断包", "SecondaryButton", FluentIcon.DOWNLOAD
+        )
+        actions_layout.addWidget(self.open_logs_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        actions_layout.addWidget(self.export_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.toolbar_actions = actions
+
+        place(self.toolbar_grid, self.toolbar_tabs, 0, 0)
+        place(
+            self.toolbar_grid,
+            actions,
+            0,
+            1,
+            alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+        )
+        return holder
+
+    # ---------- 最近运行（真表格，数据来自 history） ----------
+
     def _build_recent_card(self) -> QFrame:
-        """最近运行：首屏「暂无记录」，每收到一条真实 run.finished 才插一行。"""
+        """最近运行：首屏「暂无记录」，run.finished 往 history 追加后刷新。"""
         card = make_card("Card")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(20, 14, 20, 16)
@@ -371,8 +541,10 @@ class RunPage(Page):
         head.addWidget(self.recent_count_label, 0, Qt.AlignmentFlag.AlignRight)
         layout.addLayout(head)
         layout.addWidget(make_divider())
+        layout.addWidget(self._build_recent_header())
+        layout.addWidget(make_divider())
 
-        #: 真实运行记录行（run.finished 一条一个；`recent_rows` 供测试断言）
+        #: 真实运行记录行（history 里一条一个；recent_rows 供测试断言）
         self.recent_rows: list[QWidget] = []
         self.recent_body = QVBoxLayout()
         self.recent_body.setSpacing(6)
@@ -381,68 +553,128 @@ class RunPage(Page):
         self.recent_body.addWidget(self.recent_empty_label)
         return card
 
-    def _add_recent_run(
-        self,
-        time_text: str,
-        course: str,
-        result: str,
-        duration: str,
-        state_text: str,
-        state: str,
-    ) -> None:
-        """往「最近运行」插一行（只在真实 run.finished 时调用）。"""
-        row = QWidget()
-        row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(0, 0, 0, 0)
-        row_layout.setSpacing(12)
-        time_label = make_label(time_text, "Muted")
-        time_label.setFont(mono_font(11))
-        time_label.setFixedWidth(110)
-        row_layout.addWidget(time_label, 0, Qt.AlignmentFlag.AlignVCenter)
-        row_layout.addWidget(make_label(course, "CardTitle"), 1)
-        row_layout.addWidget(make_label(result, "Muted"), 0, Qt.AlignmentFlag.AlignVCenter)
-        duration_label = make_label(duration, "Value")
-        duration_label.setFixedWidth(70)
+    @staticmethod
+    def _recent_columns() -> tuple[int, int, int]:
+        """最近运行表格的列宽（时间 / 用时 / 状态），课程列吃剩余宽度。"""
+        return (86, 68, 56)
+
+    def _build_recent_header(self) -> QWidget:
+        """表格表头（时间 / 课程 / 结果 / 用时 / 状态）。"""
+        header = QWidget()
+        row = QHBoxLayout(header)
+        row.setContentsMargins(0, 2, 0, 2)
+        row.setSpacing(12)
+        time_width, duration_width, state_width = self._recent_columns()
+        time_label = make_label("时间", "TableHeader")
+        time_label.setFixedWidth(time_width)
+        row.addWidget(time_label)
+        row.addWidget(make_label("课程", "TableHeader"), 1)
+        row.addWidget(make_label("结果", "TableHeader"))
+        duration_label = make_label("用时", "TableHeader")
+        duration_label.setFixedWidth(duration_width)
         duration_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
-        row_layout.addWidget(duration_label, 0)
-        row_layout.addWidget(
-            StatusBadge(state_text, state=state), 0, Qt.AlignmentFlag.AlignRight
+        row.addWidget(duration_label)
+        state_label = make_label("状态", "TableHeader")
+        state_label.setFixedWidth(state_width)
+        state_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
-        self.recent_empty_label.hide()
-        self.recent_body.addWidget(row)
-        self.recent_rows.append(row)
-        self.recent_count_label.setText(f"近 7 天 · {len(self.recent_rows)} 次")
+        row.addWidget(state_label)
+        return header
 
-    def _record_recent_run(self, event: Any) -> None:
-        """run.finished → 「最近运行」一行真实记录（没有真实运行就不会有这一行）。"""
+    def _recent_row(self, record: RunRecord) -> QWidget:
+        """一条历史记录 → 一行表格（时间 / 课程 / 结果 / 用时 / 状态胶囊）。"""
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        time_width, duration_width, state_width = self._recent_columns()
+
+        time_label = make_label(self._time_text(record.started_at), "Muted")
+        time_label.setFont(mono_font(11))
+        time_label.setFixedWidth(time_width)
+        layout.addWidget(time_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        course = record.course_title or "未命名课程"
+        layout.addWidget(make_label(course, "CardTitle"), 1)
+
+        result = f"{record.completed} 节完成"
+        if record.failed:
+            result += f" · {record.failed} 节失败"
+        layout.addWidget(make_label(result, "Muted"), 0, Qt.AlignmentFlag.AlignVCenter)
+
+        duration_label = make_label(format_span(record.duration_s), "Value")
+        duration_label.setFixedWidth(duration_width)
+        duration_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        layout.addWidget(duration_label, 0)
+
+        stopped = record.stop_cause == StopReason.USER_STOPPED.value
+        badge = StatusBadge("停止" if stopped else "完成", state="info" if stopped else "ok")
+        badge.setFixedWidth(state_width)
+        layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignRight)
+        return row
+
+    def _refresh_history_views(self) -> None:
+        """按 history 重刷「最近运行」与「今日已学」（启动、开跑、收尾各一次）。"""
+        self._today = today_stats(path=self._history_path)
+        for row in self.recent_rows:
+            self.recent_body.removeWidget(row)
+            row.setParent(None)
+            row.deleteLater()
+        self.recent_rows.clear()
+
+        records = recent(RECENT_LIMIT, self._history_path)
+        for record in records:
+            row = self._recent_row(record)
+            self.recent_body.addWidget(row)
+            self.recent_rows.append(row)
+        self.recent_empty_label.setVisible(not records)
+        self.recent_count_label.setText(f"近 7 天 · {len(records)} 次")
+        self._update_stats()
+
+    def _record_history(self, event: Any) -> None:
+        """run.finished → 往 history 追加一条（历史是「真跑过」的唯一证据）。"""
         lessons_done = int(getattr(event, "lessons_done", 0) or 0)
         lessons_failed = int(getattr(event, "lessons_failed", 0) or 0)
         duration = float(getattr(event, "duration_s", 0.0) or 0.0)
-        stopped = str(getattr(event, "stopped_reason", "") or "") == StopReason.USER_STOPPED.value
+        stopped_reason = str(getattr(event, "stopped_reason", "") or "")
         course = self.course_title.text().strip()
-        if course in (IDLE_COURSE_TITLE, "正在启动浏览器…", ""):
-            course = "未命名课程"
-        result = f"{lessons_done} 节完成"
-        if lessons_failed:
-            result += f" · {lessons_failed} 节失败"
-        self._add_recent_run(
-            self._event_time_text(event),
-            course,
-            result,
-            format_span(duration or self._elapsed_s()),
-            "停止" if stopped else "完成",
-            "info" if stopped else "ok",
+        if course in (IDLE_COURSE_TITLE, STARTING_COURSE_TITLE, ""):
+            course = ""
+        started = self._run_started_wall or datetime.now().astimezone()
+        finished = getattr(event, "ts", None)
+        if not isinstance(finished, datetime):
+            finished = datetime.now().astimezone()
+        record = RunRecord(
+            started_at=iso_now(started),
+            mode=self._run_mode,
+            course_title=course or None,
+            platform_id=self._platform_id,
+            finished_at=iso_now(finished),
+            planned=self._planned_lessons,
+            completed=lessons_done,
+            failed=lessons_failed,
+            stop_cause=stopped_reason or None,
+            duration_s=duration or self._elapsed_s(),
         )
+        append_run(record, self._history_path)
+        self._refresh_history_views()
 
     @staticmethod
-    def _event_time_text(event: Any) -> str:
-        """事件时间 → 「今天 HH:MM」/「MM-DD HH:MM」（用本机时区）。"""
-        ts = getattr(event, "ts", None)
-        local = ts.astimezone() if isinstance(ts, datetime) else datetime.now()
-        now = datetime.now()
-        if local.date() == now.date():
+    def _time_text(started_at: str) -> str:
+        """ISO 时间 → 「今天 HH:MM」/「MM-DD HH:MM」（本机时区）。"""
+        local: datetime | None = None
+        try:
+            local = datetime.fromisoformat(started_at).astimezone()
+        except (TypeError, ValueError):
+            local = None
+        if local is None:
+            return "—"
+        if local.date() == datetime.now().astimezone().date():
             return f"今天 {local:%H:%M}"
         return f"{local:%m-%d %H:%M}"
 
@@ -530,6 +762,9 @@ class RunPage(Page):
 
     def _on_worker_started(self) -> None:
         """线程起跑（QThread 内置 started）：确认进入运行态。"""
+        # 课程页的「刷新课程列表」用的是同一个 worker（T28）：那不是一轮运行，别切状态
+        if str(getattr(self._worker, "mode", "run") or "run") != "run":
+            return
         if self._state in (STATE_IDLE, STATE_STARTING):
             self._mark_running()
 
@@ -539,6 +774,7 @@ class RunPage(Page):
         self._elapsed_frozen = self._elapsed_s()
         self._state = STATE_IDLE
         self._set_run_controls(False)
+        self._update_timer()
         self._update_stats()
         if state is None:
             self._set_status("● 已停止", "info")
@@ -552,11 +788,17 @@ class RunPage(Page):
 
     def _on_worker_failed(self, message: str) -> None:
         """异常/可读失败：落 ERROR 日志 + 「运行失败」胶囊，按钮回到可重试状态。"""
+        # 「刷新课程列表」失败归课程页（同一个 worker，见 RunnerWorker.mode）：
+        # 这里只留一行 WARN，不把运行态改成「运行失败」。
+        if str(getattr(self._worker, "mode", "run") or "run") != "run":
+            self._log("warn", f"刷新会话失败：{message}")
+            return
         self._worker_failed_during_start = True
         self._elapsed_timer.stop()
         self._elapsed_frozen = self._elapsed_s()
         self._state = STATE_IDLE
         self._set_run_controls(False)
+        self._update_timer()
         self._update_stats()
         self._set_status("● 运行失败", "error")
         self._log("error", f"运行失败：{message}")
@@ -601,6 +843,7 @@ class RunPage(Page):
         self._pending_total = min(pending, total) if total > 0 else pending
         title = str(getattr(event, "course_title", "") or "").strip() or "未知课程"
         platform = str(getattr(event, "platform_id", "") or "").strip() or "未知课型"
+        self._platform_id = platform
         self.course_title.setText(title)
         self.course_badge.setText(platform)
         self.course_badge.setState("running")
@@ -659,7 +902,6 @@ class RunPage(Page):
         duration = float(getattr(event, "duration_s", 0.0) or 0.0)
         self._done += 1
         self._platform_progress = progress
-        self._learned_s += max(duration, 0.0)
         self.platform_label.setText(f"平台 {progress:.0f}% · 已完成")
         self._set_bar(
             self.lesson_bar, self.lesson_value_label, round(progress), f"{progress:.0f}%"
@@ -728,7 +970,7 @@ class RunPage(Page):
         stopped = stopped_reason == StopReason.USER_STOPPED.value
         self._elapsed_timer.stop()
         self._elapsed_frozen = self._elapsed_s()
-        self._update_stats()
+        self._update_timer()
         self._set_status("● 已停止" if stopped else "● 已完成", "info" if stopped else "ok")
         self.pause_button.setEnabled(False)
         self.stop_button.setEnabled(False)
@@ -738,25 +980,29 @@ class RunPage(Page):
             f"运行结束：{tail} · 完成 {lessons_done} 节 · 失败 {lessons_failed} 节 · "
             f"用时 {format_span(duration or self._elapsed_s())}",
         )
-        # 真实跑完一轮才插「最近运行」一行（没有真实运行就没有记录）。
-        self._record_recent_run(event)
+        # 真跑过一轮才落一行历史，并据此刷新「最近运行」与「今日已学」。
+        self._record_history(event)
 
     # ---------- 小工具 ----------
 
     def _reset_for_run(self, config: AppConfig) -> None:
-        """点「开始」后把整页切到「本轮运行」的干净状态（清掉静态演示数据）。"""
+        """点「开始」后把整页切到「本轮运行」的干净状态（清掉上一次的显示）。"""
         self._state = STATE_STARTING
+        self._last_config = config
+        self._run_mode = config.mode
+        self._run_started_wall = datetime.now().astimezone()
         self._lesson_total = 0
         self._completed_base = 0
         self._pending_total = 0
+        self._planned_lessons = 0
+        self._platform_id = None
         self._platform_progress = None
         self._done = 0
         self._failed = 0
-        self._learned_s = 0.0
         self._run_started_mono = self._clock()
         self._elapsed_frozen = None
         self.log_panel.clear()
-        self.course_title.setText("正在启动浏览器…")
+        self.course_title.setText(STARTING_COURSE_TITLE)
         self.course_badge.setText("准备中")
         self.course_badge.setState("running")
         self.lesson_label.setText("等待课程目录")
@@ -764,7 +1010,10 @@ class RunPage(Page):
         self.ring.setValue(0)
         self._set_bar(self.lesson_bar, self.lesson_value_label, 0, "0%")
         self._set_bar(self.course_bar, self.course_value_label, 0, "0 / 0")
+        # 新一轮开跑：把上次的「今日已学」重新读一遍（同一天里可能已经跑过几轮）
+        self._today = today_stats(path=self._history_path)
         self._update_stats()
+        self._update_timer()
         self._set_status("● 启动中…", "running")
         self._set_run_controls(True)
         self._elapsed_timer.start()
@@ -784,13 +1033,14 @@ class RunPage(Page):
             self._set_status("● 运行中", "running")
 
     def _set_run_controls(self, running: bool) -> None:
-        """按钮可用性：跑起来只留暂停/停止/跳过，停下来只留开始。"""
+        """按钮可用性 + 空状态引导：跑起来只留暂停/停止/跳过，停下来只留开始。"""
         self.start_button.setEnabled(not running)
         self.pause_button.setEnabled(running)
         self.stop_button.setEnabled(running)
         self.skip_button.setEnabled(running)
         if not running:
             self.pause_button.setText("暂停")
+        self.empty_hint.setVisible(not running)
 
     def _set_status(self, text: str, state: str) -> None:
         """更新页头状态胶囊（文案 + 主题状态，自动 repolish）。"""
@@ -815,12 +1065,21 @@ class RunPage(Page):
             text = "0 / 0"
         self.ring.setValue(percent)
         self._set_bar(self.course_bar, self.course_value_label, percent, text)
+        # 计划节数：优先用目录给的待学数，受「单次最多课时数」截断；都没有就退回总课时。
+        if total > 0:
+            planned = self._pending_total or total
+            limit = self._last_config.max_lessons
+            self._planned_lessons = min(planned, limit) if limit > 0 else planned
 
     def _update_stats(self) -> None:
-        """三项统计：今日已学（本次累计）/ 待学课时（目录待学 - 本次完成失败）/ 本次运行。"""
+        """两个关键统计：今日已学（history 汇总）/ 待学课时（目录待学 - 本次完成失败）。"""
+        today = self._today
+        self.stats[0].setValue(format_span(today.today_seconds))
+        if today.today_runs:
+            self.stats[0].setHint(f"今天 {today.today_runs} 次 · 历史记录")
+        else:
+            self.stats[0].setHint("历史记录")
         total = self._lesson_total
-        self.stats[0].setValue(format_span(self._learned_s))
-        self.stats[0].setHint("本次运行累计")
         if total > 0:
             pending = max(self._pending_total - self._done - self._failed, 0)
             self.stats[1].setValue(str(pending))
@@ -828,12 +1087,14 @@ class RunPage(Page):
         else:
             self.stats[1].setValue("—")
             self.stats[1].setHint("等待目录")
-        self.stats[2].setValue(format_span(self._elapsed_s()))
-        self.stats[2].setHint(f"已完成 {self._done} 节")
+
+    def _update_timer(self) -> None:
+        """状态条里的「本次运行」计时（每秒刷新；结束后冻结）。"""
+        self.elapsed_label.setText(format_clock(self._elapsed_s()))
 
     def tick(self) -> None:
         """每秒钟刷新「本次运行」计时（QTimer 槽；测试可手动调用，不必真等一秒）。"""
-        self._update_stats()
+        self._update_timer()
 
     def _elapsed_s(self) -> float:
         """本轮已运行秒数（结束后冻结在收尾时刻）。"""
@@ -848,10 +1109,115 @@ class RunPage(Page):
         self.log_panel.append(level, message)
         self.log_panel.footer_right.setText(f"{len(self.log_panel.entries())} 行 · 自动滚动")
 
+    # ---------- 自适应 ----------
+
+    def apply_breakpoint(self, mode: str) -> None:
+        """三档重排：compact 全叠 + 按钮 2×2；normal 状态条两行；wide 主区左右分栏。"""
+        compact = mode == BP_COMPACT
+        wide = mode == BP_WIDE
+
+        # 状态条：compact 三行叠放，normal 按钮落到第二行，wide 三者同一行
+        self.status_grid.setColumnStretch(2, 1 if wide else 0)
+        place(self.status_grid, self.status_title_box, 0, 0)
+        if compact:
+            place(
+                self.status_grid,
+                self.status_meta_box,
+                1,
+                0,
+                alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            )
+            place(
+                self.status_grid,
+                self.button_box,
+                2,
+                0,
+                alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            )
+        elif wide:
+            place(
+                self.status_grid,
+                self.status_meta_box,
+                0,
+                1,
+                alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            )
+            place(
+                self.status_grid,
+                self.button_box,
+                0,
+                2,
+                alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            )
+        else:
+            place(
+                self.status_grid,
+                self.status_meta_box,
+                0,
+                1,
+                alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            )
+            place(
+                self.status_grid,
+                self.button_box,
+                1,
+                0,
+                column_span=2,
+                alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            )
+        # 按钮：compact 两列换行，其余一行四个
+        layout_columns(self.button_grid, self.action_buttons, 2 if compact else 4)
+
+        # 主区：wide 左右分栏（进度卡 | 日志），其余上下叠
+        self.main_grid.setColumnStretch(0, 3 if wide else 1)
+        self.main_grid.setColumnStretch(1, 2 if wide else 0)
+        place(self.main_grid, self.progress_card, 0, 0)
+        if wide:
+            place(self.main_grid, self.log_panel, 0, 1)
+        else:
+            place(self.main_grid, self.log_panel, 1, 0)
+
+        # 进度卡：进度环始终在左、进度信息在右。compact 竖排会把卡片撑到 380px 高，
+        # 真机 1180×760 下实时日志就被挤出屏幕了；窄窗口的差异留给状态条与主区。
+        place(
+            self.progress_grid,
+            self.ring,
+            0,
+            0,
+            alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        )
+        place(self.progress_grid, self.progress_info, 0, 1)
+        self.progress_grid.setColumnStretch(1, 1)
+
+        # 工具条：compact 按钮落到第二行
+        place(self.toolbar_grid, self.toolbar_tabs, 0, 0, column_span=2 if compact else 1)
+        if compact:
+            place(
+                self.toolbar_grid,
+                self.toolbar_actions,
+                1,
+                0,
+                column_span=2,
+                alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            )
+        else:
+            place(
+                self.toolbar_grid,
+                self.toolbar_actions,
+                0,
+                1,
+                alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            )
+
+        # 日志高度跟着档位走：窄窗口先让出纵向空间（可折叠，见 LogPanel）
+        self.log_panel.set_body_height(360 if wide else (280 if compact else 320))
+
 
 __all__ = [
     "ACTIVE_STATES",
+    "EMPTY_HINT",
     "IDLE_COURSE_TITLE",
+    "RECENT_LIMIT",
     "RunPage",
     "format_clock",
     "format_span",
