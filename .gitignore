@@ -25,6 +25,15 @@ _诊断/
 logs/
 userdata/
 
+# 凭据与本地环境（不要入库）
+.env
+.env.*
+!.env.example
+secrets.json
+*.zip
+*.pem
+*.key
+
 # 编辑器
 .idea/
 .vscode/

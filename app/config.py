@@ -5,7 +5,7 @@
 
 配置项（需求 T25「运行」分组）：
 
-* ``course_url``：课程播放页链接（默认填 2026-12-16 真机验收那条智慧共享课）；
+* ``course_url``：课程播放页链接（默认留空，必须由用户手动粘贴；不预置任何真实课程）；
 * ``rate``：倍速 1.0~1.8（默认 1.5，与 ``tools/learn_course.py`` 的 ``DEFAULT_RATE`` 一致；
   平台进度按墙钟计，再高不会更省时间，反而更容易把回退预算打爆）；
 * ``mode``：``learn``（学习，只跑待学课时）/ ``review``（复习，全量重跑）；
@@ -38,6 +38,7 @@ __all__ = [
     "MODES",
     "AppConfig",
     "load_config",
+    "normalize_course_url",
     "resolve_config_path",
     "save_config",
 ]
@@ -49,11 +50,10 @@ LOGGER = logging.getLogger(__name__)
 #: ``userdata/``（只读安装目录回落 ``%LOCALAPPDATA%\\Lumina\\userdata``）。
 CONFIG_PATH: Final = userdata_dir() / "config.json"
 
-#: 默认课程链接：2026-12-16 真机验收用的智慧共享课播放页（需求 B1：v0.1 手动粘贴）。
-DEFAULT_COURSE_URL: Final = (
-    "https://studywisdomh5.zhihuishu.com/study/index"
-    "?recruitAndCourseId=4e5a515941514859454a58585c4159465f"
-)
+#: 默认课程链接：空串（需求 B1：v0.1 手动粘贴）。
+#: 曾经这里写死过一条真机验收用的真实课程 URL，导致清空 / 写错链接时被静默回填到别人的课；
+#: 现在只保留空值，输入框的 placeholder 才给示例，绝不替用户决定要跑哪门课。
+DEFAULT_COURSE_URL: Final = ""
 
 #: 默认倍速（1.5）。
 DEFAULT_RATE: Final = 1.5
@@ -107,12 +107,12 @@ def normalize_max_lessons(value: object) -> int:
 
 
 def normalize_course_url(value: object) -> str:
-    """课程链接：只接受非空 http(s) 文本，其它情况用默认链接。"""
+    """课程链接：只接受非空 http(s) 文本，空 / 非法 / 非字符串一律回空串。"""
     if not isinstance(value, str):
-        return DEFAULT_COURSE_URL
+        return ""
     url = value.strip()
     if not url.lower().startswith(("http://", "https://")):
-        return DEFAULT_COURSE_URL
+        return ""
     return url
 
 

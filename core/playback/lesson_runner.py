@@ -215,12 +215,14 @@ from core.playback.video_control import (
     seek_to,
     set_rate,
 )
+from core.quiz_archive import write_quiz_result
 
 __all__ = [
     "JS_PAUSE_VIDEO",
     "OVERLAY_DUMP_DIRNAME",
     "OVERLAY_EVIDENCE_SCHEMA",
     "START_ALIGN_READBACK_TOLERANCE_S",
+    "LessonCarry",
     "LessonOutcome",
     "LessonStatus",
     "OverlayDump",
@@ -293,6 +295,29 @@ _FAILURE_REASON: dict[LessonStatus, FailureReason] = {
 }
 
 
+@dataclass(slots=True)
+class LessonCarry:
+    """跨「暂停 → 重入同一课时」保留的每课累计预算（R-04）。
+
+    Runner 在同一课时重入时把同一个对象放进 ``PlaybackConfig.lesson_carry``：
+    ``learn_lesson`` 开始时读入、结束时写回，于是暂停再继续不会把下面的计数清零：
+
+    * ``retries``：已用回退次数（C5 单课累计 ≤ ``retry_budget``）；
+    * ``quiz_reloaded``：本课时是否已用掉「弹题重载续播」那一次（T21 每课最多一次）；
+    * ``overlay_dumped`` / ``quiz_dumped``：首次证据采集已做过就不再重复落盘；
+    * ``overlay_episodes``：干扰「出现-消失」轮数（``overlay_episode_limit`` 跨重入累计）；
+    * ``catch_up_locked`` / ``progress_at_retry``：自适应降速锁定与回退进度基线。
+    """
+
+    retries: int = 0
+    quiz_reloaded: bool = False
+    overlay_dumped: bool = False
+    quiz_dumped: bool = False
+    overlay_episodes: int = 0
+    catch_up_locked: bool = False
+    progress_at_retry: float | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class PlaybackConfig:
     """单课时播放的全部可调参数（**全部可注入**，默认值即生产值）。
@@ -362,6 +387,16 @@ class PlaybackConfig:
             停止 / 暂停 / 到达时长上限；命中后优雅收尾（暂停播放、不再等待）并返回
             :attr:`LessonStatus.ABORTED`；``None`` = 不查（M1 单独使用时的默认）。
         on_poll: 每个 poll 周期回调一次（供上层做时长统计）；抛异常只记 warning。
+        lesson_carry: 跨「暂停 → 重入同一课时」保留的每课累计预算（R-04）；``None`` =
+            每次 ``learn_lesson`` 从零开始（M1 单独使用的默认）。Runner 在同一课时重入时
+            传同一个 :class:`LessonCarry` 对象，retry_budget / quiz_reloaded / 干扰次数 /
+            首次 dump 节流不会因为暂停再继续而清零。
+        course_title: 当前课程名（只用于弹题归档的 ``course_title`` 字段；Runner 传入）。
+        quiz_archive_path: 弹题归档文件路径（``None`` = :mod:`core.quiz_archive` 的仓库
+            ``userdata/quiz-archive.jsonl`` 默认；Runner / worker 传入真实 userdata 路径）。
+        on_human_wait: 人工等待（验证码 / 弹题等人工处理）开始/结束时各回调一次
+            （``True`` = 开始等待，``False`` = 结束；R-05：Runner 据此把人工等待从时长
+            上限里剔除）。抛异常只记 warning。
     """
 
     mute: bool = True
@@ -402,6 +437,10 @@ class PlaybackConfig:
     sleep: SleepFn = _default_sleep
     should_stop: Callable[[], bool] | None = None
     on_poll: Callable[[], None] | None = None
+    lesson_carry: LessonCarry | None = None
+    course_title: str | None = None
+    quiz_archive_path: Path | None = None
+    on_human_wait: Callable[[bool], None] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "rate", clamp_rate(self.rate))
@@ -525,6 +564,12 @@ class _LessonRun:
     overlay_dumped: bool = False
     #: T21 本课是否已经用「重载课程页 + 重新激活」兜过弹题关闭失败（每课时最多一次）。
     quiz_reloaded: bool = False
+    #: R-04：本课干扰「出现-消失」累计轮数（原先在 _play_loop 里是局部变量，暂停重入会清零）。
+    overlay_episodes: int = 0
+    #: R-04：本课首次弹题 DOM 是否已采集（原局部变量，暂停重入会重复落盘）。
+    quiz_dumped: bool = False
+    #: R-04：上一次回退时的平台进度（回退进展门槛的基线；跨重入保留）。
+    progress_at_retry: float | None = None
 
     def advance(self, target: LessonState) -> None:
         """阶段迁移：按 state-machine.md 的迁移表走，非法迁移直接抛 ``InvalidTransition``。"""
@@ -604,6 +649,20 @@ def _poll_tick(config: PlaybackConfig) -> None:
         LOGGER.warning("on_poll 回调抛异常（忽略）：%r", err)
 
 
+def _notify_human_wait(config: PlaybackConfig, waiting: bool) -> None:
+    """通知上层「人工等待开始/结束」（R-05）；回调抛异常只记 warning。
+
+    Runner 用它把验证码 / 弹题等待从时长上限里剔除（只算活跃学习时长）。
+    """
+    callback = config.on_human_wait
+    if callback is None:
+        return
+    try:
+        callback(waiting)
+    except Exception as err:
+        LOGGER.warning("on_human_wait 回调抛异常（忽略）：%r", err)
+
+
 async def _pause_video(page: VideoPage) -> bool:
     """暂停 ``<video>``（优雅收尾用）；错误 / 页面上没有播放器都不抛给上层。"""
     try:
@@ -649,13 +708,20 @@ async def _read_progress(
         return None
 
 
-async def _read_overlays(adapter: CourseAdapter, page: VideoPage) -> tuple[Overlay, ...]:
-    """枚举干扰层；适配器抛异常时按「没有干扰」降级（停滞判定仍然兜底）。"""
+async def _read_overlays(
+    adapter: CourseAdapter, page: VideoPage
+) -> tuple[Overlay, ...] | None:
+    """枚举干扰层；返回 ``None`` = 查询失败（**不是**「确认没有干扰」）。
+
+    R-08：旧实现把异常吞成 ``()``，上层会把一次瞬时 evaluate 失败当作「遮挡已消失」，
+    提前结束人工等待并发一条假的 ``overlay.detected(action=resolved)``。现在调用方必须
+    区分 ``None``（查询失败，维持上一轮状态 / 继续等）与 ``()``（确认没有）。
+    """
     try:
         return tuple(await adapter.overlays(page))
     except Exception as err:
-        LOGGER.warning("枚举干扰层失败（按无干扰继续）：%s", err)
-        return ()
+        LOGGER.warning("枚举干扰层失败（按「未知」继续，不当作已消失）：%s", err)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -698,7 +764,8 @@ async def _wait_video_ready(page: VideoPage, config: PlaybackConfig) -> VideoSta
         _poll_tick(config)
         if _stop_requested(config):
             return None
-        state = await read_video_state(page)
+        # R-06：一次瞬时 evaluate 异常不能判 FAILED_PLAYER，安全读按「尚未就绪」继续等
+        state = await _read_video_state_safe(page)
         if state is not None and state.is_ready:
             return state
         remaining = deadline - config.now()
@@ -748,7 +815,8 @@ async def _align_start_position(
         # 读不到平台进度就不能对齐：猜一个位置比照旧播更危险（可能跳进没看过的内容）
         LOGGER.debug("起播对齐：读不到平台进度，保持当前位置（不猜）")
         return None
-    state = await read_video_state(page)
+    # R-06：安全读——读不到 / 瞬时报错都按「不就绪」保持现状，不抛给上层
+    state = await _read_video_state_safe(page)
     if state is None or not state.is_ready:
         return None
     duration = state.duration
@@ -759,8 +827,12 @@ async def _align_start_position(
         # 容差内视为已对齐：不为几秒差异抖动
         return None
     forward = current < target
-    await seek_to(page, target)
-    after = await read_video_state(page)
+    try:
+        await seek_to(page, target)
+    except Exception as err:  # noqa: BLE001 - 对齐是尽力而为，写失败保持原位置继续
+        LOGGER.warning("起播对齐 seek 失败（保持当前位置继续播放）：%s", err)
+        return None
+    after = await _read_video_state_safe(page)
     if forward:
         # T24：平台进度领先视频 → 前跳（这段平台已记为学过，按正常播放追纯属白看）
         LOGGER.info(
@@ -1301,6 +1373,11 @@ async def _answer_quiz_once(
         ``True`` = 弹题已被关闭 / 作答 / 重载续播处理掉；``False`` = 需要人工。
     """
     started = config.now()
+
+    def cancel_requested() -> bool:
+        """R-03：弹题处理各等待点都查同一个控制回调（停止 / 暂停 / 时长上限）。"""
+        return _stop_requested(config)
+
     quiz = await detect_quiz(
         page,  # type: ignore[arg-type]
         wait_ready=True,
@@ -1308,8 +1385,12 @@ async def _answer_quiz_once(
         poll_s=config.poll_s,
         clock=config.now,
         sleep=config.wait,
+        should_cancel=cancel_requested,
     )
     if quiz is None:
+        if cancel_requested():
+            LOGGER.info("弹题内容等待被停止/暂停指令中断（不计失败）：%s", lesson.title)
+            return False
         LOGGER.info("干扰层被标记为 quiz，但弹层结构解析不到（探针 0 命中）：直接交人工")
         return False
     LOGGER.info(
@@ -1347,8 +1428,28 @@ async def _answer_quiz_once(
         reload_resume=reload_resume,
         clock=config.now,  # 注入时钟/等待：测试是虚拟时钟，生产是单调时钟 + asyncio.sleep
         sleep=config.wait,
+        should_cancel=cancel_requested,
     )
     elapsed = max(0.0, config.now() - started)
+    if result.status is QuizStatus.CANCELLED:
+        # R-03：被停止/暂停打断不是「作答失败」，不发 rule_answer_failed、不归档、不转人工；
+        # 播放循环在 _answer_quiz_once 返回后会立刻检查 _stop_requested 并优雅收尾。
+        LOGGER.info("弹题自动处理被停止/暂停指令中断（不计失败）：%s", lesson.title)
+        return False
+    # P1-1：弹题处理得出结果（无论成功/失败）都追加一行归档；写盘失败只警告，绝不影响播放。
+    archive_record = write_quiz_result(
+        result,
+        quiz=result.quiz or quiz,
+        course_title=config.course_title,
+        lesson_title=lesson.title,
+        path=config.quiz_archive_path,
+    )
+    if archive_record is not None:
+        LOGGER.info(
+            "弹题归档已写入（status=%s）：%s",
+            archive_record.status.value,
+            config.quiz_archive_path or "userdata/quiz-archive.jsonl",
+        )
     if result.status is QuizStatus.RELOAD_RESUMED:
         action = "quiz_reload_resume"
     else:
@@ -1650,9 +1751,12 @@ def _blocked_overlay_info(
 
 async def _blocking_overlays(
     adapter: CourseAdapter, page: VideoPage
-) -> tuple[Overlay, ...]:
-    """当前还在的阻塞干扰层（空 = 遮挡已经被人工处理掉）。"""
-    return tuple(overlay for overlay in await _read_overlays(adapter, page) if overlay.blocking)
+) -> tuple[Overlay, ...] | None:
+    """当前还在的阻塞干扰层；``None`` = 这次查询失败（不能当作已经消失）。"""
+    overlays = await _read_overlays(adapter, page)
+    if overlays is None:
+        return None
+    return tuple(overlay for overlay in overlays if overlay.blocking)
 
 
 async def _capture_timeout_screenshot(
@@ -1746,26 +1850,34 @@ async def _wait_human_overlay(
     LOGGER.info(
         "人工等待开始（不计入停滞/耗时，上限 %gs）：%s", config.overlay_wait_s, lesson.title
     )
-    while True:
-        _poll_tick(config)
-        if _stop_requested(config):
-            run.human_wait_s += max(0.0, config.now() - started)
-            return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
-        remaining = started + config.overlay_wait_s - config.now()
-        if remaining <= 0.0:
-            waited = max(0.0, config.now() - started)
-            run.human_wait_s += waited
-            shot = await _capture_timeout_screenshot(page, config, dump_path)
-            where = f"，现场截图：{shot}" if shot is not None else ""
-            return _failure(
-                run,
-                LessonStatus.INTERRUPTED_OVERLAY,
-                f"{kinds} 验证层 {config.overlay_wait_s:g}s 内没有被人工处理掉"
-                f"（人工等待 {waited:.1f}s 已从耗时里剔除）{where}",
-            )
-        await config.wait(min(config.overlay_human_poll_s, remaining))
-        if not await _blocking_overlays(adapter, page):
-            break
+    _notify_human_wait(config, True)
+    try:
+        while True:
+            _poll_tick(config)
+            if _stop_requested(config):
+                run.human_wait_s += max(0.0, config.now() - started)
+                return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
+            remaining = started + config.overlay_wait_s - config.now()
+            if remaining <= 0.0:
+                waited = max(0.0, config.now() - started)
+                run.human_wait_s += waited
+                shot = await _capture_timeout_screenshot(page, config, dump_path)
+                where = f"，现场截图：{shot}" if shot is not None else ""
+                return _failure(
+                    run,
+                    LessonStatus.INTERRUPTED_OVERLAY,
+                    f"{kinds} 验证层 {config.overlay_wait_s:g}s 内没有被人工处理掉"
+                    f"（人工等待 {waited:.1f}s 已从耗时里剔除）{where}",
+                )
+            await config.wait(min(config.overlay_human_poll_s, remaining))
+            blocking = await _blocking_overlays(adapter, page)
+            if blocking is None:
+                # R-08：查询失败 ≠ 遮挡已消失：继续等到 deadline，不能提前发 resolved
+                continue
+            if not blocking:
+                break
+    finally:
+        _notify_human_wait(config, False)
     waited = max(0.0, config.now() - started)
     run.human_wait_s += waited
     LOGGER.info(
@@ -1911,24 +2023,25 @@ async def _play_loop(
     stall_position = video.current_time
     stall_progress = run.last_progress
     stall_at = config.now()
-    progress_at_retry: float | None = None
     ended_deadline: float | None = None
     overlay_deadline: float | None = None
     overlay_episode: tuple[Overlay, ...] = ()
-    overlay_episodes = 0
     # T16：人工等待起点（None = 不在人工等待）、诊断/自愈的节流时间戳
     human_wait_started: float | None = None
     last_diagnostic_at: float | None = None
     # T27：lesson.progress 心跳的节流时间戳（与诊断行分开，间隔各自可配）
     last_progress_at: float | None = None
     last_heal_at = config.now()
-    # T17：本课第一次遇到弹题时采集一次 DOM（之后不再采，避免刷出几十个目录）
-    quiz_dumped = False
+    # R-08：最近一次成功读到的干扰层（查询失败时沿用，不能当「已消失」）
+    last_overlays: tuple[Overlay, ...] = ()
 
     while True:
         # 控制注入（B9）：每个 poll 周期先查停止/暂停/时长上限，命中即优雅收尾。
         _poll_tick(config)
         if _stop_requested(config):
+            if human_wait_started is not None:  # 只有确实在等人时才发 False（不重复回调）
+                _notify_human_wait(config, False)
+                human_wait_started = None
             return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
         now = config.now()
         # T23：读状态本身可能失败（<video> 被换掉 / evaluate 抛错）→ 按 None 处理，
@@ -1956,10 +2069,15 @@ async def _play_loop(
             last_heal_at = config.now()
 
         overlays = await _read_overlays(adapter, page)
+        if overlays is None:
+            # R-08：查询失败 ≠ 已消失 —— 沿用上一轮已知状态，不恢复播放、不发假 resolved。
+            overlays = last_overlays
+        else:
+            last_overlays = overlays
         if overlays:
             if overlay_deadline is None:
-                overlay_episodes += 1
-                if overlay_episodes > config.overlay_episode_limit:
+                run.overlay_episodes += 1
+                if run.overlay_episodes > config.overlay_episode_limit:
                     return _failure(
                         run,
                         LessonStatus.INTERRUPTED_OVERLAY,
@@ -1968,6 +2086,7 @@ async def _play_loop(
                 overlay_deadline = now + config.overlay_wait_s
                 overlay_episode = overlays
                 human_wait_started = now
+                _notify_human_wait(config, True)
                 LOGGER.info(
                     "人工等待开始（停滞计时暂停，上限 %gs）：%s",
                     config.overlay_wait_s,
@@ -1979,16 +2098,23 @@ async def _play_loop(
                 # 下面原有的人工等待路径（human_wait_started 已置位，语义与验证码一致）。
                 if config.quiz_auto_answer and _has_quiz(overlays):
                     dump_dir = None
-                    if not quiz_dumped:
-                        quiz_dumped = True
+                    if not run.quiz_dumped:
+                        run.quiz_dumped = True
                         dump_dir = new_quiz_dump_dir(config.quiz_dump_root)
-                    if await _answer_quiz_once(
+                    answered = await _answer_quiz_once(
                         page, adapter, lesson, config, run, sink, dump_dir=dump_dir
-                    ):
+                    )
+                    if _stop_requested(config):
+                        # R-03：弹题处理被停止/暂停打断（或刚返回时就命中）→ 立即优雅收尾，
+                        # 绝不能先 _restore_after_human_wait（重新下发倍速 + play）再回到循环顶部。
+                        _notify_human_wait(config, False)
+                        return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
+                    if answered:
                         overlay_deadline = None
                         overlay_episode = ()
                         waited = max(0.0, config.now() - now)
                         human_wait_started = None
+                        _notify_human_wait(config, False)
                         _emit_overlay_resolved(
                             sink, tuple(o for o in overlays if o.kind is OverlayKind.QUIZ)
                         )
@@ -2017,8 +2143,10 @@ async def _play_loop(
                 if final is not None and final.lesson_percent is not None:
                     run.last_progress = final.lesson_percent
                     if final.lesson_percent >= 100.0:
+                        _notify_human_wait(config, False)
                         return _success(run)
                 kinds = "、".join(sorted({overlay.kind.value for overlay in overlay_episode}))
+                _notify_human_wait(config, False)
                 return _failure(
                     run,
                     LessonStatus.INTERRUPTED_OVERLAY,
@@ -2032,6 +2160,7 @@ async def _play_loop(
             overlay_deadline = None
             waited = 0.0 if human_wait_started is None else max(0.0, now - human_wait_started)
             human_wait_started = None
+            _notify_human_wait(config, False)
             _emit_overlay_resolved(sink, overlay_episode)
             overlay_episode = ()
             run.advance(LessonState.PLAYING)
@@ -2094,7 +2223,7 @@ async def _play_loop(
                 await config.wait(min(config.poll_s, ended_deadline - config.now()))
                 continue
             # 确认窗口过后平台仍未到 100：有界回退重播（需求 C5）
-            baseline = progress_at_retry if progress_at_retry is not None else 0.0
+            baseline = run.progress_at_retry if run.progress_at_retry is not None else 0.0
             gained = (percent if percent is not None else 0.0) - baseline
             can_retry = (
                 percent is not None
@@ -2111,7 +2240,7 @@ async def _play_loop(
                 # 回退重播前再查一次：别在用户叫停后又 seek/play 一轮
                 return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
             run.retries += 1
-            progress_at_retry = percent
+            run.progress_at_retry = percent
             target = seek_target_for_progress(percent, duration, config.seek_back_margin_s)
             sink.emit(
                 LessonRetry(
@@ -2278,12 +2407,30 @@ async def learn_lesson(
     started_at = config.now()
     sink.emit(LessonStart(lesson_index=lesson.index, lesson_title=lesson.title))
     run = _LessonRun()
+    # R-04：同一个课时因暂停重入时，Runner 传入同一个 carry 对象 → 累计预算不归零。
+    carry = config.lesson_carry
+    if carry is not None:
+        run.retries = carry.retries
+        run.quiz_reloaded = carry.quiz_reloaded
+        run.overlay_dumped = carry.overlay_dumped
+        run.quiz_dumped = carry.quiz_dumped
+        run.overlay_episodes = carry.overlay_episodes
+        run.catch_up_locked = carry.catch_up_locked
+        run.progress_at_retry = carry.progress_at_retry
     try:
         outcome = await _drive_lesson(page, adapter, lesson, config, sink, run)
     except Exception as err:
         # 不抛给上层：单课失败不能毁整轮（需求 E6），但要留可读原因
         LOGGER.warning("播放课时出现未分类异常（%s）：%s", lesson.title, err)
         outcome = _failure(run, LessonStatus.FAILED_PLAYER, f"播放过程中出现异常：{err!r}")
+    if carry is not None:
+        carry.retries = run.retries
+        carry.quiz_reloaded = run.quiz_reloaded
+        carry.overlay_dumped = run.overlay_dumped
+        carry.quiz_dumped = run.quiz_dumped
+        carry.overlay_episodes = run.overlay_episodes
+        carry.catch_up_locked = run.catch_up_locked
+        carry.progress_at_retry = run.progress_at_retry
     if run.rate_fixes:
         LOGGER.info(
             "本课倍速被平台重置并自愈 %d 次（目标 rate=%.2f）：%s",

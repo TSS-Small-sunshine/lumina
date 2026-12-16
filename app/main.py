@@ -17,6 +17,7 @@ qfluentwidgets 资源、``resources/qss`` 模板都找得到，五页能装配�
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import sys
 import traceback
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.main_window import APP_TITLE, MainWindow
 from app.paths import log_dir
+from core.run_logging import close_logging
 
 #: 自检通过时打印的标记串（构建脚本按它判成功，改文案要同步改 docs/打包.md）。
 SMOKE_OK: Final = "SMOKE OK"
@@ -124,45 +126,61 @@ def run_smoke(
         退出码：``0`` 成功；``1`` 失败（traceback 已打印）。
     """
     _force_offscreen()
+    original_stdout, original_stderr = sys.stdout, sys.stderr
     log_handle = _attach_smoke_log()
+    code = 0
     try:
-        app = QApplication.instance() or QApplication(sys.argv[:1])
-        window = MainWindow(mica=False) if window_factory is None else window_factory()
-        window.show()
-        for _ in range(SMOKE_PASSES):
+        try:
+            app = QApplication.instance() or QApplication(sys.argv[:1])
+            window = MainWindow(mica=False) if window_factory is None else window_factory()
+            window.show()
+            for _ in range(SMOKE_PASSES):
+                app.processEvents()
+            if shot is not None:
+                target = Path(str(shot))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not window.grab().save(str(target)):
+                    raise RuntimeError(f"主窗口截图保存失败：{target}")
+            window.close()
             app.processEvents()
-        if shot is not None:
-            target = Path(str(shot))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not window.grab().save(str(target)):
-                raise RuntimeError(f"主窗口截图保存失败：{target}")
-        window.close()
-        app.processEvents()
-    except Exception:
-        traceback.print_exc()
-        return 1
+        except Exception:
+            traceback.print_exc()
+            code = 1
+        else:
+            print(SMOKE_OK)
     finally:
+        # 窗口化 exe 的 stdout/stderr 被接到 logs/smoke.log：打印完结论后 flush + close，
+        # 再把流还原，别把已关闭的句柄留给同一进程里的下一次调用（F4 / R-11）。
         if log_handle is not None:
-            log_handle.flush()
-    print(SMOKE_OK)
-    if log_handle is not None:
-        log_handle.flush()
-    return 0
+            with contextlib.suppress(OSError, ValueError):
+                log_handle.flush()
+            with contextlib.suppress(OSError, ValueError):
+                log_handle.close()
+            if sys.stdout is log_handle:
+                sys.stdout = original_stdout
+            if sys.stderr is log_handle:
+                sys.stderr = original_stderr
+    return code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """入口：``--smoke`` 走离屏自检，否则起正常界面并进事件循环。"""
+    """入口：``--smoke`` 走离屏自检，否则起正常界面并进事件循环（退出时关日志 handler）。"""
     args = parse_args(argv)
-    if args.smoke:
-        return run_smoke(args.shot)
+    try:
+        if args.smoke:
+            return run_smoke(args.shot)
 
-    app = QApplication(sys.argv)
-    app.setApplicationName(APP_TITLE)
+        app = QApplication(sys.argv)
+        app.setApplicationName(APP_TITLE)
 
-    window = MainWindow()
-    window.show()
+        window = MainWindow()
+        window.show()
 
-    return app.exec()
+        return app.exec()
+    finally:
+        # 最后一道保险：正常退出时把 setup_logging 装上的 handler flush + close
+        # （一轮运行结束时 RunnerWorker 已经自己关过，这里覆盖异常退出 / 未收尾的情况）。
+        close_logging()
 
 
 if __name__ == "__main__":

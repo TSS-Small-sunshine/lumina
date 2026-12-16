@@ -120,6 +120,8 @@ class MainWindow(FluentWindow):
             self, config_path=config_path, ai_config_path=ai_config_path
         )
         self.about_page = AboutPage(self)
+        # 关于页的「查看记录」→ 运行页「运行记录」tab（UI-06）
+        self.about_page.view_history_requested.connect(self._show_run_history)
         self.pages = [
             self.run_page,
             self.courses_page,
@@ -243,6 +245,8 @@ class MainWindow(FluentWindow):
         """
         self.account_name = display_name
         self.account_school = school
+        # 关于页「登录状态」行跟着真实账号事件走（不再写死「有效 · 剩余有效期 6 天」）。
+        self.about_page.update_account(display_name, school, logged_in)
         if display_name:
             self.account_card.setName(display_name)
             self.account_card.setTitle(display_name)
@@ -251,6 +255,11 @@ class MainWindow(FluentWindow):
         self.account_card.setName(ACCOUNT_UNKNOWN_AVATAR)
         self.account_card.setTitle(ACCOUNT_UNKNOWN_TITLE if not logged_in else "未检测到账号")
         self.account_card.setSubtitle(school or ACCOUNT_UNKNOWN_SUBTITLE)
+
+    def _show_run_history(self) -> None:
+        """关于页「查看记录」：切到运行页并打开「运行记录」tab。"""
+        self.switch_to(self.run_page)
+        self.run_page.set_tab("history")
 
     # ---------- 课程页 → 运行页（T28） ----------
 

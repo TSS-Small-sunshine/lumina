@@ -627,9 +627,10 @@ async def wait_for_login(
     poll_s: float = DEFAULT_LOGIN_POLL_S,
     on_tick: TickCallback | None = None,
 ) -> LoginProbe:
-    """轮询直到页面**离开登录域**（用户在浏览器里手动完成登录）。
+    """轮询直到页面**离开登录域且被判为已登录**（用户在浏览器里手动完成登录）。
 
-    只判 URL hostname，不点任何控件；离开登录域即返回。
+    只判 URL hostname，不点任何控件。离开登录域但 ``classify_login`` 给的是 ``UNKNOWN``
+    （第三方拦截页 / 企业网络提示页等）时**不会返回**，而是继续轮询直到超时（R-10）。
 
     Args:
         page: Playwright ``Page``（单测可传假对象）。
@@ -663,12 +664,17 @@ async def wait_for_login(
         if host is not None and host not in LOGIN_HOSTS:
             elapsed = time.monotonic() - started
             state, evidence = classify_login(current)
-            return LoginProbe(
-                state=state,
-                url=current,
-                evidence=f"已离开登录域（等待 {elapsed:.1f}s）：{evidence}",
-                elapsed_s=elapsed,
-            )
+            if state is LoginState.LOGGED_IN:
+                return LoginProbe(
+                    state=state,
+                    url=current,
+                    evidence=f"已离开登录域（等待 {elapsed:.1f}s）：{evidence}",
+                    elapsed_s=elapsed,
+                )
+            # R-10：离开登录域 ≠ 已登录。落到第三方拦截页 / 企业网络提示页时 classify_login
+            # 会给 UNKNOWN；旧实现直接返回，调用方会把 UNKNOWN 当成功去保存登录态、采目录。
+            # 这里继续轮询（等页面最终落到智慧树业务域），直到 deadline 抛 LoginTimeoutError。
+            last_url = current or last_url
         now = time.monotonic()
         elapsed = now - started
         if on_tick is not None:

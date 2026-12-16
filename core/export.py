@@ -14,6 +14,10 @@
 不会留下半个文件覆盖掉上一份好数据。所有函数返回 :class:`ExportResult`（路径 + 数据行数），
 调用方据此提示「已导出 N 行」。
 
+CSV 公式注入防护：题干 / 选项 / 答案 / 解析 / 课程名都是平台页面来的外部文本，Excel / WPS
+会对以 ``= + - @``（或 Tab / CR）开头的单元格求值。写 CSV 前所有数据单元格先由
+:func:`_csv_safe_cell` 前置一个单引号（当成纯文本）；表头是常量，不受影响。
+
 「是否答对」「正确答案落选项」的口径全部复用 :func:`core.report.judge_answer`，导出文件与
 页面报告不会各算一套。
 """
@@ -86,6 +90,10 @@ _STATUS_NOTES: Final = {
     QuizArchiveStatus.FAILED: "作答失败（转人工）",
     QuizArchiveStatus.NEED_HUMAN: "已转人工",
 }
+#: Excel / WPS 会当作公式起始的首字符（危险单元格前加单引号中和）。
+_FORMULA_LEAD_CHARS: Final = ("=", "+", "-", "@")
+#: 以这些控制字符开头也可能被 Excel 当成公式 / 特殊记录（OWASP 建议的 Tab / CR，这里连 LF 一起挡）。
+_FORMULA_LEAD_CONTROLS: Final = ("\t", "\r", "\n")
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,16 +224,35 @@ def _write_text_atomic(path: Path, text: str, *, encoding: str) -> None:
         raise
 
 
+def _csv_safe_cell(text: str) -> str:
+    """中和 CSV 公式注入：危险开头的单元格前加一个单引号，让 Excel 当纯文本。
+
+    题干 / 选项 / 答案 / 解析 / 课程名都来自平台页面（外部可控）。Excel / WPS 对带引号的
+    单元格同样会求值以 ``= + - @`` 开头的公式；以 Tab / CR（这里也含 LF）开头也可能被解析。
+    前导空格会被 Excel 忽略，所以先剥掉空白再看首字符。正常中文、数字、``A.`` 开头的选项原样保留。
+    """
+    if not text:
+        return text
+    if text[0] in _FORMULA_LEAD_CONTROLS:
+        return "'" + text
+    head = text.lstrip(" \t\r\n\ufeff")
+    if head and head[0] in _FORMULA_LEAD_CHARS:
+        return "'" + text
+    return text
+
+
 def _csv_text(header: Sequence[str] | None, rows: Iterable[Sequence[str]]) -> str:
     """把表头 + 数据行拼成 CSV 文本（引号 / 逗号 / 换行转义交给 :mod:`csv`）。
 
+    所有**数据单元格**先过 :func:`_csv_safe_cell` 中和公式注入（公式只可能出现在数据里）；
+    表头是常量，不处理。
     ``header=None`` 表示不写表头（Anki 也可以纯两列直接导入）。
     """
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator=_CRLF)
     if header is not None:
         writer.writerow(header)
-    writer.writerows(rows)
+    writer.writerows([_csv_safe_cell(cell) for cell in row] for row in rows)
     return buffer.getvalue()
 
 
@@ -278,8 +305,9 @@ def export_anki_csv(
         if key in seen:
             continue
         seen.add(key)
-        front = _truncate(_anki_front(record), max_chars)
-        back = _truncate(_anki_back(record), max_chars)
+        # 先中和公式注入再截断：前导单引号要留在单元格最前面，且截断后长度仍不超 max_chars。
+        front = _truncate(_csv_safe_cell(_anki_front(record)), max_chars)
+        back = _truncate(_csv_safe_cell(_anki_back(record)), max_chars)
         rows.append((front, back))
     text = _csv_text(ANKI_CSV_HEADER if header else None, rows)
     target = Path(path)

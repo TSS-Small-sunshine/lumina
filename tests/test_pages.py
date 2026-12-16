@@ -181,7 +181,9 @@ def test_run_page_controls(window: MainWindow) -> None:
     primary = {button.text() for button in page.findChildren(QPushButton, "PrimaryButton")}
     secondary = {button.text() for button in page.findChildren(QPushButton, "SecondaryButton")}
     assert "暂停" in primary
-    assert {"停止", "跳过本节"} <= secondary
+    # UI-03：按钮文案与实际语义统一（core 的 skip 在课时边界跳过的是「下一节」）
+    assert {"停止", "跳过下一节"} <= secondary
+    assert "跳过本节" not in secondary
 
     pill = page.findChild(QLabel, "StatusPill")
     assert pill is not None
@@ -297,8 +299,12 @@ def test_settings_page_controls(window: MainWindow) -> None:
     assert len(page.findChildren(QPushButton, "SecondaryButton")) >= 2
     assert len(page.findChildren(QPushButton, "DangerButton")) >= 1
 
-    page.speed_slider.setValue(150)
-    assert page.speed_value.text() == "1.5x"
+    # UI-08：两套「播放倍速」合成一个 rate_slider（默认 1.5 / 1.0~1.8），不再有第二套 speed_slider
+    assert not hasattr(page, "speed_slider")
+    assert page.rate_slider.minimum() == 100
+    assert page.rate_slider.maximum() == 180
+    page.rate_slider.setValue(150)
+    assert page.rate_value.text() == "1.5x"
 
 
 def test_ai_group_defaults_to_off(window: MainWindow) -> None:
@@ -334,7 +340,10 @@ def test_about_page_license_and_disclaimer(window: MainWindow) -> None:
 
     states = {badge.property("state") for badge in page.findChildren(QLabel, "Badge")}
     assert "ok" in states
-    assert "3.12.10" in joined
+    # UI-16：Python / PySide6 版本读运行环境真值（不再写死）
+    import platform
+
+    assert platform.python_version() in joined
 
 
 # ---------- T32：页面接线 ----------

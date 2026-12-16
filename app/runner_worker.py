@@ -27,6 +27,8 @@ UI 线程不会和内核抢状态。
 5. Runner.start()：采目录（catalog.detected）→ 逐节 lesson.start / lesson.done /
    lesson.failed → course.done → run.finished；
 6. 无论成功失败异常，都在 finally 里关浏览器，再关 loop。
+7. F4：一轮开头把日志落 ``logs/run-<ts>.log``、事件追加到 ``logs/events-<ts>.jsonl``
+   （与 QtEventSink 组合成 CompositeSink）；结束时 flush + close 并轮转旧文件（默认各留 20 份）。
 
 T28 还有一个**只刷会话**的入口 :meth:`RunnerWorker.refresh_session`：同一个 QThread 换
 模式跑「开首页 → 判登录 → 读账号 + 采课程列表 → 关会话」，结果走 ``refreshed(bool)``
@@ -42,13 +44,15 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final
 
 from PySide6.QtCore import QObject, QThread, Signal
 
+from app import paths
 from app.bus import EventBus, QtEventSink
 from app.config import MAX_RATE, MIN_RATE
-from app.paths import userdata_dir
+from app.event_log import CompositeSink, EventLogSink, new_run_stamp
 from core.auth import (
     DEFAULT_LOGIN_POLL_S,
     DEFAULT_LOGIN_TIMEOUT_S,
@@ -73,6 +77,12 @@ from core.events import (
 )
 from core.platform.registry import Registry, build_default_registry
 from core.playback.lesson_runner import PlaybackConfig
+from core.run_logging import (
+    DEFAULT_KEEP_LOGS,
+    close_logging,
+    prune_log_files,
+    setup_logging,
+)
 from core.runner import RunConfig, Runner, RunState
 from core.session import BrowserSession, SessionConfig
 
@@ -171,20 +181,29 @@ class RunnerWorker(QThread):
         login_timeout_s: float = DEFAULT_LOGIN_TIMEOUT_S,
         probe_settle_s: float = PROBE_SETTLE_S,
         page_settle_s: float = PAGE_SETTLE_S,
+        log_dir: Path | str | None = None,
+        log_keep: int = DEFAULT_KEEP_LOGS,
         parent: QObject | None = None,
     ) -> None:
-        """bus 给了就自动接一个 QtEventSink；单测也可直接注入 sink。"""
+        """bus 给了就自动接一个 QtEventSink；单测也可直接注入 sink。
+
+        F4：每轮开始还会把事件额外写一份 JSONL（``logs/events-<ts>.jsonl``）并把日志
+        落到 ``logs/run-<ts>.log``。``log_dir`` 省略时用 :func:`app.paths.log_dir`；
+        ``log_keep`` 是每类文件各保留的最近份数（默认 20）。
+        """
         super().__init__(parent)
-        self._sink: EventSink | None = (
+        self._base_sink: EventSink | None = (
             sink if sink is not None else (QtEventSink(bus) if bus is not None else None)
         )
+        #: 当前生效的事件出口：平时 = _base_sink，一轮进行中还会套上 EventLogSink
+        self._sink: EventSink | None = self._base_sink
         self._session_factory = session_factory or self._default_session_factory
         self._session_config_factory = session_config_factory or (
             # 浏览器持久 profile 落在 userdata/ 下：目录交给 app.paths 解析（打包后是
             # exe 同目录），不传的话 core 会按 __file__ 推到 _internal/，登录态会跟着
             # 安装目录走、重装即丢。
             lambda: SessionConfig(
-                headless=False, profile_dir=userdata_dir() / "browser-profile"
+                headless=False, profile_dir=paths.userdata_dir() / "browser-profile"
             )
         )
         self._registry_factory = registry_factory or build_default_registry
@@ -205,6 +224,13 @@ class RunnerWorker(QThread):
         self._active = False
         #: 工作线程当前模式（idle / run / refresh）；页面用它给信号分流（T28）
         self._mode = MODE_IDLE
+        # ---- 可观测性（F4）：每轮一份文件日志 + 事件 JSONL ----------------
+        self._log_dir_override: Path | None = None if log_dir is None else Path(log_dir)
+        self._log_keep = max(int(log_keep), 1)
+        self._event_log: EventLogSink | None = None
+        self._log_handlers: list[logging.Handler] = []
+        self._prev_root_level: int | None = None
+        self._prev_asyncio_level: int | None = None
 
     # ---- 线程安全入口（只会被 UI 线程调用）---------------------------------
 
@@ -331,28 +357,125 @@ class RunnerWorker(QThread):
         """
         return self._mode
 
+    # ---- 可观测性（F4）：每轮一份文件日志 + 事件 JSONL ---------------------
+
+    def _begin_observability(self, mode: str) -> None:
+        """本轮开头接上文件日志与事件 JSONL，并轮转旧文件（失败只降级，不拦运行）。
+
+        * 用 :func:`core.run_logging.setup_logging` 写 ``logs/run-<ts>.log``（经
+          :func:`app.paths.log_dir`，或构造时注入的 ``log_dir``）；
+        * 事件出口换成 ``CompositeSink(EventLogSink, 原 sink)``，事件先落盘再喂 Qt；
+        * ``run-*.log`` / ``events-*.jsonl`` 各自只留最近 ``log_keep`` 份。
+        """
+        try:
+            directory = self._log_dir_override or paths.log_dir()
+            directory.mkdir(parents=True, exist_ok=True)
+            stamp = new_run_stamp(directory)
+        except Exception as err:  # noqa: BLE001 - 日志准备失败不能拦运行
+            LOGGER.warning("准备日志目录失败，本轮不写文件日志：%s", err)
+            return
+
+        run_log_path = directory / f"run-{stamp}.log"
+        event_log_path = directory / f"events-{stamp}.jsonl"
+
+        event_log: EventLogSink | None = None
+        try:
+            event_log = EventLogSink(event_log_path)
+        except OSError as err:
+            LOGGER.warning("打开事件日志失败（%s）：%s", event_log_path, err)
+
+        root = logging.getLogger()
+        before = set(root.handlers)
+        self._prev_root_level = root.level
+        self._prev_asyncio_level = logging.getLogger("asyncio").level
+        try:
+            setup_logging(run_log_path, level="INFO", console=True, force=False)
+        except OSError as err:
+            LOGGER.warning("配置文件日志失败（%s）：%s", run_log_path, err)
+        self._log_handlers = [handler for handler in root.handlers if handler not in before]
+
+        self._event_log = event_log
+        if event_log is None:
+            self._sink = self._base_sink
+        elif self._base_sink is None:
+            self._sink = CompositeSink(event_log)
+        else:
+            self._sink = CompositeSink(event_log, self._base_sink)
+
+        protected = (run_log_path, event_log_path)
+        try:
+            prune_log_files(directory, "run-*.log", self._log_keep, protect=protected)
+            prune_log_files(directory, "events-*.jsonl", self._log_keep, protect=protected)
+        except Exception as err:  # noqa: BLE001 - 轮转失败不影响本轮
+            LOGGER.warning("轮转旧日志失败（忽略）：%s", err)
+
+        LOGGER.info(
+            "本轮%s已开启文件日志：%s ｜ 事件日志：%s",
+            "刷新会话" if mode == MODE_REFRESH else "运行",
+            run_log_path.name,
+            event_log_path.name,
+        )
+
+    def _end_observability(self) -> None:
+        """本轮收尾：flush / close 事件 JSONL 与文件日志 handler，还原 sink 与日志级别。"""
+        sink = self._sink
+        self._sink = self._base_sink
+        if sink is not None and sink is not self._base_sink:
+            closer = getattr(sink, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception as err:  # noqa: BLE001
+                    LOGGER.warning("关闭事件 sink 失败（忽略）：%s", err)
+        self._event_log = None
+
+        handlers = self._log_handlers
+        self._log_handlers = []
+        if handlers:
+            LOGGER.info("本轮结束：flush 并关闭文件日志")
+            close_logging(handlers)
+        if self._prev_root_level is not None:
+            logging.getLogger().setLevel(self._prev_root_level)
+            self._prev_root_level = None
+        if self._prev_asyncio_level is not None:
+            logging.getLogger("asyncio").setLevel(self._prev_asyncio_level)
+            self._prev_asyncio_level = None
+
     # ---- 线程体 -----------------------------------------------------------
 
     def run(self) -> None:
-        """线程入口：建独立 loop → 按当前模式干活 → 关 loop；异常一律转 failed。"""
-        loop = asyncio.new_event_loop()
+        """线程入口：装日志/事件文件 → 建 loop → 按模式干活 → 收尾；异常一律转 failed。"""
         with self._lock:
-            self._loop = loop
             mode = self._mode
-        asyncio.set_event_loop(loop)
         state: RunState | None = None
         refreshed = False
         failure: str | None = None
+        loop: asyncio.AbstractEventLoop | None = None
         try:
-            if mode == MODE_REFRESH:
-                refreshed = loop.run_until_complete(self._refresh())
-            else:
-                state = loop.run_until_complete(self._run())
+            self._begin_observability(mode)
+            loop = asyncio.new_event_loop()
+            with self._lock:
+                self._loop = loop
+            asyncio.set_event_loop(loop)
+            try:
+                if mode == MODE_REFRESH:
+                    refreshed = loop.run_until_complete(self._refresh())
+                else:
+                    state = loop.run_until_complete(self._run())
+            except Exception as err:
+                LOGGER.exception("运行线程出现未分类异常")
+                failure = f"{type(err).__name__}: {err}"
+            finally:
+                self._close_loop(loop)
         except Exception as err:
-            LOGGER.exception("运行线程出现未分类异常")
+            LOGGER.exception("运行线程初始化失败")
             failure = f"{type(err).__name__}: {err}"
         finally:
-            self._close_loop(loop)
+            # 收尾（关事件文件 / handler）一定发生在释放 _active 之前：
+            # 否则 UI 线程可能抢在本轮关流前起下一轮，把 handler / sink 关错。
+            self._end_observability()
+            with self._lock:
+                self._active = False
         if failure is not None:
             self.failed.emit(failure)
             if mode == MODE_REFRESH:
@@ -365,7 +488,7 @@ class RunnerWorker(QThread):
             self.finished.emit(state)
 
     def _close_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        """收尾：取消残留任务、关 asyncgen、关 loop、清状态。"""
+        """收尾：取消残留任务、关 asyncgen、关 loop、清状态（_active 留给 run() 最后释放）。"""
         try:
             pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
             for task in pending:
@@ -385,7 +508,6 @@ class RunnerWorker(QThread):
             self._runner = None
             self._params = None
             self._registry = None
-            self._active = False
 
     async def _run(self) -> RunState | None:
         """一轮的异步主流程（浏览器 → 登录 → 课程页 → 课型 → Runner）。"""
@@ -645,6 +767,13 @@ class RunnerWorker(QThread):
             if adapter is not None:
                 LOGGER.info("课型识别：%s · %s", adapter.id, adapter.display_name)
                 return adapter
+        # 已知但尚未实现的课型（如翻转课 / AI 智课）：给出「暂不支持」的人话说明。
+        for candidate in (read_page_url(page), course_url):
+            if not candidate:
+                continue
+            reason = registry.explain_unsupported(candidate)
+            if reason:
+                raise RunnerWorkerError(reason)
         raise RunnerWorkerError(
             f"课型未识别：URL 没命中任何已知课型（{course_url}）；"
             f"已知课型：{'、'.join(registry.ids())}"
@@ -668,6 +797,8 @@ class RunnerWorker(QThread):
             adapter=adapter,
             learner=self._learner,
             playback_config=playback,
+            # 弹题归档要落到 userdata（打包后走 app.paths，不能落到 _internal）。
+            quiz_archive_path=paths.userdata_dir() / "quiz-archive.jsonl",
         )
 
     # ---- 小工具 -----------------------------------------------------------

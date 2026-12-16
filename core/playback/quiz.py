@@ -232,6 +232,27 @@ async def _maybe_await(value: object) -> object:
         return await value
     return value
 
+
+class _QuizCancelled(Exception):
+    """弹题处理期间收到停止/暂停：立即中止整条作答链（R-03；不是作答失败）。"""
+
+
+def _cancel_requested(should_cancel: Callable[[], bool] | None) -> bool:
+    """查一次取消回调（未注入=False；回调抛异常按未取消继续，不能炸掉作答）。"""
+    if should_cancel is None:
+        return False
+    try:
+        return bool(should_cancel())
+    except Exception as err:  # noqa: BLE001 - 控制回调的异常不能变成作答异常
+        LOGGER.debug("should_cancel 回调抛异常（按未取消继续）：%s", err)
+        return False
+
+
+def _raise_if_cancelled(should_cancel: Callable[[], bool] | None) -> None:
+    """命中控制回调就抛出内部取消异常（由 answer_quiz / detect_quiz 统一收口）。"""
+    if _cancel_requested(should_cancel):
+        raise _QuizCancelled
+
 # ---------------------------------------------------------------------------
 # 标记属性与实测选择器
 #
@@ -888,6 +909,9 @@ class QuizStatus(StrEnum):
     NOT_DISMISSED = "not_dismissed"
     #: 作答过程中的未分类异常（不抛给播放循环）。
     ERROR = "error"
+    #: R-03：弹题处理期间收到停止 / 暂停（should_cancel 命中）→ 立即中止；不是作答失败，
+    #: 不发 rule_answer_failed、不归档、不转人工，由播放循环按控制中止优雅收尾。
+    CANCELLED = "cancelled"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1839,6 +1863,7 @@ async def _wait_content_ready(
     poll_s: float,
     clock: ClockFn,
     sleep: SleepFn,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> QuizInfo:
     """等内容就绪（上限 ``ready_wait_s``，时钟/等待可注入）；未就绪也返回。
 
@@ -1847,16 +1872,19 @@ async def _wait_content_ready(
     """
     counts = await container_content_counts(page, quiz)
     waited = 0.0
+    _raise_if_cancelled(should_cancel)
     if counts is None:
         # 页面不支持容器内计数（没有 locator）：退回快照口径，别做无意义的空等
         return _with_counts(quiz, (len(quiz.questions), len(quiz.options)))
     if not _counts_ready(counts) and ready_wait_s > 0.0:
         deadline = clock() + ready_wait_s
         while True:
+            _raise_if_cancelled(should_cancel)
             remaining = deadline - clock()
             if remaining <= 0.0:
                 break
             await sleep(min(poll_s if poll_s > 0.0 else remaining, remaining))
+            _raise_if_cancelled(should_cancel)
             waited = max(0.0, ready_wait_s - max(0.0, deadline - clock()))
             counts = await container_content_counts(page, quiz)
             if _counts_ready(counts):
@@ -1868,6 +1896,7 @@ async def _wait_content_ready(
             counts = normalized
     info = _with_counts(quiz, counts)
     if info.content_ready and not info.options:
+        _raise_if_cancelled(should_cancel)
         fresh = await detect_quiz(page)  # 内容就绪后重新解析（不能递归等，wait_ready 默认 False）
         if fresh is not None:
             info = _with_counts(fresh, counts)
@@ -1897,6 +1926,7 @@ async def detect_quiz(
     poll_s: float | None = None,
     clock: ClockFn | None = None,
     sleep: SleepFn | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> QuizInfo | None:
     """探测课中弹题；没有弹题 / 页面不支持 / 探针抛错都返回 None。
 
@@ -1915,9 +1945,12 @@ async def detect_quiz(
         ready_wait_s: 等内容就绪的上限（秒；None = QUIZ_READY_WAIT_S）。
         poll_s: 就绪轮询间隔（秒；None = QUIZ_POLL_S）。
         clock / sleep: 时钟与等待（测试注入虚拟时钟）。
+        should_cancel: R-03 控制回调：命中就立即停止等内容，返回 ``None``（不抛异常）。
     """
     evaluator = getattr(page, "evaluate", None)
     if evaluator is None:
+        return None
+    if _cancel_requested(should_cancel):
         return None
     try:
         raw = await _maybe_await(evaluator(QUIZ_PROBE_JS, dict(QUIZ_PROBE_SPEC)))
@@ -1929,14 +1962,19 @@ async def detect_quiz(
         return info
     wait_s = QUIZ_READY_WAIT_S if ready_wait_s is None else max(0.0, float(ready_wait_s))
     interval = QUIZ_POLL_S if poll_s is None else max(0.0, float(poll_s))
-    return await _wait_content_ready(
-        page,
-        info,
-        ready_wait_s=wait_s,
-        poll_s=interval,
-        clock=clock or _default_clock,
-        sleep=sleep or _default_sleep,
-    )
+    try:
+        return await _wait_content_ready(
+            page,
+            info,
+            ready_wait_s=wait_s,
+            poll_s=interval,
+            clock=clock or _default_clock,
+            sleep=sleep or _default_sleep,
+            should_cancel=should_cancel,
+        )
+    except _QuizCancelled:
+        # 内容等待期间收到停止/暂停：返回 None（调用方用 should_cancel / should_stop 再判一次）
+        return None
 
 # ---------------------------------------------------------------------------
 # 真实鼠标点击 + 命中测试（禁止 DOM 合成点击）
@@ -2192,16 +2230,19 @@ async def _wait_quiz_gone(
     poll_s: float,
     clock: ClockFn,
     sleep: SleepFn,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> bool:
     """限时等这道弹题消失（实测容器 / 容器节点 / 探针多重判据；上限 timeout_s）。"""
     deadline = clock() + timeout_s
     while True:
+        _raise_if_cancelled(should_cancel)
         if await _quiz_dismissed(page, quiz):
             return True
         remaining = deadline - clock()
         if remaining <= 0.0:
             return False
         await sleep(min(poll_s if poll_s > 0.0 else remaining, remaining))
+        _raise_if_cancelled(should_cancel)
 
 
 def _strategy_rejection(strategy: str | None) -> str | None:
@@ -2219,13 +2260,40 @@ def _strategy_rejection(strategy: str | None) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+async def _bounding_box_with_timeout(node: Any, timeout_ms: int) -> Any:
+    """读 ``bounding_box`` 并显式传 timeout（R-02）；再用 ``asyncio.wait_for`` 加一道硬上限。
+
+    Playwright 的 ``Locator.bounding_box(timeout=None)`` 默认等 30s（会击穿每步 2s / 整次
+    激活 6s 的预算）；这里传当次动作的毫秒预算，并把真实等待封顶在预算 + 1s。只接受无参
+    ``bounding_box()`` 的测试桩（TypeError: unexpected keyword）退回无参调用。
+    """
+    budget_ms = max(1, int(timeout_ms))
+    guard_s = budget_ms / 1000.0 + 1.0
+
+    async def _call() -> Any:
+        try:
+            return await _maybe_await(node.bounding_box(timeout=budget_ms))
+        except TypeError:
+            return await _maybe_await(node.bounding_box())
+
+    try:
+        return await asyncio.wait_for(_call(), timeout=guard_s)
+    except TimeoutError:
+        LOGGER.debug("bounding_box 超时（%dms），按读不到几何处理", budget_ms)
+        return None
+
+
 async def _locator_rect(
-    page: QuizPage, selector: str
+    page: QuizPage, selector: str, *, timeout_ms: int = QUIZ_CLICK_TIMEOUT_MS
 ) -> tuple[float, float, float, float] | None:
     """读元素**当前**几何（``locator.first.bounding_box()``）；读不到返回 None。
 
     为什么不只用快照 rect：T21 的关闭策略要在点之前重新读一次（弹层可能被平台重绘，
     快照里的节点标记/矩形会过期）。
+
+    R-02：``bounding_box()`` 必须显式传 timeout —— 不传会用会话默认 30s，选择器缺失/
+    重绘时白等 30s，击穿每步 2s / 整次激活 6s 的预算。这里传当次动作的毫秒预算，
+    并用 ``asyncio.wait_for`` 再加一道真实时钟硬上限。
     """
     factory = getattr(page, "locator", None)
     if factory is None:
@@ -2233,7 +2301,7 @@ async def _locator_rect(
     try:
         locator = factory(selector)
         first = getattr(locator, "first", locator)
-        box = await _maybe_await(first.bounding_box())
+        box = await _bounding_box_with_timeout(first, timeout_ms)
     except Exception as err:  # noqa: BLE001 - 几何读不到就退回快照 rect
         LOGGER.debug("读 %s 的几何失败（退回快照 rect）：%s", selector, err)
         return None
@@ -2254,7 +2322,7 @@ async def _click_selector_center(
     click_timeout_ms: int,
 ) -> _ClickError | None:
     """点元素几何中心：先读当前 bounding_box，读不到退回快照 rect（真实鼠标 + 命中测试）。"""
-    rect = await _locator_rect(page, selector)
+    rect = await _locator_rect(page, selector, timeout_ms=click_timeout_ms)
     if rect is None:
         rect = fallback_rect
     if rect is None:
@@ -2346,7 +2414,7 @@ async def _click_mask(
     container_selector = _quiz_container_selector(quiz)
     rect = quiz.container_rect
     if rect is None:
-        rect = await _locator_rect(page, container_selector)
+        rect = await _locator_rect(page, container_selector, timeout_ms=click_timeout_ms)
     point = _mask_click_point(_viewport_size(page), rect)
     return await _click_point(
         page,
@@ -2484,6 +2552,7 @@ async def _dismiss_feedback_page(
     click_timeout_ms: int,
     clock: ClockFn,
     sleep: SleepFn,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> tuple[bool, str]:
     """提交后留在反馈页：真实鼠标点右上角关闭（最多 ``QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS`` 次）。
 
@@ -2496,6 +2565,7 @@ async def _dismiss_feedback_page(
     current = quiz
     timeout_s = max(0.0, float(close_timeout_s))
     for attempt in range(1, QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS + 1):
+        _raise_if_cancelled(should_cancel)
         fresh = await _reprobe_quiz(page)
         if fresh is None:
             if await _quiz_dismissed(page, current):
@@ -2516,7 +2586,13 @@ async def _dismiss_feedback_page(
             )
             continue
         if await _wait_quiz_gone(
-            page, current, timeout_s=timeout_s, poll_s=poll_s, clock=clock, sleep=sleep
+            page,
+            current,
+            timeout_s=timeout_s,
+            poll_s=poll_s,
+            clock=clock,
+            sleep=sleep,
+            should_cancel=should_cancel,
         ):
             LOGGER.info(
                 "提交后留在反馈页：真实鼠标%s，弹层在 %.1fs 内消失（第 %d/%d 次）",
@@ -2564,6 +2640,7 @@ async def _try_dismiss(
     click_timeout_ms: int,
     clock: ClockFn,
     sleep: SleepFn,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> tuple[QuizResult | None, str]:
     """非 AI 普通弹题显式开启关闭时的四级策略；返回 ``(成功结论, 失败原因)``。
 
@@ -2590,6 +2667,7 @@ async def _try_dismiss(
     current = quiz
     for round_index in range(1, QUIZ_CLOSE_ROUNDS + 1):
         for strategy in QUIZ_CLOSE_STRATEGIES:
+            _raise_if_cancelled(should_cancel)
             # T23：策略执行前重新探测容器（防平台重绘后旧句柄/旧几何失效）
             fresh = await _reprobe_quiz(page)
             if fresh is None:
@@ -2625,7 +2703,13 @@ async def _try_dismiss(
                 )
                 continue
             if await _wait_quiz_gone(
-                page, current, timeout_s=step_timeout, poll_s=poll_s, clock=clock, sleep=sleep
+                page,
+                current,
+                timeout_s=step_timeout,
+                poll_s=poll_s,
+                clock=clock,
+                sleep=sleep,
+                should_cancel=should_cancel,
             ):
                 reason = (
                     f"{title}已用真实鼠标{label}，弹层在 {step_timeout:g}s 内消失（未作答）"
@@ -2650,6 +2734,7 @@ async def _answer_with_rule(
     click_timeout_ms: int,
     clock: ClockFn,
     sleep: SleepFn,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> QuizResult:
     """规则作答主流程：**每次点选/提交前重新探测**（取最新句柄）→ 真实鼠标点击 → 提交 →
     确认弹层消失（T24 成功判据）。
@@ -2673,6 +2758,7 @@ async def _answer_with_rule(
        表达选中，class 不变），读数只写进日志/dump 的 info 字段。
     """
     # 1) 作答前重新探测：上游快照可能来自关闭尝试/内容等待之前，节点标记会过期。
+    _raise_if_cancelled(should_cancel)
     current = quiz
     fresh = await _reprobe_quiz(page)
     if fresh is not None:
@@ -2710,6 +2796,7 @@ async def _answer_with_rule(
     #: T24 选中态读数（info）：只进日志/成功说明，绝不参与成败判定。
     selection_notes: list[str] = []
     for target in targets:
+        _raise_if_cancelled(should_cancel)
         clicked = target
         for attempt in range(1, QUIZ_REPROBE_ATTEMPTS + 1):
             # 2) 每次点选前重新探测：平台重绘后旧节点标记不可点（T23 真机根因）。
@@ -2806,6 +2893,7 @@ async def _answer_with_rule(
         selected.append(clicked.index)
         # 点完轻等一下再读一次快照：仅记录选中态（info），绝不用它判失败。
         await sleep(poll_s)
+        _raise_if_cancelled(should_cancel)
         after = await _reprobe_quiz(page)
         if after is None:
             if await _quiz_dismissed(page, current):
@@ -2846,6 +2934,7 @@ async def _answer_with_rule(
     selection_text = _selection_note_text(selection_notes)
     not_dismissed_reason = ""
     for submit_attempt in range(1, submit_attempts + 1):
+        _raise_if_cancelled(should_cancel)
         fresh = await _reprobe_quiz(page)
         if fresh is None:
             if await _quiz_dismissed(page, current):
@@ -2884,6 +2973,7 @@ async def _answer_with_rule(
                 poll_s=poll_s,
                 clock=clock,
                 sleep=sleep,
+                should_cancel=should_cancel,
             ):
                 return QuizResult(
                     status=QuizStatus.ANSWERED,
@@ -2914,6 +3004,7 @@ async def _answer_with_rule(
         failure: _ClickError | None = None
         submit_gone = False
         for click_attempt in range(1, QUIZ_REPROBE_ATTEMPTS + 1):
+            _raise_if_cancelled(should_cancel)
             label = f"提交按钮（{current.submit_text or '提交'}）"
             failure = await _click_node(
                 page,
@@ -2973,6 +3064,7 @@ async def _answer_with_rule(
             poll_s=poll_s,
             clock=clock,
             sleep=sleep,
+            should_cancel=should_cancel,
         ):
             return QuizResult(
                 status=QuizStatus.ANSWERED,
@@ -3005,6 +3097,7 @@ async def _answer_with_rule(
                 click_timeout_ms=click_timeout_ms,
                 clock=clock,
                 sleep=sleep,
+                should_cancel=should_cancel,
             )
             if closed:
                 return QuizResult(
@@ -3065,6 +3158,7 @@ async def _reload_resume_after_close_failure(
     poll_s: float,
     clock: ClockFn,
     sleep: SleepFn,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> QuizResult | None:
     """T21 关闭全失败兜底（只在 ``prefer_close_non_ai=True`` 的非 AI 普通弹题路径上）：
     重载课程页 + 重新激活当前课时（每课时最多一次）。
@@ -3078,6 +3172,7 @@ async def _reload_resume_after_close_failure(
     """
     if reload_resume is None:
         return None
+    _raise_if_cancelled(should_cancel)
     title = quiz.ai_title or "普通弹题"
     LOGGER.warning("弹题关闭策略全部失败（%s）：重载课程页并重新激活当前课时续播", close_note)
     try:
@@ -3085,6 +3180,7 @@ async def _reload_resume_after_close_failure(
     except Exception as err:  # noqa: BLE001 - 重载失败不能炸掉播放循环
         LOGGER.warning("重载续播抛出异常（退回作答）：%s", err)
         return None
+    _raise_if_cancelled(should_cancel)
     if not reloaded:
         LOGGER.warning("重载续播不可用或失败（页面不支持 reload / 重新激活没成功），退回作答")
         return None
@@ -3110,6 +3206,7 @@ async def _reload_resume_after_close_failure(
         poll_s=poll_s,
         clock=clock,
         sleep=sleep,
+        should_cancel=should_cancel,
     )
     if gone:
         return QuizResult(
@@ -3156,8 +3253,10 @@ async def _handle(
     click_timeout_ms: int,
     clock: ClockFn,
     sleep: SleepFn,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> QuizResult:
     """按策略处理一次弹题：默认直接作答；仅显式开启时普通弹题才先关闭（T23）。"""
+    _raise_if_cancelled(should_cancel)
     rejection = _strategy_rejection(strategy)
     if rejection is not None:
         return QuizResult(status=QuizStatus.NEED_HUMAN, reason=rejection, quiz=quiz)
@@ -3184,6 +3283,7 @@ async def _handle(
             click_timeout_ms=click_timeout_ms,
             clock=clock,
             sleep=sleep,
+            should_cancel=should_cancel,
         )
         if dismissed is not None:
             return dismissed
@@ -3196,9 +3296,11 @@ async def _handle(
             poll_s=poll_s,
             clock=clock,
             sleep=sleep,
+            should_cancel=should_cancel,
         )
         if reloaded_result is not None:
             return reloaded_result
+        _raise_if_cancelled(should_cancel)
         # T23：关闭/重载都失败后，回到作答前重新探测弹层（重载可能换了 DOM，旧快照不能用）。
         LOGGER.info("普通弹题关闭失败（%s），回到作答前重新探测弹层，改走真实鼠标作答 + 提交", close_note)
         refreshed = await _reprobe_quiz(page)
@@ -3219,6 +3321,7 @@ async def _handle(
         click_timeout_ms=click_timeout_ms,
         clock=clock,
         sleep=sleep,
+        should_cancel=should_cancel,
     )
     if close_note:
         result = replace(
@@ -3243,6 +3346,7 @@ async def answer_quiz(
     click_timeout_ms: int | None = None,
     clock: ClockFn | None = None,
     sleep: SleepFn | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> QuizResult:
     """按策略处理一道弹题，返回带人话原因的结论（不抛异常）。
 
@@ -3293,6 +3397,8 @@ async def answer_quiz(
         poll_s: 轮询间隔（秒，默认 QUIZ_POLL_S）。
         click_timeout_ms: 单次真实鼠标点击上限（毫秒，默认 QUIZ_CLICK_TIMEOUT_MS）。
         clock / sleep: 时钟与等待（测试注入虚拟时钟；生产默认单调时钟 + asyncio.sleep）。
+        should_cancel: R-03 控制回调（停止 / 暂停 / 时长上限）：在各等待点与每次点击/提交前
+            检查，命中立即返回 :attr:`QuizStatus.CANCELLED`（不是失败、不转人工）。
     """
     timer = clock or _default_clock
     waiter = sleep or _default_sleep
@@ -3327,6 +3433,15 @@ async def answer_quiz(
             click_timeout_ms=click_ms,
             clock=timer,
             sleep=waiter,
+            should_cancel=should_cancel,
+        )
+    except _QuizCancelled:
+        # R-03：停止/暂停打断弹题处理 — 立刻给出 CANCELLED 结论（调用方不归档、不转人工）
+        LOGGER.info("弹题自动处理被停止/暂停指令中断（不计失败）")
+        result = QuizResult(
+            status=QuizStatus.CANCELLED,
+            reason="弹题处理被停止/暂停指令中断（不是作答失败）",
+            quiz=quiz,
         )
     except Exception as err:  # noqa: BLE001 - 作答异常必须变成结论，不能炸掉播放循环
         LOGGER.warning("弹题自动处理出现未分类异常（转人工）：%s", err)
@@ -3336,7 +3451,11 @@ async def answer_quiz(
             quiz=quiz,
         )
     dump_path: Path | None = None
-    if not result.ok and dump_dir is not None:
+    if (
+        not result.ok
+        and result.status is not QuizStatus.CANCELLED
+        and dump_dir is not None
+    ):
         try:
             # T24：把作答结论与选中态读数写进 dump meta 的 note（info 字段，方便下次真机回溯）
             dump = await capture_quiz(
@@ -3568,4 +3687,3 @@ async def _capture_screenshot(
         warnings.append(f"截图失败：{type(err).__name__}: {err}")
         return None
     return path if path.exists() else None
-

@@ -3,16 +3,19 @@
 打包内容（顺序固定，便于人工核对）：
 
 * ``environment.txt``：应用版本 / 系统 / Python / Edge 版本 / 打包清单与跳过原因；
-* ``config.json``：运行配置，**所有密钥类字段替换成 ``***``**；
-* ``ai.json``：AI 配置，同样脱敏（只留 base_url / 模型名，密钥一个字都不进包）；
+* ``config.json``：运行配置，**密钥类字段替换成 ``***``，字符串内嵌凭据另行打码**；
+* ``ai.json``：AI 配置，同样按 key + 按值双层脱敏（base_url 的 userinfo / query 也打码）；
 * ``history.json``：运行历史（没跑过就跳过并记一行「不存在」）；
-* ``quiz-archive.jsonl``：弹题归档（同上）；
-* ``logs/*.jsonl``：跑过才有的运行日志（原样打包，排查问题时最有用）。
+* ``quiz-archive.jsonl``：弹题归档（逐行过同一套 scrub 后打包）；
+* ``logs/*.jsonl``：跑过才有的运行日志（逐行过同一套 scrub 后打包，绝不写原文）。
 
 两条硬规则：
 
 1. **绝不把密钥打进包里**：键名命中 ``api_key`` / ``token`` / ``secret`` / ``password`` /
-   ``cookie`` 一类的一律替换；配置文件不是合法 JSON 时**整份跳过**（连原文都不写进去，
+   ``cookie`` 一类的一律替换；字符串值里内嵌的 ``Bearer <token>``、``api_key=...``、
+   ``token=...``、``password=...``、URL 的 ``user:pass@`` 与 query 参数里的
+   ``key`` / ``token`` / ``secret`` / ``access_token`` 也由 :func:`scrub_text` 打码；
+   **日志与弹题归档逐行过同一套 scrub**；配置文件不是合法 JSON 时**整份跳过**（连原文都不写进去，
    宁可少一份材料，也不冒泄露风险）；
 2. **缺文件不能把导包弄挂**：文件不存在 / 读不出来只在 ``environment.txt`` 里记一行，
    包照常产出（用户点「导出诊断包」时最不想看到的就是又一个报错弹窗）。
@@ -35,6 +38,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import unquote
 
 from app.paths import log_dir, userdata_dir
 
@@ -50,6 +54,8 @@ __all__ = [
     "detect_edge_version",
     "redact_json_text",
     "redact_payload",
+    "scrub_jsonl_text",
+    "scrub_text",
 ]
 
 LOGGER = logging.getLogger(__name__)
@@ -73,6 +79,78 @@ _SECRET_KEY_RE: Final = re.compile(
 )
 #: 版本号目录名（``143.0.3650.79``），用于挑出 Edge 的最高版本。
 _VERSION_RE: Final = re.compile(r"^\d+(\.\d+)*$")
+#: URL 参数里按凭据处理的参数名（小写；连字符归一成下划线后比较）。
+_SENSITIVE_PARAM_NAMES: Final = frozenset(
+    {
+        "key",
+        "api_key",
+        "apikey",
+        "access_key",
+        "secret_key",
+        "private_key",
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "secret",
+        "client_secret",
+        "password",
+        "passwd",
+        "pwd",
+        "auth",
+        "authorization",
+        "cookie",
+        "credential",
+        "credentials",
+        "session",
+        "sessionid",
+        "session_id",
+        "signature",
+        "sig",
+    }
+)
+#: 参数名包含这些片段也按凭据处理（例如 x-api-token）。
+_SENSITIVE_PARAM_PARTS: Final = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "credential",
+    "signature",
+    "api_key",
+    "apikey",
+    "access_key",
+    "secret_key",
+    "private_key",
+    "session_id",
+)
+#: Bearer / Basic 认证信息（已经打码成 *** 的不重复处理）。
+_BEARER_RE: Final = re.compile(r"(?i)\b(Bearer|Basic)\s+(?!\*\*\*)[A-Za-z0-9._~+/=%:-]{3,}")
+#: 整行认证 / Cookie 头：从冒号后到行尾全部打码（头里常带 Bearer / SESSION=...）。
+_AUTH_HEADER_RE: Final = re.compile(
+    r"(?im)(?P<name>\b(?:proxy-authorization|authorization|set-cookie|cookie)\b)"
+    r"(?P<sep>\s*:\s*)[^\r\n]+"
+)
+#: URL 里的 scheme://userinfo@host（userinfo 可能是 user:pass 或 token）。
+_URL_USERINFO_RE: Final = re.compile(
+    r"(?P<scheme>\b[a-zA-Z][a-zA-Z0-9+.-]*://)(?P<userinfo>[^/\s@?#]+)@"
+)
+#: URL query / fragment 参数（name 与 value 都可能要打码）。
+_QUERY_PARAM_RE: Final = re.compile(
+    r"(?P<prefix>[?&#])(?P<name>[^=&#\s]+)=(?P<value>[^&#\s]*)"
+)
+#: 文本 / JSON 片段里的 api_key=...、"token": "..."、password: ... 等键值。
+_SECRET_KV_RE: Final = re.compile(
+    r"(?i)(?P<quote>[\"']?)\b(?P<name>"
+    r"api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|"
+    r"api[_-]?secret|client[_-]?secret|"
+    r"access[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"secret|token|password|passwd|pwd|credential|cookie|authorization|auth|key"
+    r")\b(?P=quote)(?P<sep>\s*[:=]\s*)"
+    r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;&\]\[}{)<>]+)"
+)
+#: 孤立的 sk-... 密钥（没有 api_key= 前缀时也能识别）。
+_SK_RE: Final = re.compile(r"\bsk-[A-Za-z0-9_-]{4,}")
 
 def _is_secret_key(key: object) -> bool:
     """键名是不是密钥类字段（``api_key`` / ``Authorization`` 这类）。
@@ -86,10 +164,78 @@ def _is_secret_key(key: object) -> bool:
     return bool(_SECRET_KEY_RE.search(str(key)))
 
 
+def _is_sensitive_param(name: str) -> bool:
+    """query 参数名是不是凭据类（大小写不敏感，连字符归一成下划线，支持百分号编码）。"""
+    normalized = unquote(name).strip().lower().replace("-", "_")
+    if normalized in _SENSITIVE_PARAM_NAMES:
+        return True
+    return any(part in normalized for part in _SENSITIVE_PARAM_PARTS)
+
+
+def _mask_query_param(match: re.Match[str]) -> str:
+    """把敏感 query / fragment 参数的值换成 ***，其余参数原样保留。"""
+    if not _is_sensitive_param(match.group("name")):
+        return match.group(0)
+    return f"{match.group('prefix')}{match.group('name')}={REDACTED}"
+
+
+def _mask_secret_kv(match: re.Match[str]) -> str:
+    """把 api_key=... 一类键值里的值换成 ***（保留键名与引号）。"""
+    quote = match.group("quote")
+    name = match.group("name")
+    sep = match.group("sep")
+    value = match.group("value")
+    value_quote = value[0] if value[:1] in ("'", '"') and value[-1:] == value[:1] else ""
+    masked = f"{value_quote}{REDACTED}{value_quote}" if value_quote else REDACTED
+    return f"{quote}{name}{quote}{sep}{masked}"
+
+
+def scrub_text(text: str) -> str:
+    """对任意字符串做「内嵌凭据」脱敏（与按 key 脱敏互为补充）。
+
+    覆盖：Bearer / Basic 认证、Authorization / Cookie 头、api_key=... / token=... /
+    password=... 一类键值、URL 的 user:pass@、query / fragment 里的 key / token /
+    secret / access_token 等参数，以及孤立的 sk-... 密钥。
+
+    非凭据文本（正常中文、URL 的 host/path、普通 query 参数）原样保留；重复调用结果不变。
+    """
+    if not text:
+        return text
+    cleaned = _URL_USERINFO_RE.sub(lambda m: f"{m.group('scheme')}{REDACTED}@", text)
+    cleaned = _QUERY_PARAM_RE.sub(_mask_query_param, cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(
+        lambda m: f"{m.group('name')}{m.group('sep')}{REDACTED}", cleaned
+    )
+    cleaned = _BEARER_RE.sub(lambda m: f"{m.group(1)} {REDACTED}", cleaned)
+    cleaned = _SECRET_KV_RE.sub(_mask_secret_kv, cleaned)
+    return _SK_RE.sub(REDACTED, cleaned)
+
+
+def scrub_jsonl_text(text: str) -> str:
+    """逐行脱敏 JSONL：合法 JSON 行按结构脱敏，其余行整行过 scrub_text。"""
+    lines = text.splitlines()
+    scrubbed: list[str] = []
+    for line in lines:
+        if not line.strip():
+            scrubbed.append(line)
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            scrubbed.append(scrub_text(line))
+        else:
+            scrubbed.append(json.dumps(redact_payload(data), ensure_ascii=False))
+    result = "\n".join(scrubbed)
+    if text.endswith(("\n", "\r")):
+        result += "\n"
+    return result
+
+
 def redact_payload(value: Any) -> Any:
-    """递归脱敏：密钥类键的值换成 :data:`REDACTED`，其余原样保留。
+    """递归脱敏：密钥类键的值换成 :data:`REDACTED`，任意字符串再过 :func:`scrub_text`。
 
     字典 / 列表都会走一遍（配置里嵌套一层 ``ai: {api_key: ...}`` 也照样挡得住）。
+    字符串值里内嵌的 Bearer / api_key=... / URL 凭据等由同一套 scrub 打码。
 
     Args:
         value: ``json.loads`` 出来的任意结构。
@@ -104,6 +250,8 @@ def redact_payload(value: Any) -> Any:
         }
     if isinstance(value, list):
         return [redact_payload(item) for item in value]
+    if isinstance(value, str):
+        return scrub_text(value)
     return value
 
 
@@ -300,7 +448,8 @@ def build_diagnostics_zip(
 
     archive_text = _read_text(payload.quiz_archive_path, notes, "弹题归档")
     if archive_text is not None:
-        contents["quiz-archive.jsonl"] = archive_text
+        contents["quiz-archive.jsonl"] = scrub_jsonl_text(archive_text)
+        notes.append("弹题归档：已逐行脱敏后打包")
 
     if payload.log_dir is not None:
         try:
@@ -313,7 +462,9 @@ def build_diagnostics_zip(
         for log_path in logs:
             log_text = _read_text(log_path, notes, f"运行日志 {log_path.name}")
             if log_text is not None:
-                contents[f"logs/{log_path.name}"] = log_text
+                contents[f"logs/{log_path.name}"] = scrub_jsonl_text(log_text)
+        if logs:
+            notes.append("运行日志：已逐行脱敏后打包")
 
     # 2) environment.txt 放最前面（解压后第一眼看到「这是什么、缺了什么」）
     versions = edge_version if edge_version is not None else detect_edge_version()
@@ -321,6 +472,7 @@ def build_diagnostics_zip(
     environment = _environment_text(
         {name: contents[name] for name in contents}, notes, edge_version=versions, now=moment
     )
+    environment = scrub_text(environment)
 
     # 3) 写临时文件再替换：导出中断不会留下半个包
     tmp_path = target.with_name(f"{target.name}.tmp")

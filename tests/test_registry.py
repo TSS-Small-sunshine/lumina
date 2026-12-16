@@ -72,45 +72,75 @@ def test_adapters_satisfy_protocol(adapter_cls: type) -> None:
     assert adapter.id and adapter.display_name
 
 
-def test_default_registry_selects_by_url_hint() -> None:
+def test_default_registry_registers_only_implemented_wisdom() -> None:
+    """P0-1：默认注册表只注册已实现课型（wisdom）；其余四类只登记为「暂不支持」。"""
     registry = build_default_registry()
-    assert len(registry) == 5
-    assert registry.ids() == ("hike", "fusion", "wisdom", "legacy", "ai_smart")
-    assert registry.detect("https://hike.zhihuishu.com/course/1").id == "hike"
-    assert registry.detect("https://fusioncourseh5.zhihuishu.com/x").id == "fusion"
+    assert len(registry) == 1
+    assert registry.ids() == ("wisdom",)
     assert registry.detect("https://studywisdomh5.zhihuishu.com/x").id == "wisdom"
-    assert registry.detect("https://studyh5.zhihuishu.com/videoStudy.html").id == "legacy"
+    # 已知但未实现的课型：detect 返回 None（不能拿到空壳适配器去抛 NotImplementedError）
+    assert registry.detect("https://hike.zhihuishu.com/course/1") is None
+    assert registry.detect("https://fusioncourseh5.zhihuishu.com/x") is None
+    assert registry.detect("https://studyh5.zhihuishu.com/videoStudy.html") is None
+    assert set(registry.unsupported_ids) == {"legacy", "fusion", "hike", "ai_smart"}
+    # 适配器代码仍在（接口测试仍覆盖），只是默认注册表不再注册空壳
+    assert len(ADAPTER_CLASSES) == 5
 
 
-def test_unknown_url_falls_back_in_documented_order() -> None:
-    """上游 default_order：wisdom → legacy → fusion；ai_smart 永不兜底。"""
+def test_unknown_url_falls_back_to_implemented_wisdom() -> None:
+    """上游 default_order 仍保留，但候选链只含已实现的 wisdom（未注册的不参与）。"""
     registry = build_default_registry()
     assert registry.detect(HUGE_URL) is None
     assert registry.resolve(HUGE_URL).id == "wisdom"
     chain = [adapter.id for adapter in registry.candidates(HUGE_URL)]
-    assert chain == ["wisdom", "legacy", "fusion"]
+    assert chain == ["wisdom"]
     assert "ai_smart" not in chain
+    assert "legacy" not in chain and "fusion" not in chain
 
 
-def test_probe_markers_can_identify_platform() -> None:
-    """URL 不含关键字时（真实融合课链接），靠探测标记命中。"""
+def test_probe_markers_identify_implemented_and_explain_unsupported() -> None:
+    """探测标记：已实现的 wisdom 可命中；未实现的 fusion/hike 给出「暂不支持」说明。"""
     registry = build_default_registry()
+    wisdom_probe = DetectionProbe(markers=frozenset({".child-info.hasvideo"}))
+    assert registry.detect(HUGE_URL, wisdom_probe).id == "wisdom"
     fusion_probe = DetectionProbe(markers=frozenset({".chapter-item"}))
-    assert registry.detect(HUGE_URL, fusion_probe).id == "fusion"
+    assert registry.detect(HUGE_URL, fusion_probe) is None
+    assert registry.candidates(HUGE_URL, fusion_probe) == ()
+    detail = registry.explain_unsupported(HUGE_URL, fusion_probe)
+    assert detail is not None and "该课型暂不支持" in detail and "fusion" in detail
+    with pytest.raises(UnsupportedPlatformError) as excinfo:
+        registry.resolve(HUGE_URL, fusion_probe)
+    assert "暂不支持" in str(excinfo.value)
     hike_probe = DetectionProbe(markers=frozenset({".file-item"}))
-    assert registry.resolve(HUGE_URL, hike_probe).id == "hike"
+    assert registry.detect(HUGE_URL, hike_probe) is None
+    assert "hike" in (registry.explain_unsupported(HUGE_URL, hike_probe) or "")
 
 
-def test_hike_is_exclusive_and_never_degrades() -> None:
+def test_hike_is_exclusive_and_unsupported_never_degrades_to_wisdom() -> None:
+    """hike 仍独占：命中已知未实现课型时不能用 fallback 猜成 wisdom 去跑。"""
     registry = build_default_registry()
     url = "https://hike.zhihuishu.com/course/1"
-    assert registry.resolve(url).id == "hike"
-    assert [adapter.id for adapter in registry.candidates(url)] == ["hike"]
+    assert registry.candidates(url) == ()
+    with pytest.raises(UnsupportedPlatformError) as excinfo:
+        registry.resolve(url)
+    assert "该课型暂不支持" in str(excinfo.value)
+    assert "hike" in str(excinfo.value)
+    assert "hike" in (registry.explain_unsupported(url) or "")
+    # 未知 URL（不命中任何未实现课型）仍按既有 fallback 选 wisdom
+    assert registry.resolve(HUGE_URL).id == "wisdom"
 
 
 def test_custom_fallback_order_is_respected() -> None:
-    registry = build_default_registry(fallback_order=("legacy",))
-    assert registry.resolve(HUGE_URL).id == "legacy"
+    """自定义 fallback_order 只在已注册（已实现）适配器里选。"""
+    registry = Registry(fallback_order=("legacy", "wisdom"))
+    legacy = FakeAdapter("legacy", hint="legacy.example")
+    registry.register(legacy)
+    assert registry.resolve(HUGE_URL) is legacy
+    default = build_default_registry(fallback_order=("legacy",))
+    # legacy 未注册：不得因为写在 fallback 里就被选中
+    assert default.candidates(HUGE_URL) == ()
+    with pytest.raises(UnsupportedPlatformError):
+        default.resolve(HUGE_URL)
 
 
 def test_resolve_raises_when_nothing_registered() -> None:

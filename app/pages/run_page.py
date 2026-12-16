@@ -26,19 +26,23 @@ catalog.detected 课程名、课型徽章、课时总数；进度环 / 课程进
 lesson.start     当前课时与序号（第 N 节 · 标题）、本节进度归零、清空平台读数
 lesson.progress  本节进度条 / 百分比 = platform_progress，附「平台 x% · mm:ss / mm:ss」
 lesson.retry     日志 WARN
-lesson.done      完成数 +1（课程进度环前进、待学 -1）、本节进度 100%、日志 OK
-lesson.failed    失败计数 +1、待学 -1、状态「有课时失败」、日志 ERROR
-overlay.detected / human.required  日志 WARN + 状态胶囊「需要你处理」
-course.done      状态「已完成」、暂停禁用
-run.finished     状态「已完成」/「已停止」、停表、往 history 追加一条并刷新「最近运行」
+lesson.done      完成数 +1（课程进度环前进）、本节进度 100%、日志 OK
+lesson.failed    失败计数 +1（待学不扣，失败数写 hint）、状态「有课时失败」、日志 ERROR
+overlay.detected / human.required  自动处理成功 / resolved → INFO（恢复「运行中」）；
+                 只有 await_human / rule_answer_failed 才 WARN +「需要你处理」
+course.done      按 stopped_reason 映射状态（有失败课时 → warn「已完成 · 有 N 节失败」）
+run.finished     按 stopped_reason 落准确结束态（completed→已完成；user_stopped→已停止；
+                 fatal_error / unsupported / auth_lost→「运行失败」error；time_limit→到时），
+                 停表、往 history 追加一条并刷新「最近运行」；线程收尾的 stop_detail 就地展示
 ================ ==========================================================
 
-按钮接线（T30 未改动，契约照旧）：
+按钮接线（T30 未改动，契约照旧；UI-03 文案统一为「跳过下一节」）：
 
 * 「开始」→ 读 app.config（设置页「运行」分组落盘的 userdata/config.json）→
-  worker.start_run(course_url, rate, mute, max_lessons, mode)；
+  校验课程链接非空 → worker.start_run(course_url, rate, mute, max_lessons, mode)；
+  被拒 / 惰性失败时清掉「正在启动浏览器…」占位、停表、按钮回到可点（UI-02）。
 * 「暂停 / 继续」→ worker.request_pause() / request_resume()，文案随状态切换；
-* 「停止」→ worker.request_stop()，「跳过本节」→ worker.request_skip()。
+* 「停止」→ worker.request_stop()，「跳过下一节」→ worker.request_skip()（课时边界生效）。
 
 worker 是一个替身友好的对象（只要带 started / finished / failed 信号和上面几个
 方法即可），真正的线程实现见 app.runner_worker.RunnerWorker；静态页面与测试都不会
@@ -49,11 +53,12 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -92,10 +97,13 @@ from app.history import (
     RunRecord,
     append_run,
     iso_now,
+    parse_time,
     recent,
     resolve_history_path,
     today_stats,
 )
+from app.history import load as load_history
+from app.history import save as save_history
 from app.pages.base import (
     Page,
     make_card,
@@ -104,8 +112,8 @@ from app.pages.base import (
     make_push_button,
     mono_font,
 )
+from app.paths import log_dir
 from core.events import StopReason
-from core.runner import RunStopCause
 
 #: 空闲态文案（首屏不显示任何假课程 / 假日志；点「开始」后由真实事件填充）
 IDLE_COURSE_TITLE: Final = "未开始"
@@ -142,6 +150,65 @@ STATE_STOPPING: Final = "stopping"
 ACTIVE_STATES: Final[frozenset[str]] = frozenset(
     {STATE_STARTING, STATE_RUNNING, STATE_PAUSED, STATE_STOPPING}
 )
+
+#: 结束原因（core.RunStopCause 与 core.events.StopReason 的并集）→ (状态胶囊文案, 状态)。
+#: run.finished 带的是 StopReason；线程收尾 RunState.stop_cause 更细（能区分连续失败 / 空计划）。
+STOP_VIEW_LABELS: Final[dict[str, tuple[str, str]]] = {
+    "completed": ("● 已完成", "ok"),
+    "user_stopped": ("● 已停止", "info"),
+    "browser_closed": ("● 已停止 · 浏览器被关闭", "info"),
+    "time_limit": ("● 已停止 · 到达时长上限", "info"),
+    "consecutive_failures": ("● 运行失败 · 连续失败", "error"),
+    "unsupported": ("● 运行失败 · 课型未支持", "error"),
+    "fatal_error": ("● 运行失败", "error"),
+    "auth_lost": ("● 运行失败 · 登录态失效", "error"),
+    "no_courses": ("● 未运行 · 没有课程链接", "warn"),
+    "empty_plan": ("● 未运行 · 没有待学课时", "warn"),
+}
+
+#: 历史徽章（最近运行表格）的短文案（状态列宽只有 56px）。
+STOP_BADGE_LABELS: Final[dict[str, tuple[str, str]]] = {
+    "completed": ("完成", "ok"),
+    "user_stopped": ("停止", "info"),
+    "browser_closed": ("停止", "info"),
+    "time_limit": ("到时", "info"),
+    "consecutive_failures": ("失败", "error"),
+    "unsupported": ("失败", "error"),
+    "fatal_error": ("失败", "error"),
+    "auth_lost": ("失败", "error"),
+    "no_courses": ("未完成", "warn"),
+    "empty_plan": ("未完成", "warn"),
+}
+
+
+def cause_text(cause: object) -> str:
+    """StopReason / RunStopCause / 普通字符串 → 小写值（None / 空 → 空串）。"""
+    if cause is None:
+        return ""
+    value = getattr(cause, "value", cause)
+    return str(value or "").strip().lower()
+
+
+def describe_stop(cause: object, *, failed: int = 0) -> tuple[str, str]:
+    """结束原因 → (状态胶囊文案, 状态)。
+
+    completed 但本轮有失败课时时不再给绿色 ok（改成 warn「已完成 · 有 N 节失败」）；
+    连续失败 / 致命失败 / 未支持 / 空计划都落 error 或 warn，并在页面上附 stop_detail。
+    """
+    text = cause_text(cause)
+    if text == "completed" and failed > 0:
+        return f"● 已完成 · 有 {failed} 节失败", "warn"
+    return STOP_VIEW_LABELS.get(text, ("● 已结束", "info"))
+
+
+def history_badge(cause: object, *, failed: int = 0) -> tuple[str, str]:
+    """历史记录的 stop_cause → (徽章短文案, 徽章状态)；旧记录（None）也不把失败说成完成。"""
+    text = cause_text(cause)
+    if text == "completed":
+        return ("有失败", "warn") if failed > 0 else ("完成", "ok")
+    if text in STOP_BADGE_LABELS:
+        return STOP_BADGE_LABELS[text]
+    return ("未完成", "warn") if failed > 0 else ("完成", "ok")
 
 
 def format_span(seconds: float) -> str:
@@ -225,6 +292,8 @@ class RunPage(ResponsivePage, Page):
         self._run_mode = "learn"
         self._run_started_wall: datetime | None = None
         self._last_config: AppConfig = AppConfig()
+        #: 这一轮的 run.finished 是否已经往 history 追加过一条（worker 收尾时据此更正 stop_cause）
+        self._history_recorded_for_run = False
         #: 最近一次 lesson.progress 的平台读数（None = 本轮还没读到，不拿 0 冒充）
         self._platform_progress: float | None = None
         #: 今日汇总缓存（history 读盘只发生在启动 / 收尾，不在每秒 tick 里）
@@ -248,6 +317,9 @@ class RunPage(ResponsivePage, Page):
             "human.required": self._on_human_required,
             "course.done": self._on_course_done,
             "run.finished": self._on_run_finished,
+            # 主窗口 / 课程页消费的事件：运行页只登记成 no-op，不把整段 pydantic repr 灌进日志
+            "account.detected": self._on_ignored_event,
+            "course.list": self._on_ignored_event,
         }
 
         #: 首屏是空状态（没有真实运行前不显示「运行中」的假状态）
@@ -302,6 +374,7 @@ class RunPage(ResponsivePage, Page):
         self.report_panel.exported.connect(self._on_export_done)
         self.report_panel.generated.connect(self._on_report_generated)
         self.export_button.clicked.connect(lambda: self.export_diagnostics())
+        self.open_logs_button.clicked.connect(self.open_logs_dir)
         # 订阅放最后：首屏空状态不会被事件处理干扰
         self.bus.subscribe(self._on_event)
         # 三档断点（宽窗口左右分栏，窄窗口上下叠；1180 下不允许横向滚动）
@@ -360,6 +433,11 @@ class RunPage(ResponsivePage, Page):
         meta_row.addWidget(self.lesson_label, 1)
         meta_row.addWidget(self.platform_label, 0)
         title_layout.addLayout(meta_row)
+        # 结束原因 / 启动失败原因（stop_detail、worker failed 消息）就地显示，不只藏在日志里
+        self.stop_detail_label = make_label("", "Muted", wrap=True)
+        self.stop_detail_label.setObjectName("StopDetail")
+        self.stop_detail_label.setVisible(False)
+        title_layout.addWidget(self.stop_detail_label)
         self.status_title_box = title_box
 
         # 右：状态胶囊 + 本次运行计时
@@ -389,8 +467,12 @@ class RunPage(ResponsivePage, Page):
         # FluentIcon.PAUSE 在本机图标字体里缺字（渲染成两个方框），PAUSE_BOLD 才是两条竖杠
         self.pause_button = make_push_button("暂停", "PrimaryButton", FluentIcon.PAUSE_BOLD)
         self.stop_button = make_push_button("停止", "SecondaryButton", FluentIcon.CANCEL)
+        # 文案与实际语义统一：core 在课时边界消费 skip，跳过的是「下一节」（不是立刻中止本节）。
         self.skip_button = make_push_button(
-            "跳过本节", "SecondaryButton", FluentIcon.CHEVRON_RIGHT
+            "跳过下一节", "SecondaryButton", FluentIcon.CHEVRON_RIGHT
+        )
+        self.skip_button.setToolTip(
+            "当前课时结束后跳过下一节（课时边界生效，不算失败）；已是最后一节时不生效"
         )
         self.start_button.clicked.connect(self.start_run)
         self.pause_button.clicked.connect(self._on_pause_clicked)
@@ -661,8 +743,8 @@ class RunPage(ResponsivePage, Page):
         )
         layout.addWidget(duration_label, 0)
 
-        stopped = record.stop_cause == StopReason.USER_STOPPED.value
-        badge = StatusBadge("停止" if stopped else "完成", state="info" if stopped else "ok")
+        badge_text, badge_state = history_badge(record.stop_cause, failed=record.failed)
+        badge = StatusBadge(badge_text, state=badge_state)
         badge.setFixedWidth(state_width)
         layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignRight)
         return row
@@ -682,15 +764,26 @@ class RunPage(ResponsivePage, Page):
             self.recent_body.addWidget(row)
             self.recent_rows.append(row)
         self.recent_empty_label.setVisible(not records)
-        self.recent_count_label.setText(f"近 7 天 · {len(records)} 次")
+        self.recent_count_label.setText(f"近 7 天 · {self._recent_week_count()} 次")
         self._update_stats()
+
+    def _recent_week_count(self) -> int:
+        """最近 7 天（按 started_at 本地时区）的轮次；不再拿「最近 5 条」冒充 7 天。"""
+        now = datetime.now().astimezone()
+        cutoff = now - timedelta(days=7)
+        count = 0
+        for record in load_history(self._history_path):
+            started = parse_time(record.started_at)
+            if started is not None and cutoff <= started <= now + timedelta(minutes=1):
+                count += 1
+        return count
 
     def _record_history(self, event: Any) -> None:
         """run.finished → 往 history 追加一条（历史是「真跑过」的唯一证据）。"""
         lessons_done = int(getattr(event, "lessons_done", 0) or 0)
         lessons_failed = int(getattr(event, "lessons_failed", 0) or 0)
         duration = float(getattr(event, "duration_s", 0.0) or 0.0)
-        stopped_reason = str(getattr(event, "stopped_reason", "") or "")
+        stopped_reason = cause_text(getattr(event, "stopped_reason", ""))
         course = self.course_title.text().strip()
         if course in (IDLE_COURSE_TITLE, STARTING_COURSE_TITLE, ""):
             course = ""
@@ -710,8 +803,39 @@ class RunPage(ResponsivePage, Page):
             stop_cause=stopped_reason or None,
             duration_s=duration or self._elapsed_s(),
         )
-        append_run(record, self._history_path)
+        self._history_recorded_for_run = append_run(record, self._history_path) is not None
         self._refresh_history_views()
+
+    def _sync_history_stop_cause(self, new_cause: str) -> None:
+        """worker 收尾的 state.stop_cause 比 run.finished 的 StopReason 更细，把刚写的那条同步。
+
+        core 把 EMPTY_PLAN / NO_COURSES 折成 StopReason.COMPLETED、把 CONSECUTIVE_FAILURES
+        折成 FATAL_ERROR；拿到细粒度 stop_cause 后更正刚追加的历史记录，徽章才不会说「完成」。
+        """
+        if not new_cause or not self._history_recorded_for_run:
+            return
+        records = load_history(self._history_path)
+        if not records:
+            return
+        last = records[-1]
+        if last.stop_cause == new_cause:
+            self._history_recorded_for_run = False
+            return
+        updated = RunRecord(
+            started_at=last.started_at,
+            mode=last.mode,
+            course_title=last.course_title,
+            platform_id=last.platform_id,
+            finished_at=last.finished_at,
+            planned=last.planned,
+            completed=last.completed,
+            failed=last.failed,
+            stop_cause=new_cause,
+            duration_s=last.duration_s,
+        )
+        if save_history([*records[:-1], updated], self._history_path):
+            self._history_recorded_for_run = False
+            self._refresh_history_views()
 
     @staticmethod
     def _time_text(started_at: str) -> str:
@@ -730,11 +854,24 @@ class RunPage(ResponsivePage, Page):
     # ---------- 按钮：开始 / 暂停 / 继续 / 停止 / 跳过 ----------
 
     def start_run(self) -> bool:
-        """点「开始」：读设置页落盘的配置 → 唤醒 worker → 进入运行态。"""
+        """点「开始」：先校验课程链接 → 让 worker 受理 → 成功后才切到「启动中」。
+
+        UI-02：被拒（worker 忙）或启动即失败时不清空上一轮显示、不留下「正在启动浏览器…」
+        和仍在走的计时器，按钮要立刻回到可再点。
+        """
         if self._state in ACTIVE_STATES:
             return False
         config = load_config(self._config_path)
-        self._reset_for_run(config)
+        if not config.course_url:
+            self._set_status("● 未开始 · 缺少课程链接", "warn")
+            self._set_stop_detail(
+                "请到「设置 → 运行」填写以 http:// 或 https:// 开头的课程播放页 URL。"
+            )
+            self._log(
+                "error",
+                "无法开始：课程链接为空或不是 http(s) 链接。请到「设置 → 运行」填写课程播放页 URL。",
+            )
+            return False
         worker = self._ensure_worker()
         self._worker_failed_during_start = False
         started = worker.start_run(
@@ -744,12 +881,19 @@ class RunPage(ResponsivePage, Page):
             max_lessons=config.max_lessons,
             mode=config.mode,
         )
-        if not started and not self._worker_failed_during_start:
-            self._state = STATE_IDLE
-            self._set_run_controls(False)
-            self._set_status("● 没有开始", "warn")
-            self._log("warn", "没能启动：已有一轮在跑，或课程链接不合法（见设置页「运行」分组）")
-        return bool(started)
+        if not started:
+            if not self._worker_failed_during_start:
+                # 被拒（worker 正忙）：回滚到可重试的空闲态（之前没改过页面显示，只需清占位 / 停表）。
+                self._recover_after_start_refused()
+                self._set_status("● 没有开始", "warn")
+                self._log(
+                    "warn",
+                    "没能启动：worker 正忙（例如正在刷新课程列表），请稍后再点「开始」。",
+                )
+            return False
+        # 成功受理后才清掉上一轮显示并进入「启动中」；被拒不抹掉上一轮的真实课程与日志。
+        self._reset_for_run(config)
+        return True
 
     def _on_pause_clicked(self) -> None:
         """暂停 / 继续（同一个按钮，文案切换）。"""
@@ -790,6 +934,31 @@ class RunPage(ResponsivePage, Page):
         if callable(method):
             method()
 
+    def _recover_after_start_refused(self) -> None:
+        """worker 拒收：停在可重试的空闲态（停表、按钮恢复、清掉启动占位）。"""
+        self._elapsed_timer.stop()
+        self._state = STATE_IDLE
+        self._set_run_controls(False)
+        self._clear_starting_placeholder()
+        self._update_timer()
+        self._update_stats()
+
+    def _clear_starting_placeholder(self) -> None:
+        """把「正在启动浏览器… / 准备中」这组占位清回空闲态（不覆盖已有的真实课程）。"""
+        if (
+            self.course_title.text().strip() == STARTING_COURSE_TITLE
+            or self.course_badge.text().strip() == "准备中"
+        ):
+            self.course_title.setText(IDLE_COURSE_TITLE)
+            self.course_badge.setText("空闲")
+            self.course_badge.setState("info")
+            self.lesson_label.setText("等待开始")
+            self.platform_label.setText("")
+            self._platform_progress = None
+            self._set_bar(self.lesson_bar, self.lesson_value_label, 0, "0%")
+            self._set_bar(self.course_bar, self.course_value_label, 0, "0 / 0")
+            self.ring.setValue(0)
+
     # ---------- worker 装配与生命周期信号 ----------
 
     def _ensure_worker(self) -> Any:
@@ -818,7 +987,7 @@ class RunPage(ResponsivePage, Page):
             self._mark_running()
 
     def _on_worker_finished(self, state: object) -> None:
-        """一轮真正收尾（线程结束）：放开按钮，按结束原因落最终文案。"""
+        """一轮真正收尾（线程结束）：放开按钮，按 stop_cause / stop_detail 落最终文案。"""
         self._elapsed_timer.stop()
         self._elapsed_frozen = self._elapsed_s()
         self._state = STATE_IDLE
@@ -830,10 +999,15 @@ class RunPage(ResponsivePage, Page):
             self._log("info", "本轮在启动阶段被停止：没有进入课时播放")
             return
         cause = getattr(state, "stop_cause", None)
-        if cause in (RunStopCause.USER_STOPPED, RunStopCause.BROWSER_CLOSED):
-            self._set_status("● 已停止", "info")
-        else:
-            self._set_status("● 已完成", "ok")
+        failed = int(getattr(state, "lessons_failed", 0) or 0)
+        text, state_name = describe_stop(cause, failed=failed)
+        self._set_status(text, state_name)
+        self._sync_history_stop_cause(cause_text(cause))
+        detail = str(getattr(state, "stop_detail", "") or "").strip()
+        if detail:
+            self._set_stop_detail(detail)
+            level = "error" if state_name == "error" else ("warn" if state_name == "warn" else "info")
+            self._log(level, f"结束原因：{detail}")
 
     def _on_worker_failed(self, message: str) -> None:
         """异常/可读失败：落 ERROR 日志 + 「运行失败」胶囊，按钮回到可重试状态。"""
@@ -847,12 +1021,19 @@ class RunPage(ResponsivePage, Page):
         self._elapsed_frozen = self._elapsed_s()
         self._state = STATE_IDLE
         self._set_run_controls(False)
+        # 启动阶段失败时把「正在启动浏览器… / 准备中」清回空闲，别让页面继续假装在启动。
+        self._clear_starting_placeholder()
         self._update_timer()
         self._update_stats()
         self._set_status("● 运行失败", "error")
+        self._set_stop_detail(message)
         self._log("error", f"运行失败：{message}")
 
     # ---------- 事件流 ----------
+
+    def _on_ignored_event(self, event: object) -> None:
+        """运行页不展示的事件（主窗口 / 课程页消费）：不往日志面板倒 pydantic repr。"""
+        return None
 
     def _on_event(self, event: object) -> None:
         """事件入口（主线程）：按 kind 分发；未知 kind 只记一行 INFO，绝不抛。"""
@@ -947,7 +1128,9 @@ class RunPage(ResponsivePage, Page):
 
     def _on_lesson_done(self, event: Any) -> None:
         title = str(getattr(event, "lesson_title", "") or "")
-        progress = float(getattr(event, "platform_progress", 100.0) or 100.0)
+        raw_progress = getattr(event, "platform_progress", None)
+        # 0.0 是合法读数，不能被 or 吞成 100；只有 None 才按「未给」按 100 处理。
+        progress = 100.0 if raw_progress is None else float(raw_progress)
         duration = float(getattr(event, "duration_s", 0.0) or 0.0)
         self._done += 1
         self._platform_progress = progress
@@ -978,8 +1161,25 @@ class RunPage(ResponsivePage, Page):
         text = f"课中干扰：{overlay} → {action}"
         if detail:
             text += f"（{detail}）"
+        # 自动处理成功 / 已恢复是 info，不该把状态胶囊挂成黄色「需要你处理」到本节结束。
+        if action in ("rule_answer", "quiz_reload_resume"):
+            self._log("info", text)
+            return
+        if action == "resolved":
+            self._log("info", text)
+            self._restore_status_after_overlay()
+            return
         self._log("warn", text)
         self._set_status("● 需要你处理", "warn")
+
+    def _restore_status_after_overlay(self) -> None:
+        """干扰消失后，把状态胶囊恢复成当前状态对应的文案（不再挂着「需要你处理」）。"""
+        if self._state == STATE_RUNNING:
+            self._set_status("● 运行中", "running")
+        elif self._state == STATE_PAUSED:
+            self._set_status("● 已暂停", "warn")
+        elif self._state == STATE_STOPPING:
+            self._set_status("● 正在停止…", "warn")
 
     def _on_human_required(self, event: Any) -> None:
         reason = str(getattr(event, "reason", "") or "")
@@ -995,6 +1195,7 @@ class RunPage(ResponsivePage, Page):
         completed = int(getattr(event, "completed", 0) or 0)
         failed = int(getattr(event, "failed", 0) or 0)
         duration = float(getattr(event, "duration_s", 0.0) or 0.0)
+        reason = getattr(event, "stopped_reason", StopReason.COMPLETED)
         # course.done.total 是「本次计划」的节数；课程总课时仍以 catalog.detected 为准，
         # 否则课程进度环会在按 max_lessons 截断时被换成计划数（分母变小、进度虚高）。
         if self._lesson_total <= 0:
@@ -1007,25 +1208,27 @@ class RunPage(ResponsivePage, Page):
             "info",
             f"课程结束：完成 {completed}/{total}，失败 {failed}，用时 {format_span(duration)}",
         )
-        self._set_status("● 已完成", "ok")
+        text, state_name = describe_stop(reason, failed=failed)
+        self._set_status(text, state_name)
         self.pause_button.setEnabled(False)
 
     def _on_run_finished(self, event: Any) -> None:
-        """run.finished 是整轮的唯一收尾事件：状态落「已完成」或「已停止」。"""
-        stopped_reason = str(getattr(event, "stopped_reason", "") or "")
+        """run.finished 是整轮的唯一收尾事件：按 stopped_reason 落准确结束态 + 原因。"""
+        stopped_reason = getattr(event, "stopped_reason", "") or ""
         lessons_done = int(getattr(event, "lessons_done", 0) or 0)
         lessons_failed = int(getattr(event, "lessons_failed", 0) or 0)
         duration = float(getattr(event, "duration_s", 0.0) or 0.0)
-        stopped = stopped_reason == StopReason.USER_STOPPED.value
+        text, state_name = describe_stop(stopped_reason, failed=lessons_failed)
         self._elapsed_timer.stop()
         self._elapsed_frozen = self._elapsed_s()
         self._update_timer()
-        self._set_status("● 已停止" if stopped else "● 已完成", "info" if stopped else "ok")
+        self._set_status(text, state_name)
         self.pause_button.setEnabled(False)
         self.stop_button.setEnabled(False)
-        tail = "已停止" if stopped else "已完成"
+        tail = text.removeprefix("● ")
+        level = "error" if state_name == "error" else ("warn" if state_name == "warn" else "info")
         self._log(
-            "info",
+            level,
             f"运行结束：{tail} · 完成 {lessons_done} 节 · 失败 {lessons_failed} 节 · "
             f"用时 {format_span(duration or self._elapsed_s())}",
         )
@@ -1039,6 +1242,10 @@ class RunPage(ResponsivePage, Page):
         self._state = STATE_STARTING
         self._last_config = config
         self._run_mode = config.mode
+        self._set_stop_detail("")
+        self._history_recorded_for_run = False
+        # 复习模式的口径是「本轮计划」而不是「待学」：标签跟着模式走，避免两个词混用。
+        self.stats[1].label_label.setText("本轮计划" if config.is_review else "待学课时")
         self._run_started_wall = datetime.now().astimezone()
         self._lesson_total = 0
         self._completed_base = 0
@@ -1096,6 +1303,12 @@ class RunPage(ResponsivePage, Page):
         self.status_pill.setText(text)
         self.status_pill.setState(state)
 
+    def _set_stop_detail(self, detail: str) -> None:
+        """结束原因 / 失败原因就地显示（空串 = 隐藏）。"""
+        text = (detail or "").strip()
+        self.stop_detail_label.setText(f"原因：{text}" if text else "")
+        self.stop_detail_label.setVisible(bool(text))
+
     @staticmethod
     def _set_bar(bar: QProgressBar, label: QLabel, value: int, text: str) -> None:
         """更新一条进度（值夹到 0~100，右侧数值文本一起换）。"""
@@ -1103,15 +1316,24 @@ class RunPage(ResponsivePage, Page):
         label.setText(text)
 
     def _update_course_progress(self) -> None:
-        """课程进度 = 目录已完成数 + 本次完成数 / 课时总数（进度环与课程进度条同源）。"""
+        """课程进度：学习模式=目录已完成 + 本轮完成 / 总课时；复习模式=本轮完成 / 本轮计划。
+
+        UI-12：复习模式的 pending_count 本来就是「全部重跑的计划数」，再加 completed_base
+        会立刻超过总课时、一开跑就 100%；所以复习模式只用本轮语义。
+        """
         total = self._lesson_total
-        completed = self._completed_base + self._done
-        if total > 0:
-            percent = round(min(completed, total) * 100 / total)
-            text = f"{min(completed, total)} / {total}"
+        if self._run_mode == "review" and self._pending_total > 0:
+            done = min(self._done, self._pending_total)
+            percent = round(done * 100 / self._pending_total)
+            text = f"{done} / {self._pending_total}"
         else:
-            percent = 0
-            text = "0 / 0"
+            completed = self._completed_base + self._done
+            if total > 0:
+                percent = round(min(completed, total) * 100 / total)
+                text = f"{min(completed, total)} / {total}"
+            else:
+                percent = 0
+                text = "0 / 0"
         self.ring.setValue(percent)
         self._set_bar(self.course_bar, self.course_value_label, percent, text)
         # 计划节数：优先用目录给的待学数，受「单次最多课时数」截断；都没有就退回总课时。
@@ -1121,7 +1343,10 @@ class RunPage(ResponsivePage, Page):
             self._planned_lessons = min(planned, limit) if limit > 0 else planned
 
     def _update_stats(self) -> None:
-        """两个关键统计：今日已学（history 汇总）/ 待学课时（目录待学 - 本次完成失败）。"""
+        """两个关键统计：今日已学（history 汇总）/ 待学课时（只扣本轮完成，不扣失败）。
+
+        UI-13：失败课时下次仍是待学，不能从「待学课时」里扣掉；失败数写进 hint 单独展示。
+        """
         today = self._today
         self.stats[0].setValue(format_span(today.today_seconds))
         if today.today_runs:
@@ -1130,9 +1355,12 @@ class RunPage(ResponsivePage, Page):
             self.stats[0].setHint("历史记录")
         total = self._lesson_total
         if total > 0:
-            pending = max(self._pending_total - self._done - self._failed, 0)
+            pending = max(self._pending_total - self._done, 0)
             self.stats[1].setValue(str(pending))
-            self.stats[1].setHint(f"共 {total} 节")
+            hint = f"共 {total} 节"
+            if self._failed:
+                hint += f" · 失败 {self._failed} 节"
+            self.stats[1].setHint(hint)
         else:
             self.stats[1].setValue("—")
             self.stats[1].setHint("等待目录")
@@ -1199,6 +1427,29 @@ class RunPage(ResponsivePage, Page):
         courses = int(getattr(totals, "course_count", 0) or 0)
         quizzes = int(getattr(totals, "quiz_total", 0) or 0)
         self._log("info", f"学习报告已生成：{courses} 门课 · 弹题 {quizzes} 题")
+
+    # ---------- 打开日志目录（UI-06） ----------
+
+    def logs_dir(self) -> Path:
+        """日志目录：默认 :func:`app.paths.log_dir`；测试注入配置时落在配置目录旁的 logs/。"""
+        if self._config_path is None:
+            return log_dir()
+        return Path(self._config_path).parent / "logs"
+
+    def open_logs_dir(self) -> bool:
+        """「打开日志目录」：没有就创建，再用系统文件管理器打开（失败写 error 日志）。"""
+        target = self.logs_dir()
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            self._log("error", f"打开日志目录失败：{err}")
+            return False
+        opened = bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.resolve()))))
+        if opened:
+            self._log("info", f"已打开日志目录：{target}")
+        else:
+            self._log("warn", f"无法打开日志目录：{target}（可手动到该路径查看）")
+        return opened
 
     # ---------- 导出诊断包（T32） ----------
 

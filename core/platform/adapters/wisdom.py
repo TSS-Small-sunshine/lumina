@@ -1408,6 +1408,31 @@ def _describe_overlays(overlays: Sequence[Overlay]) -> str:
         return "页面有需要人工处理的干扰层"
     parts = [f"{overlay.kind.value}：{overlay.detail or overlay.handle}" for overlay in overlays]
     return f"页面有需要人工处理的干扰层（{'；'.join(parts)}）"
+
+
+async def _bounding_box_with_timeout(node: Any, timeout_ms: int) -> Any:
+    """读 ``bounding_box`` 并显式传 timeout（R-02），并用 ``asyncio.wait_for`` 封顶真实等待。
+
+    不传 timeout 的 Playwright ``Locator.bounding_box()`` 会用会话默认 30s：重载后旧节点
+    被替换 / 选择器缺失时会白等 30s，让 ``ACTIVATE_TIMEOUT_MS=6s`` 的整次激活预算失效。
+    这里传当次动作的毫秒预算；只接受无参 ``bounding_box()`` 的假对象退回无参调用。
+    """
+    budget_ms = max(1, int(timeout_ms))
+    guard_s = budget_ms / 1000.0 + 1.0
+
+    async def _call() -> Any:
+        try:
+            return await _maybe_await(node.bounding_box(timeout=budget_ms))
+        except TypeError:
+            return await _maybe_await(node.bounding_box())
+
+    try:
+        return await asyncio.wait_for(_call(), timeout=guard_s)
+    except TimeoutError:
+        LOGGER.debug("bounding_box 超时（%dms），按没有几何处理", budget_ms)
+        return None
+
+
 async def _locator_overlay_visible(
     page: object, selector: str, viewport: tuple[int, int] | None
 ) -> bool:
@@ -1427,7 +1452,7 @@ async def _locator_overlay_visible(
             visible = bool(await _maybe_await(node.is_visible()))
             if not visible:
                 continue
-            box = await _maybe_await(node.bounding_box())
+            box = await _bounding_box_with_timeout(node, CLICK_TIMEOUT_MS)
             if _box_in_viewport(box if isinstance(box, Mapping) else None, viewport):
                 return True
     except Exception as err:  # noqa: BLE001 - 兜底判定失败按「没有遮挡」处理（不能反过来堵死激活）
@@ -1777,7 +1802,8 @@ class WisdomAdapter(BaseCourseAdapter):
         for _ in range(POPUP_CLOSE_ATTEMPTS):
             if loop.time() >= deadline:
                 break
-            target = await self._first_popup_close(page)
+            remaining_ms = max(1, int((deadline - loop.time()) * 1000))
+            target = await self._first_popup_close(page, timeout_ms=remaining_ms)
             if target is None:
                 break
             try:
@@ -1790,7 +1816,9 @@ class WisdomAdapter(BaseCourseAdapter):
                 await asyncio.sleep(settle)
         return closed
 
-    async def _first_popup_close(self, page: CatalogPage) -> Any | None:
+    async def _first_popup_close(
+        self, page: CatalogPage, *, timeout_ms: int = CLICK_TIMEOUT_MS
+    ) -> Any | None:
         """找第一个「可见且在视口内」的弹窗关闭按钮。"""
         locator = page.locator(POPUP_CLOSE_SELECTOR)
         count = await locator.count()
@@ -1799,7 +1827,8 @@ class WisdomAdapter(BaseCourseAdapter):
             node = locator.nth(index)
             if not await node.is_visible():
                 continue
-            if not _box_in_viewport(await node.bounding_box(), viewport):
+            box = await _bounding_box_with_timeout(node, timeout_ms)
+            if not _box_in_viewport(box if isinstance(box, Mapping) else None, viewport):
                 continue
             return node
         return None
@@ -1859,7 +1888,7 @@ class WisdomAdapter(BaseCourseAdapter):
         """
         await self._scroll_into_view(target, timeout_ms)
         mouse = getattr(page, "mouse", None)
-        bbox = await target.bounding_box()
+        bbox = await _bounding_box_with_timeout(target, timeout_ms)
         if mouse is None or bbox is None:
             # 假页 / 元素没有几何信息：退到 Playwright locator.click（它同样发真实鼠标事件）。
             await target.click(timeout=timeout_ms)
@@ -1869,7 +1898,7 @@ class WisdomAdapter(BaseCourseAdapter):
         if hit is not None and not hit.get("self"):
             # 遮罩挡住（常见：提醒弹窗刚弹出来）→ 先关一次弹窗再复核。
             await self.dismiss_known_popups(page, budget_ms=CLICK_TIMEOUT_MS)
-            bbox = await target.bounding_box()
+            bbox = await _bounding_box_with_timeout(target, timeout_ms)
             if bbox is None:
                 raise WisdomActivateBlockedError(f"{strategy}: 课时节点滚出视口，点不到")
             center = _box_center(bbox)
@@ -1941,7 +1970,7 @@ class WisdomAdapter(BaseCourseAdapter):
 
     async def _click_locator(self, page: CatalogPage, target: Any, *, timeout_ms: int) -> None:
         """点一个 locator：有 mouse 就点中心（真实事件），否则用它自己的 click。"""
-        bbox = await target.bounding_box()
+        bbox = await _bounding_box_with_timeout(target, timeout_ms)
         mouse = getattr(page, "mouse", None)
         if mouse is None or bbox is None:
             await target.click(timeout=timeout_ms)

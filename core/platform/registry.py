@@ -28,6 +28,7 @@ __all__ = [
     "DEFAULT_ADAPTER_IDS",
     "DEFAULT_FALLBACK_ORDER",
     "DuplicateAdapterError",
+    "IMPLEMENTED_ADAPTER_IDS",
     "Registry",
     "UnsupportedPlatformError",
     "build_default_registry",
@@ -38,6 +39,10 @@ DEFAULT_FALLBACK_ORDER: tuple[str, ...] = ("wisdom", "legacy", "fusion")
 
 #: 首发五类课型（需求 D15），顺序无关，仅用于自检/UI 展示。
 DEFAULT_ADAPTER_IDS: tuple[str, ...] = ("legacy", "wisdom", "fusion", "hike", "ai_smart")
+#: 已经实现、可以自动跑的课型（P0-1）：只注册这些。其余适配器代码保留，但只登记为
+#: 「已知但暂不支持」，默认注册表不注册 —— 避免识别到空壳适配器后抛 NotImplementedError
+#: 把整轮判成 FATAL_ERROR，而是给出明确的 UNSUPPORTED「该课型暂不支持」。
+IMPLEMENTED_ADAPTER_IDS: tuple[str, ...] = ("wisdom",)
 
 
 class DuplicateAdapterError(ValueError):
@@ -47,11 +52,15 @@ class DuplicateAdapterError(ValueError):
 class UnsupportedPlatformError(LookupError):
     """URL 与所有候选都不匹配：课程不在首发支持范围内。"""
 
-    def __init__(self, url: str, tried: Iterable[str]) -> None:
+    def __init__(self, url: str, tried: Iterable[str], *, detail: str | None = None) -> None:
         self.url = url
         self.tried = tuple(tried)
-        joined = ", ".join(self.tried) or "无候选"
-        super().__init__(f"无法识别课型：{url}（已尝试 {joined}）")
+        self.detail = detail
+        if detail:
+            super().__init__(detail)
+        else:
+            joined = ", ".join(self.tried) or "无候选"
+            super().__init__(f"无法识别课型：{url}（已尝试 {joined}）")
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,12 +76,14 @@ class Registry:
     优先级：``priority`` 越小越先被选；相同优先级按注册顺序。
     """
 
-    __slots__ = ("_entries", "_fallback_order", "_seq")
+    __slots__ = ("_entries", "_fallback_order", "_seq", "_unsupported")
 
     def __init__(self, fallback_order: Iterable[str] = DEFAULT_FALLBACK_ORDER) -> None:
         self._entries: dict[str, _Entry] = {}
         self._fallback_order: tuple[str, ...] = tuple(fallback_order)
         self._seq = 0
+        #: 已识别但尚未实现的课型适配器（只用于给出「暂不支持」的解释，不参与 detect/resolve）
+        self._unsupported: list[CourseAdapter] = []
 
     # ---- 注册 / 查询 -------------------------------------------------------
     def register(
@@ -95,6 +106,44 @@ class Registry:
     def unregister(self, adapter_id: str) -> None:
         """注销适配器（不存在时静默，方便测试清理）。"""
         self._entries.pop(adapter_id, None)
+
+    def register_unsupported(self, adapter: CourseAdapter) -> CourseAdapter:
+        """登记一个「已知但尚未实现」的课型（不参与 detect；只用于给出明确的不支持说明）。"""
+        adapter_id = getattr(adapter, "id", "")
+        if not adapter_id:
+            raise ValueError("适配器必须有非空 id")
+        self._unsupported = [item for item in self._unsupported if item.id != adapter_id]
+        self._unsupported.append(adapter)
+        return adapter
+
+    @property
+    def unsupported_ids(self) -> tuple[str, ...]:
+        """已识别但尚未实现的课型 id。"""
+        return tuple(item.id for item in self._unsupported)
+
+    def unsupported_for(
+        self, url: str, probe: DetectionProbe | None = None
+    ) -> CourseAdapter | None:
+        """URL / 探测是否命中「已知但未实现」的课型；命中返回那个适配器（仅用于解释）。"""
+        hits = [item for item in self._unsupported if item.matches(url, probe)]
+        for adapter in hits:
+            if getattr(adapter, "exclusive", False):
+                return adapter
+        return hits[0] if hits else None
+
+    def explain_unsupported(
+        self, url: str, probe: DetectionProbe | None = None
+    ) -> str | None:
+        """命中「已知但未实现」课型时返回人话说明；不是这种 URL 返回 ``None``。"""
+        adapter = self.unsupported_for(url, probe)
+        if adapter is None:
+            return None
+        supported = "、".join(self.ids()) or "（无）"
+        name = getattr(adapter, "display_name", "") or adapter.id
+        return (
+            f"该课型暂不支持：{name}（{adapter.id}）；当前仅支持：{supported}。"
+            "该课型的适配器尚未实现，本轮没有开始学习"
+        )
 
     def get(self, adapter_id: str) -> CourseAdapter:
         """按 id 取适配器；不存在抛 ``KeyError``。"""
@@ -154,6 +203,9 @@ class Registry:
         for adapter in hits:
             if getattr(adapter, "exclusive", False):
                 return (adapter,)
+        if not hits and self.unsupported_for(url, probe) is not None:
+            # 能识别成「已知但未实现」的课型：不靠 fallback 猜成 wisdom（那会跑错课型）
+            return ()
         order = tuple(fallback_order) if fallback_order is not None else self._fallback_order
         chain: list[CourseAdapter] = list(hits)
         seen = {adapter.id for adapter in chain}
@@ -180,6 +232,9 @@ class Registry:
         """选出一个适配器；一个都没有时抛 :class:`UnsupportedPlatformError`。"""
         chain = self.candidates(url, probe, fallback_order=fallback_order)
         if not chain:
+            detail = self.explain_unsupported(url, probe)
+            if detail is not None:
+                raise UnsupportedPlatformError(url, self.ids(), detail=detail)
             raise UnsupportedPlatformError(url, self.ids())
         return chain[0]
 
@@ -188,9 +243,13 @@ class Registry:
 
 
 def build_default_registry(*, fallback_order: Iterable[str] = DEFAULT_FALLBACK_ORDER) -> Registry:
-    """首发五类课型的注册表（T5 直接拿去用）。
+    """默认注册表：**只注册已实现的课型**（P0-1：当前只有 wisdom）。
 
-    优先级：URL 特征最明确的 hike/fusion 在前，wisdom/legacy 居中，ai_smart 最后。
+    其余四类（legacy / fusion / hike / ai_smart）适配器代码保留、并登记为「已知但未实现」；
+    命中它们的 URL 时 :meth:`Registry.detect` 仍返回 ``None``，但 :meth:`Registry.resolve`
+    与 :meth:`Registry.explain_unsupported` 会给出「该课型暂不支持」的明确说明，Runner 据此
+    以 ``RunStopCause.UNSUPPORTED`` 收尾（而不是让空壳适配器抛 NotImplementedError →
+    FATAL_ERROR）。新增已实现课型时把它加进 :data:`IMPLEMENTED_ADAPTER_IDS` 即可。
     """
     from core.platform.adapters import ADAPTER_CLASSES
 
@@ -198,5 +257,8 @@ def build_default_registry(*, fallback_order: Iterable[str] = DEFAULT_FALLBACK_O
     priorities = {"hike": 10, "fusion": 20, "wisdom": 30, "legacy": 40, "ai_smart": 90}
     for adapter_cls in ADAPTER_CLASSES:
         adapter = adapter_cls()
-        registry.register(adapter, priority=priorities.get(adapter.id, 100))
+        if adapter.id in IMPLEMENTED_ADAPTER_IDS:
+            registry.register(adapter, priority=priorities.get(adapter.id, 100))
+        else:
+            registry.register_unsupported(adapter)
     return registry

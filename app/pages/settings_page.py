@@ -11,9 +11,11 @@
   这里只要保证内容的最小宽度不超过视口（三档宽度都由 tests/test_pages.py 断言
   `horizontalScrollBar().maximum() == 0`）。
 
-「运行」分组的改动仍然**改动即落盘** `userdata/config.json`，运行页点「开始」时读的就是
-这份（见 :mod:`app.config`）；其余分组仍是静态展示。已有的「活」行为照旧：AI 总开关
-控制下方字段可用性（需求 D07）、主题开关由主窗口接线（Ctrl+J / 标题栏按钮同步）。
+真正接线的分组：**「运行」**（课程链接 / 播放倍速 / 模式 / 单次最多课时数 / 静音，改动即
+落盘 `userdata/config.json`，运行页点「开始」时读这份）、**「AI 服务」**（写 `userdata/ai.json`）
+与主题开关。浏览器 / 凭证 / 调度 / 日志等尚未实现的控件一律禁用并标注「未实现」，
+不给「能改」的错觉；S-05 起文案如实说明「API Key 仅本机可逆混淆（非加密）、登录 cookie
+明文保存在 userdata/、诊断包含个人信息需自行确认」。
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -57,6 +60,7 @@ from app.pages.base import (
     make_section_card,
     mono_font,
 )
+from app.paths import userdata_dir
 from app.theme import is_dark
 from app.workers import AsyncWorker
 from core.ai import AiClient, AiConfig, load_ai_config
@@ -152,7 +156,7 @@ def _slider(minimum: int, maximum: int, value: int, *, width: int = 200) -> Slid
 
 
 def _value_label(text: str) -> QLabel:
-    """右对齐的等宽小字，用于「Windows DPAPI」「1.8x」这类只读值。"""
+    """右对齐的等宽小字，用于「1.8x」「未加密（明文）」这类只读值。"""
     label = make_label(text, "Muted")
     label.setFont(mono_font(12))
     label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -176,7 +180,7 @@ class SettingsPage(ResponsivePage, Page):
 
     page_id = "SettingsPage"
     page_title = "设置"
-    page_subtitle = "所有改动即时生效，无需重启"
+    page_subtitle = "「运行」「AI 服务」改完即保存；标有「未实现」的项暂不生效"
 
     #: AI 配置已落盘（主窗口据此让资料页重读 ai.json，不必重启）
     ai_config_saved = Signal()
@@ -223,8 +227,8 @@ class SettingsPage(ResponsivePage, Page):
             self.body.addWidget(card)
 
         note = make_label(
-            "「运行」写入 userdata/config.json，「AI 服务」写入 userdata/ai.json，都是改完即生效；"
-            "外观 / 播放 / 调度里的其余开关仍是静态展示。",
+            "「运行」写入 userdata/config.json，「AI 服务」写入 userdata/ai.json，改完即保存；"
+            "标有「未实现」的开关 / 下拉只是占位，当前版本不会生效（隐藏或禁用，不会悄悄改配置）。",
             "Muted",
             wrap=True,
         )
@@ -280,44 +284,51 @@ class SettingsPage(ResponsivePage, Page):
     # ---------- 播放 ----------
 
     def _build_playback_group(self) -> QFrame:
+        """播放相关：只保留真正接线的「静音播放」；未实现的开关禁用并标注。
+
+        播放倍速统一到「运行」分组的 rate_slider（同一份 userdata/config.json），
+        这里不再放第二套互相矛盾的倍速控件。
+        """
         card, layout = make_section_card("播放")
-        self.mute_switch = _switch(checked=True)
-        self.speed_slider = _slider(100, 180, 180)
-        self.speed_value = _value_label("1.8x")
-        self.speed_slider.valueChanged.connect(self._on_speed_changed)
+        config = load_config(self._config_path)
+        # 静音开关必须读已保存的 config.mute，不能写死 True（否则改任一运行设置都会把 mute 覆盖回 True）。
+        self.mute_switch = _switch(checked=config.mute)
         self.autoplay_overlay_switch = _switch(checked=True)
-        self.captcha_switch = _switch(checked=True)
+        self.autoplay_overlay_switch.setEnabled(False)
+        self.autoplay_overlay_switch.setToolTip("未实现：当前版本始终按内置规则自动处理弹题，开关不生效")
+        self.captcha_switch = _switch(checked=False)
+        self.captcha_switch.setEnabled(False)
+        self.captcha_switch.setToolTip("未实现：人机验证只在运行页显示「需要你处理」，暂无弹窗 / 提示音")
         add_adaptive_rows(
             layout,
             [
-                self._row("静音播放", "不影响其他声音输出", self.mute_switch),
                 self._row(
-                    "播放倍速",
-                    "平台上限 1.8x，超过会被打回",
-                    _inline(self.speed_slider, self.speed_value),
+                    "静音播放",
+                    "传给播放层；改完即保存到 config.json（重开页面仍读这份）",
+                    self.mute_switch,
                 ),
                 self._row(
-                    "自动处理弹题",
-                    "识别课中弹题并作答，失败则暂停等待",
+                    "自动处理弹题（未实现）",
+                    "当前版本始终按内置规则自动作答，这个开关禁用、不生效",
                     self.autoplay_overlay_switch,
                 ),
                 self._row(
-                    "人机验证提醒",
-                    "检测到验证时弹窗 + 提示音，解完自动继续",
+                    "人机验证提醒（未实现）",
+                    "弹窗 / 提示音尚未实现；验证出现时只在运行页状态胶囊显示「需要你处理」并等待",
                     self.captcha_switch,
                 ),
             ],
         )
         return card
 
-    def _on_speed_changed(self, value: int) -> None:
-        """滑块值（100–180）显示成 1.0x–1.8x。"""
-        self.speed_value.setText(f"{value / 100:.1f}x")
-
     # ---------- 运行 ----------
 
     def _build_run_group(self) -> QFrame:
-        """「运行」分组：运行页点「开始」时读的就是这四项（落盘 userdata/config.json）。"""
+        """「运行」分组：运行页点「开始」时读的就是这几项（落盘 userdata/config.json）。
+
+        只有真正写入 config.json 并被运行页消费的控件才保持可编辑（课程链接 / 播放倍速 /
+        模式 / 单次最多课时数 / 静音）；浏览器、凭证、调度等未实现项一律禁用并标「未实现」。
+        """
         card, layout = make_section_card("运行")
         config = load_config(self._config_path)
 
@@ -326,7 +337,7 @@ class SettingsPage(ResponsivePage, Page):
             placeholder="https://... 课程播放页链接",
             width=520,
         )
-        # 默认链接很长：光标归位，让输入框先露出 https:// 开头而不是结尾
+        # 链接为空时不让光标/滚动位置乱跳；有内容时先露出 https:// 开头而不是结尾
         self.course_url_input.setCursorPosition(0)
         self.rate_slider = _slider(
             round(MIN_RATE * 100), round(MAX_RATE * 100), round(config.rate * 100)
@@ -345,12 +356,12 @@ class SettingsPage(ResponsivePage, Page):
             [
                 self._row(
                     "课程链接",
-                    "粘贴课程播放页 URL（学习/复习都从这门课开始）",
+                    "粘贴课程播放页 URL（学习/复习都从这门课开始）；空链接无法开始",
                     self.course_url_input,
                     alignment=None,
                 ),
                 self._row(
-                    "倍速",
+                    "播放倍速",
                     "1.0~1.8x；平台按墙钟计进度，1.5x 最稳（再高不会更省时间）",
                     _inline(self.rate_slider, self.rate_value),
                 ),
@@ -358,54 +369,100 @@ class SettingsPage(ResponsivePage, Page):
                 self._row("单次最多课时数", "0 表示不限；跑满即停", self.max_lessons_spin),
             ],
         )
+        self.course_url_hint = make_label("", "Muted", wrap=True)
+        layout.addWidget(self.course_url_hint)
 
         # 浏览器与账号（T6 的「浏览器 / 账号与凭证」两张卡并到运行下：都是「怎么跑」）
+        # 这些控件当前没有配置字段可接 → 全部禁用 +（未实现），不再给「能改」的错觉。
         self._sub_kicker(layout, "浏览器与账号")
         self.browser_combo = _combo(["Microsoft Edge（系统自带）", "Google Chrome"])
+        self.browser_combo.setEnabled(False)
+        self.browser_combo.setToolTip("未实现：当前版本固定使用系统浏览器")
         self.credential_combo = _combo(
-            ["复用本地登录状态（推荐）", "导入 cookies.json", "连接已登录的浏览器"]
+            [
+                "复用本地登录态（当前唯一实现）",
+                "导入 cookies.json（未实现）",
+                "连接已登录的浏览器（未实现）",
+            ]
         )
+        self.credential_combo.setEnabled(False)
+        self.credential_combo.setToolTip("未实现：当前只复用本地登录态")
         self.memory_combo = _combo(
-            ["只记登录态（默认）", "记账号", "记账号 + 密码（DPAPI 加密）"]
+            [
+                "只记登录态（当前唯一实现）",
+                "记账号（未实现）",
+                "记账号 + 密码（未实现）",
+            ]
         )
-        self.autologin_switch = _switch(checked=True)
-        self.credential_storage = _value_label("Windows DPAPI")
+        self.memory_combo.setEnabled(False)
+        self.memory_combo.setToolTip("未实现：当前不保存账号或密码")
+        self.autologin_switch = _switch(checked=False)
+        self.autologin_switch.setEnabled(False)
+        self.autologin_switch.setToolTip("未实现：登录态失效时请在打开的浏览器里手动重新登录")
+        self.credential_storage = _value_label("未加密（明文）")
         add_adaptive_rows(
             layout,
             [
-                self._row("运行方式", "使用系统浏览器，不额外安装内核", self.browser_combo),
                 self._row(
-                    "登录凭证", "持久化 profile，登录一次长期有效", self.credential_combo
+                    "运行方式（未实现）",
+                    "当前版本固定使用系统浏览器，这个下拉禁用、不生效",
+                    self.browser_combo,
                 ),
                 self._row(
-                    "记忆策略", "三档：只记登录态 / 记账号 / 记账号 + 密码", self.memory_combo
+                    "登录凭证（未实现）",
+                    "当前只复用本地登录态（持久 profile）；导入 cookies / 连接已登录浏览器尚未实现",
+                    self.credential_combo,
                 ),
                 self._row(
-                    "自动登录", "登录态失效时用已保存的账号密码重登", self.autologin_switch
+                    "记忆策略（未实现）",
+                    "当前只复用本地登录态；记账号 / 记密码尚未实现",
+                    self.memory_combo,
+                ),
+                self._row(
+                    "自动登录（未实现）",
+                    "未实现：登录态失效时请在打开的浏览器里手动重新登录",
+                    self.autologin_switch,
                 ),
                 self._row(
                     "凭证存储",
-                    "密码只在本地加密保存，日志与诊断包一律脱敏",
+                    "不保存账号密码；登录态（cookie）以明文 JSON 存在 userdata/，请勿外发",
                     self.credential_storage,
                 ),
             ],
         )
 
-        # 调度与通知（同样是「怎么跑」）
+        # 调度与通知（同样是「怎么跑」）：没有配置字段，全部禁用并标「未实现」。
         self._sub_kicker(layout, "调度")
-        self.daily_switch = _switch(checked=True)
-        self.notify_switch = _switch(checked=True)
-        self.limit_spin = _spin(0, 600, 120, " 分钟")
+        self.daily_switch = _switch(checked=False)
+        self.daily_switch.setEnabled(False)
+        self.notify_switch = _switch(checked=False)
+        self.notify_switch.setEnabled(False)
+        self.limit_spin = _spin(0, 600, 0, " 分钟")
+        self.limit_spin.setEnabled(False)
         add_adaptive_rows(
             layout,
             [
                 self._row(
-                    "每日自动运行", "22:00 启动，完成或到时限后停止", self.daily_switch
+                    "每日自动运行（未实现）",
+                    "尚未实现定时调度；开关禁用，不会在 22:00 自动启动",
+                    self.daily_switch,
                 ),
-                self._row("完成通知", "课程跑完或失败时发系统通知", self.notify_switch),
-                self._row("单次时长上限", "0 表示不限制", self.limit_spin),
+                self._row(
+                    "完成通知（未实现）",
+                    "尚未实现系统通知；跑完 / 失败只在运行页与日志里显示",
+                    self.notify_switch,
+                ),
+                self._row(
+                    "单次时长上限（未实现）",
+                    "尚未接入运行配置；当前只能通过「单次最多课时数」限制本轮",
+                    self.limit_spin,
+                ),
             ],
         )
+
+        # 保存失败要能看见（userdata 只读 / 磁盘满时不能假装已保存）。
+        self.run_save_status = make_label("", "Muted", wrap=True)
+        layout.addWidget(self.run_save_status)
 
         # 改动即落盘：运行页点「开始」时读的就是这份（避免「界面上改了但没保存」）
         self.course_url_input.textChanged.connect(self._save_run_config)
@@ -413,6 +470,7 @@ class SettingsPage(ResponsivePage, Page):
         self.mode_combo.currentIndexChanged.connect(self._save_run_config)
         self.max_lessons_spin.valueChanged.connect(self._save_run_config)
         self.mute_switch.checkedChanged.connect(self._save_run_config)
+        self._refresh_url_hint()
         return card
 
     def _on_rate_changed(self, value: int) -> None:
@@ -429,9 +487,32 @@ class SettingsPage(ResponsivePage, Page):
             mute=self.mute_switch.isChecked(),
         )
 
-    def _save_run_config(self, *_args: object) -> None:
-        """控件变更 → 落盘（失败只 warning，绝不让设置页崩）。"""
-        save_config(self.run_config(), self._config_path)
+    def _refresh_url_hint(self, config: AppConfig | None = None) -> None:
+        """课程链接为空 / 非法时给出就地提示（不再静默回填或静默丢弃）。"""
+        url = (
+            config.course_url if config is not None else self.course_url_input.text().strip()
+        )
+        if url.lower().startswith(("http://", "https://")):
+            self.course_url_hint.setText("")
+        else:
+            self.course_url_hint.setText(
+                "未填写有效的课程链接（需以 http:// 或 https:// 开头）："
+                "运行页点「开始」会被拒绝，并提示先到「设置 → 运行」填写。"
+            )
+
+    def _save_run_config(self, *_args: object) -> bool:
+        """控件变更 → 落盘；失败时在页面上写明（绝不假装已保存）。"""
+        config = self.run_config()
+        saved = save_config(config, self._config_path)
+        if saved:
+            self.run_save_status.setText("")
+        else:
+            self.run_save_status.setText(
+                "保存失败：无法写入 userdata/config.json（检查目录是否可写 / 磁盘空间），"
+                "当前改动尚未生效。"
+            )
+        self._refresh_url_hint(config)
+        return saved
 
     # ---------- 数据 ----------
 
@@ -446,33 +527,111 @@ class SettingsPage(ResponsivePage, Page):
         )
         layout.addWidget(self.ai_hint)
         self.purge_button = make_push_button("清空本地 AI 数据", "DangerButton")
+        self.purge_button.setToolTip(
+            "删除 userdata/ai.json 里的 AI 配置与 API Key（先确认，不可恢复）"
+        )
         add_adaptive_rows(
             layout,
             [
                 self._row(
-                    "隐私", "删除归档的弹题与问答记录（不可恢复）", self.purge_button
+                    "AI 数据",
+                    "删除 userdata/ai.json 的 AI 配置与 API Key（先确认，不可恢复）；"
+                    "不影响资料库与学习记录",
+                    self.purge_button,
                 ),
             ],
         )
 
         self._sub_kicker(layout, "日志与诊断")
         self.log_level_combo = _combo(["INFO", "DEBUG", "WARN"], width=150)
+        self.log_level_combo.setEnabled(False)
         self.log_keep_spin = _spin(7, 365, 30, " 天", width=120)
+        self.log_keep_spin.setEnabled(False)
         self.export_button = make_push_button("导出诊断包", "SecondaryButton")
         add_adaptive_rows(
             layout,
             [
-                self._row("日志级别", "debug 只在排查问题时打开", self.log_level_combo),
-                self._row("日志保留", "超期自动轮转删除", self.log_keep_spin),
+                self._row(
+                    "日志级别（未实现）", "尚未接入：日志级别暂不可配置", self.log_level_combo
+                ),
+                self._row(
+                    "日志保留（未实现）",
+                    "尚未接入：日志轮转 / 保留天数暂不可配置",
+                    self.log_keep_spin,
+                ),
                 self._row(
                     "诊断包",
-                    "日志 + 脱敏配置 + 环境信息，打包成一个 zip",
+                    "日志 + 脱敏配置 + 环境信息打包成 zip；配置密钥已脱敏，但可能含课程 / 题目等"
+                    "个人信息，导出前请确认内容",
                     self.export_button,
                 ),
             ],
         )
-
+        self.purge_button.clicked.connect(lambda: self.purge_local_ai_data())
         return card
+
+    def _ai_config_file(self) -> Path:
+        """本地 AI 配置文件（userdata/ai.json；测试注入临时路径时跟着走）。"""
+        if self._ai_config_path is not None:
+            return Path(self._ai_config_path)
+        return userdata_dir() / "ai.json"
+
+    def purge_local_ai_data(self) -> bool:
+        """清空本地 AI 数据：确认后删除 ai.json，并把「AI 服务」表单恢复为默认值。
+
+        Returns:
+            ``True`` = 已删除并刷新 UI；``False`` = 用户取消或删除失败。
+        """
+        answer = QMessageBox.question(
+            self,
+            "清空本地 AI 数据",
+            "将删除本地 userdata/ai.json 里的 AI 配置与 API Key（不可恢复）。\n"
+            "不会删除资料库、学习记录与归档。\n\n确定清空吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self.ai_test_result.setText("已取消清空本地 AI 数据")
+            return False
+        target = self._ai_config_file()
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as err:
+            self.ai_test_result.setText(f"清空失败：{err}")
+            return False
+        # 回到默认值并刷新表单（屏蔽信号，避免刚删完又因为 setChecked 触发保存写回 ai.json）。
+        self._load_ai_fields(load_ai_config(self._ai_config_path))
+        self.ai_test_result.setText("已清空本地 AI 数据：ai.json 已删除，AI 已关闭")
+        self.ai_config_saved.emit()
+        return True
+
+    def _load_ai_fields(self, config: AiConfig) -> None:
+        """把 AI 配置回填到全部控件（不触发保存）。"""
+        if self._ai_save_timer.isActive():
+            self._ai_save_timer.stop()
+        widgets = (
+            self.ai_switch,
+            self.chat_base_input,
+            self.chat_model_input,
+            self.embedding_model_input,
+            self.ai_timeout_spin,
+            self.ai_context_spin,
+        )
+        previous = [widget.blockSignals(True) for widget in widgets]
+        try:
+            self.ai_switch.setChecked(config.enabled)
+            self.chat_base_input.setText(config.base_url)
+            self.chat_model_input.setText(config.chat_model)
+            self.embedding_model_input.setText(config.embedding_model)
+            self.ai_timeout_spin.setValue(int(config.timeout_s))
+            self.ai_context_spin.setValue(config.max_context_chars)
+            self.chat_key_input.clear()
+        finally:
+            for widget, blocked in zip(widgets, previous, strict=True):
+                widget.blockSignals(blocked)
+        self.ai_config = config
+        self._set_ai_enabled(config.enabled)
+        self._apply_ai_config(config)
 
     # ---------- AI 服务（T32：写 userdata/ai.json，改动即时生效） ----------
 
@@ -494,7 +653,8 @@ class SettingsPage(ResponsivePage, Page):
 
         self.ai_switch = _switch(checked=config.enabled)
         self.ai_intro = make_label(
-            "改动即时写入 userdata/ai.json；密钥只存本地（混淆存储，日志与诊断包都脱敏）",
+            "改动即时写入 userdata/ai.json；API Key 仅做本机可逆混淆（非加密），请勿把 ai.json "
+            "外发；诊断包会脱敏配置，但导出前仍请确认内容",
             "Muted",
             wrap=True,
         )

@@ -152,7 +152,8 @@ def live(qapp: QApplication, tmp_path_factory: pytest.TempPathFactory) -> Any:
     """整个模块共用一个主窗口（一个窗口只付一次主题装配成本，保证总时长 < 2s）。"""
     _prepare_fonts()
     config_path = tmp_path_factory.mktemp("lumina-ui-live") / "config.json"
-    save_config(AppConfig(), config_path)
+    # 默认配置的课程链接已改为空串（UI-05）：测试显式给一条假链接，才能点「开始」。
+    save_config(AppConfig(course_url=TEST_COURSE_URL), config_path)
     fake = FakeWorker()
     bus = EventBus()
     window = MainWindow(
@@ -189,7 +190,7 @@ def fresh_page(qapp: QApplication, tmp_path: Path) -> Any:
     """独立运行页：虚拟时钟 + 假 worker + 临时配置（不依赖 module 窗口的残留状态）。"""
     _prepare_fonts()
     config_path = tmp_path / "config.json"
-    save_config(AppConfig(), config_path)
+    save_config(AppConfig(course_url=TEST_COURSE_URL), config_path)
     clock = FakeClock()
     fake = FakeWorker()
     bus = EventBus()
@@ -428,7 +429,9 @@ def test_events_update_run_page(live: Any, qapp: QApplication) -> None:
     qapp.processEvents()
     assert page.log_panel.entries()[-1].level == "error"
     assert "课时失败" in page.log_panel.entries()[-1].message
-    assert page.stats[1].value_label.text() == "29"
+    # UI-13：失败课时下次仍是待学，不能从「待学课时」里扣掉（30 不动，失败数进 hint）
+    assert page.stats[1].value_label.text() == "30"
+    assert "失败 1 节" in page.stats[1].hint_label.text()
 
 
 # ---------- T27：进度类数据真的接到界面上了 ----------
@@ -520,7 +523,7 @@ def test_catalog_and_lesson_progress_drive_metrics(
     # 今日已学只认 history（run.finished 落一条），运行中的课时完成数不往里累加
     assert page.stats[0].value_label.text() == "0m"
 
-    # lesson.failed：失败计数（待学再 -1）+ 状态胶囊提示
+    # lesson.failed：失败计数（待学不扣，失败数写 hint）+ 状态胶囊提示
     bus.publish(
         LessonFailed(
             lesson_index=11,
@@ -530,7 +533,8 @@ def test_catalog_and_lesson_progress_drive_metrics(
         )
     )
     qapp.processEvents()
-    assert page.stats[1].value_label.text() == "42"
+    assert page.stats[1].value_label.text() == "43"
+    assert "失败 1 节" in page.stats[1].hint_label.text()
     assert page.status_pill.property("state") == "warn"
     assert "有课时失败" in page.status_pill.text()
     assert page.log_panel.entries()[-1].level == "error"
@@ -673,12 +677,13 @@ def test_overlay_and_human_required_set_attention_state(live: Any, qapp: QApplic
     page = live.window.run_page
     bus: EventBus = live.bus
 
+    # 真正要人处理的 overlay（await_human）才亮「需要你处理」；自动答对不算（UI-11）。
     bus.publish(
         OverlayDetected(
             overlay_kind=OverlayKind.QUIZ,
-            action="已自动作答",
-            detail="第 2 题",
-            blocking=False,
+            action="await_human",
+            detail="规则作答失败，等待人工",
+            blocking=True,
         )
     )
     qapp.processEvents()
@@ -716,8 +721,10 @@ def test_course_and_run_finished_set_final_status(live: Any, qapp: QApplication)
         )
     )
     qapp.processEvents()
+    # UI-01：有失败课时的「完成」不能是绿色 ok——降级 warn 并写明失败数。
     assert "已完成" in page.status_pill.text()
-    assert page.status_pill.property("state") == "ok"
+    assert "1 节失败" in page.status_pill.text()
+    assert page.status_pill.property("state") == "warn"
     assert not page.pause_button.isEnabled()
 
     bus.publish(
@@ -733,7 +740,8 @@ def test_course_and_run_finished_set_final_status(live: Any, qapp: QApplication)
     )
     qapp.processEvents()
     assert "已完成" in page.status_pill.text()
-    assert page.log_panel.entries()[-1].level == "info"
+    assert page.status_pill.property("state") == "warn"
+    assert page.log_panel.entries()[-1].level == "warn"
     assert "运行结束" in page.log_panel.entries()[-1].message
     assert not page.pause_button.isEnabled()
     assert not page.stop_button.isEnabled()
@@ -743,6 +751,7 @@ def test_course_and_run_finished_set_final_status(live: Any, qapp: QApplication)
     qapp.processEvents()
     assert page.state == "idle"
     assert page.start_button.isEnabled()
+    assert page.status_pill.property("state") == "ok"
 
 
 # ---------- 截图 + 「已停止」收尾 ----------
@@ -807,7 +816,7 @@ def test_offscreen_screenshot_live_progress(
     """T27 交付截图：真实进度在动的运行中界面（非零进度环 / 本节进度 / 实时日志）。"""
     _prepare_fonts()
     config_path = tmp_path / "config.json"
-    save_config(AppConfig(), config_path)
+    save_config(AppConfig(course_url=TEST_COURSE_URL), config_path)
     fake = FakeWorker()
     bus = EventBus()
     window = MainWindow(

@@ -85,11 +85,18 @@ uv sync                                  # 首次：装运行时依赖与 pyinst
 uv run python scripts/build_app.py
 ```
 
-产物是 `dist\Lumina\Lumina.exe`；**整个 `dist\Lumina` 目录一起分发**（onedir，exe 离不开 `_internal`）。脚本会顺带做三件事：把 `LICENSE` / `THIRD-PARTY-NOTICES.md` 拷到 exe 旁边、核对 QSS 与 Qt 插件与 Playwright 驱动是否进包、跑 `Lumina.exe --smoke --shot smoke.png`（离屏；窗口程序没有控制台时结论落在 `logs\smoke.log`，命令行里跑则直接打在终端）。
+产物是 `dist\Lumina\Lumina.exe`，分发时只发 `dist\Lumina` 目录本身（onedir，exe 离不开 `_internal`）。**分发前确认 `dist\Lumina` 下没有 `userdata/`、`logs/`（构建脚本已自动清理）；绝不要把自己的账号数据发给别人。** 脚本还会把 `LICENSE` / `THIRD-PARTY-NOTICES.md` 拷到 exe 旁边、核对 QSS 与 Qt 插件与 Playwright 驱动是否进包、跑 `Lumina.exe --smoke --shot smoke.png`（离屏；窗口程序没有控制台时结论落在 `logs\smoke.log`，命令行里跑则直接打在终端），并在冒烟结束后**自动删除并复核** `dist\Lumina\userdata` 与 `dist\Lumina\logs`（`logs\smoke.log` 随之清掉，属正常现象）。
 
 - 环境要求 / 体积 / 常见失败排查：[docs/打包.md](docs/打包.md)
 - 许可与再分发：[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)（GPLv3 要求分发二进制时随附 `LICENSE`、第三方声明与对应源码 + 构建方式）
-- 包内**不含浏览器内核**：自动化只用系统 Edge（`channel=msedge`）；首次运行在 exe 同目录生成 `userdata\`（目录不可写时回落 `%LOCALAPPDATA%\Lumina\userdata`）。
+- 包内**不含浏览器内核**：自动化只用系统 Edge（`channel=msedge`）；首次运行在 exe 同目录生成 `userdata\`（目录不可写时回落 `%LOCALAPPDATA%\Lumina\userdata`）。**`userdata/` 里的登录态是明文 cookie 与浏览器 profile（不是 DPAPI / 密码加密），`userdata/`、`logs/` 还可能有课程名、题目等个人信息：不要随包分发，也不要上传网盘或发给别人。**
+
+## 安全与隐私（请先读）
+
+- **登录态是明文 cookie**：`userdata/browser-profile-storage.json` 与 `userdata/browser-profile/` 保存可复用登录态的浏览器 profile，**没有 DPAPI / 密码加密**；拿到目录的人可以直接复用账号会话。请勿外发 `userdata/`。
+- **API Key 只是本机可逆混淆**：`userdata/ai.json` 里的 api_key 用 base64 + 用户名盐混淆，**不是加密**，任何拿到文件的人都能还原；请勿外发 `ai.json`。
+- **诊断包已脱敏但仍有个人信息**：配置按键名脱敏，字符串值、`logs/*.jsonl`、`quiz-archive.jsonl` 中的 Bearer / api_key / token / password / URL 凭据 / query 参数会逐行 scrub；但包内仍可能包含课程名、题目与答案等学习信息，只在信任的范围内发送。
+- **分发包**：构建脚本在冒烟后自动清理 `dist/Lumina/userdata` 与 `dist/Lumina/logs` 并复核；**分发前确认 `dist\Lumina` 下没有 `userdata/`、`logs/`（构建脚本已自动清理）；绝不要把自己的账号数据发给别人。**
 
 ## 许可
 

@@ -102,6 +102,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from core.events import (
@@ -120,6 +121,7 @@ from core.events import (
 )
 from core.platform.base import Catalog, CourseAdapter, Lesson
 from core.playback.lesson_runner import (
+    LessonCarry,
     LessonOutcome,
     LessonStatus,
     PlaybackConfig,
@@ -262,6 +264,9 @@ class RunConfig:
         limit_course_minutes: 单课累计时长上限（分钟，``None`` = 不限制）。
         limit_total_minutes: 整轮累计时长上限（分钟，``None`` = 不限制）。
         max_consecutive_failures: 连续失败多少节就停（默认 2；0 = 不因连续失败停）。
+        quiz_archive_path: 弹题归档 ``quiz-archive.jsonl`` 的完整路径（P1-1）；``None`` =
+            用 :mod:`core.quiz_archive` 的仓库 ``userdata`` 默认。worker 可传 ``app.paths`` 的
+            userdata 路径（core 不 import app）。
     '''
 
     courses: tuple[str, ...] = ()
@@ -276,6 +281,7 @@ class RunConfig:
     limit_course_minutes: float | None = None
     limit_total_minutes: float | None = None
     max_consecutive_failures: int = 2
+    quiz_archive_path: Path | None = None
 
     def __post_init__(self) -> None:
         for name in ('lesson_time_limit_s', 'run_time_limit_s'):
@@ -361,6 +367,9 @@ class RunState:
     #: 人话结束说明（时长上限 / 连续失败 / 用户停止 / 空计划都写在这里）。
     stop_detail: str = ''
     pause_requested: bool = False
+    #: R-01：暂停请求序号（每次 pause() 自增）。暂停 → 很快 resume() 会把 pause_requested
+    #: 清掉，但序号仍变化 → _handle_aborted 能认出「这次 ABORTED 是暂停造成的」并重入同节。
+    pause_seq: int = 0
     stop_requested: bool = False
     skip_requested: bool = False
     #: 每节 LessonOutcome（按执行顺序；UI 运行历史 / 汇总表的数据源）。
@@ -396,6 +405,7 @@ class RunState:
         self.stop_cause = None
         self.stop_detail = ''
         self.pause_requested = False
+        self.pause_seq = 0
         self.stop_requested = False
         self.skip_requested = False
         self.outcomes.clear()
@@ -439,12 +449,24 @@ class Runner:
 
     __slots__ = (
         '_adapter',
+        '_carry',
+        '_carry_key',
         '_clock',
         '_course_started_mono',
+        '_human_wait_at_course_start',
+        '_human_wait_began_mono',
+        '_human_wait_total_s',
         '_learner',
         '_open_course',
         '_page',
+        '_pause_began_mono',
+        '_pause_seq_before',
+        '_paused_at_course_start',
+        '_paused_total_s',
         '_playback_config',
+        '_provisional_lesson',
+        '_provisional_outcome',
+        '_quiz_archive_path',
         '_registry',
         '_run_id',
         '_sink',
@@ -467,9 +489,14 @@ class Runner:
         sleep: SleepFn | None = None,
         playback_config: PlaybackConfig | None = None,
         open_course: PageOpener | None = None,
+        quiz_archive_path: Path | None = None,
     ) -> None:
         '''``sink`` 为空时事件被丢弃（单测/体检用）；``page``/``adapter`` 可留空，由
         ``start(page=..., adapter=...)`` 或 registry 现算。
+
+        ``quiz_archive_path``：弹题归档 ``quiz-archive.jsonl`` 的完整路径（P1-1）。不传时
+        用 :mod:`core.quiz_archive` 的仓库 ``userdata`` 默认；worker 应传 ``app.paths``
+        的 userdata 路径（core 不 import app）。
         '''
         self.config = config
         self.state = RunState()
@@ -485,6 +512,22 @@ class Runner:
         self._run_id = uuid.uuid4().hex[:12]
         self._started_mono = 0.0
         self._course_started_mono: float | None = None
+        self._quiz_archive_path = Path(quiz_archive_path) if quiz_archive_path is not None else None
+        # R-04：同一课时暂停重入时复用的累计预算对象（换课时/换课程重置）
+        self._carry: LessonCarry | None = None
+        self._carry_key: tuple[int, int] | None = None
+        # R-05：只算「活跃学习时长」——暂停与人工等待都从时长上限里剔除
+        self._paused_total_s = 0.0
+        self._pause_began_mono: float | None = None
+        self._pause_seq_before = 0
+        self._human_wait_total_s = 0.0
+        self._human_wait_began_mono: float | None = None
+        self._paused_at_course_start = 0.0
+        self._human_wait_at_course_start = 0.0
+        # R-05：暂停中断的 outcome 不再 pop 掉，先挂起为 provisional，重入后原位替换；
+        # 若在检查点直接按上限/停止收尾，它就是这条课时的最终 aborted 记录。
+        self._provisional_outcome: int | None = None
+        self._provisional_lesson: int | None = None
 
     @property
     def sink(self) -> EventSink | None:
@@ -549,6 +592,10 @@ class Runner:
         '''
         if not self.state.is_active:
             return
+        if self._pause_began_mono is None:
+            self._pause_began_mono = self._clock()
+        # R-01：pause_seq 记录「本轮发生过暂停」；resume() 会清 pause_requested，但清不掉它。
+        self.state.pause_seq += 1
         self.state.pause_requested = True
         if self.state.phase is RunPhase.RUNNING:
             self.state.phase = RunPhase.PAUSED
@@ -556,6 +603,7 @@ class Runner:
     def resume(self) -> None:
         '''请求从暂停恢复（同步、立即返回）。'''
         self.state.pause_requested = False
+        self._settle_pause()
         if self.state.phase is RunPhase.PAUSED:
             self.state.phase = RunPhase.RUNNING
 
@@ -651,7 +699,15 @@ class Runner:
             self.state.course_index = course_index
             course_adapter = adapter_source or self._detect_adapter(course_url)
             if course_adapter is None:
-                self.state.stop_detail = f'课型未识别，无法跑这门课：{course_url}'
+                # P0-1：命中了「已知但未实现」的课型（legacy / fusion / hike …）时给出明确
+                # 「该课型暂不支持」；完全认不出的 URL 才保留原来的「课型未识别」。
+                detail: str | None = None
+                if self._registry is not None:
+                    try:
+                        detail = self._registry.explain_unsupported(course_url)
+                    except Exception as err:  # noqa: BLE001 - 解释失败退回通用文案
+                        LOGGER.warning('生成不支持课型说明失败：%r', err)
+                self.state.stop_detail = detail or f'课型未识别，无法跑这门课：{course_url}'
                 return RunStopCause.UNSUPPORTED
             course_page = page_source
             if course_page is None:
@@ -664,6 +720,15 @@ class Runner:
             else:
                 try:
                     course_catalog = await self.load_catalog(page=course_page, adapter=course_adapter)
+                except NotImplementedError:
+                    # P0-1：即便调用方硬塞了空壳适配器，也按「该课型暂不支持」收尾（UNSUPPORTED，
+                    # 不是 FATAL_ERROR），别让 NotImplementedError 把整轮判成未分类异常。
+                    name = getattr(course_adapter, 'display_name', '') or getattr(course_adapter, 'id', '未知课型')
+                    self.state.stop_detail = (
+                        f'该课型暂不支持：{name}（{getattr(course_adapter, "id", "?")}）——'
+                        '适配器尚未实现，本轮没有开始学习'
+                    )
+                    return RunStopCause.UNSUPPORTED
                 except Exception as err:
                     self.state.stop_detail = f'目录采集失败：{type(err).__name__}: {err}'
                     return RunStopCause.FATAL_ERROR
@@ -704,6 +769,13 @@ class Runner:
         completed = failed = 0
         self.state.lessons_planned += total
         self._course_started_mono = self._clock()
+        # R-05：课程维度的活跃时长也从这门课开始时已累计的暂停/人工等待算起
+        self._paused_at_course_start = self._paused_total_s
+        self._human_wait_at_course_start = self._human_wait_total_s
+        self._carry = None
+        self._carry_key = None
+        self._provisional_outcome = None
+        self._provisional_lesson = None
         LOGGER.info('开始课程 %s：计划 %d 节', catalog.course_title or catalog.course_id, total)
         cause = RunStopCause.COMPLETED
         stopped_reason = StopReason.COMPLETED
@@ -790,7 +862,26 @@ class Runner:
             )
         )
         started_at = self._clock()
-        playback_config = replace(self._playback_config, should_stop=self._playback_should_stop)
+        # R-04：同一课时（同课程同 index）暂停重入时复用同一份 carry；换课时/换课程重置。
+        carry_key = (self.state.course_index, lesson.index)
+        if self._carry is None or self._carry_key != carry_key:
+            self._carry = LessonCarry()
+            self._carry_key = carry_key
+        # R-01：记下本节课开始前的 pause_seq；ABORTED 后若序号变了 = 这次是暂停造成的
+        # （哪怕 resume() 已经把 pause_requested 清掉），必须重入同节而不是跳过。
+        self._pause_seq_before = self.state.pause_seq
+        playback_config = replace(
+            self._playback_config,
+            should_stop=self._playback_should_stop,
+            lesson_carry=self._carry,
+            course_title=catalog.course_title,
+            quiz_archive_path=(
+                self._quiz_archive_path
+                or self.config.quiz_archive_path
+                or self._playback_config.quiz_archive_path
+            ),
+            on_human_wait=self._on_human_wait_state,
+        )
         try:
             outcome = await self._learner(
                 page, adapter, lesson, playback_config, _LearnerSink(self._sink, self._run_id)
@@ -813,6 +904,8 @@ class Runner:
                     status=LessonStatus.FAILED_PLAYER,
                     reason=f'播放函数抛异常：{type(err).__name__}: {err}',
                 )
+        # 防御：控制回调若漏发 False，也不能让「人工等待」状态跨课时泄漏
+        self._settle_human_wait()
         elapsed = max(self._clock() - started_at, 0.0)
         if outcome.elapsed_s <= 0.0 and elapsed > 0.0:
             outcome = replace(outcome, elapsed_s=elapsed)
@@ -824,7 +917,18 @@ class Runner:
             self.state.stop_cause = RunStopCause.BROWSER_CLOSED
             self.state.stop_detail = '浏览器被关闭（用户关窗或崩溃）'
             outcome = replace(outcome, status=LessonStatus.ABORTED, reason='浏览器被关闭（用户关窗或崩溃）')
-        self.state.outcomes.append(outcome)
+        if (
+            self._provisional_outcome is not None
+            and self._provisional_lesson == lesson.index
+            and 0 <= self._provisional_outcome < len(self.state.outcomes)
+        ):
+            # R-05：暂停中断的 outcome 不再 pop 掉；重入后原位替换成最终结论，不丢记录也不重复
+            self.state.outcomes[self._provisional_outcome] = outcome
+            self._provisional_outcome = None
+            self._provisional_lesson = None
+        else:
+            self._finalize_provisional()
+            self.state.outcomes.append(outcome)
         if outcome.ok:
             self.state.lessons_done += 1
             self.state.consecutive_failures = 0
@@ -869,15 +973,64 @@ class Runner:
             return True
         return self._limit_reached()
 
+    def _settle_pause(self) -> None:
+        '''把「正在暂停」的时长结算进 _paused_total_s（重复调用安全）。'''
+        if self._pause_began_mono is not None:
+            self._paused_total_s += max(0.0, self._clock() - self._pause_began_mono)
+            self._pause_began_mono = None
+
+    def _settle_human_wait(self) -> None:
+        '''把「正在等人工」的时长结算进 _human_wait_total_s（重复调用安全）。'''
+        if self._human_wait_began_mono is not None:
+            self._human_wait_total_s += max(0.0, self._clock() - self._human_wait_began_mono)
+            self._human_wait_began_mono = None
+
+    def _on_human_wait_state(self, waiting: bool) -> None:
+        '''播放层通知人工等待开始/结束（R-05）：把这段时间从时长上限里剔除。'''
+        if waiting:
+            if self._human_wait_began_mono is None:
+                self._human_wait_began_mono = self._clock()
+        else:
+            self._settle_human_wait()
+        original = self._playback_config.on_human_wait
+        if original is not None:
+            try:
+                original(waiting)
+            except Exception as err:  # noqa: BLE001 - 透传回调失败不能影响播放
+                LOGGER.warning('透传 on_human_wait 回调失败（忽略）：%r', err)
+
+    def _wait_excluded_s(self) -> float:
+        '''本轮被暂停 / 人工等待占掉的秒数（含进行中的等待，R-05）。'''
+        now = self._clock()
+        total = self._paused_total_s + self._human_wait_total_s
+        if self._pause_began_mono is not None:
+            total += max(0.0, now - self._pause_began_mono)
+        if self._human_wait_began_mono is not None:
+            total += max(0.0, now - self._human_wait_began_mono)
+        return total
+
+    def _finalize_provisional(self) -> None:
+        '''把「暂停中断」挂起的 outcome 定案为 aborted（R-05：不再 pop 丢记录）。'''
+        if self._provisional_outcome is not None:
+            self._provisional_outcome = None
+            self._provisional_lesson = None
+            self.state.lessons_aborted += 1
+
     async def _wait_resume(self) -> RunStopCause | None:
         '''暂停等待（课时内暂停的「收尾等待」语义）。
+
+        R-05：等待期间只累计「暂停时长」——它从时长上限里剔除（只算活跃学习时长）。
 
         Returns:
             ``None`` = 已 resume，可以继续；否则是等待期间按了停止（USER_STOPPED）。
         '''
         self.state.phase = RunPhase.PAUSED
+        if self._pause_began_mono is None:
+            # 直接改 state.pause_requested 的调用方（测试）也要能正确计入暂停时长
+            self._pause_began_mono = self._clock()
         while self.state.pause_requested and not self.state.stop_requested:
             await self._sleep(PAUSE_POLL_S)
+        self._settle_pause()
         if self.state.stop_requested:
             self.state.phase = RunPhase.STOPPING
             self.state.stop_detail = '用户请求停止（暂停等待中立即生效）'
@@ -898,6 +1051,7 @@ class Runner:
             ``(整轮结束原因, 是否重入同一节)``；原因为 ``None`` 表示整轮继续。
         '''
         if self.state.stop_requested:
+            self._finalize_provisional()
             self.state.lessons_aborted += 1
             if self.state.stop_cause is RunStopCause.BROWSER_CLOSED:
                 # 浏览器被关（用户关窗/崩溃）：保留 BROWSER_CLOSED，不要覆盖成 USER_STOPPED。
@@ -905,13 +1059,18 @@ class Runner:
                 return RunStopCause.BROWSER_CLOSED, False
             self.state.stop_detail = '用户请求停止（课时内即时生效）'
             return RunStopCause.USER_STOPPED, False
-        if self.state.pause_requested:
-            # 暂停中断不构成课时结论：从历史里撤掉，resume 后重入同一节
+        if self.state.pause_requested or self.state.pause_seq != self._pause_seq_before:
+            # R-01：不能只看 pause_requested —— resume() 可能在 ABORTED 产生后、这里读标志前
+            # 就把它清掉了（用户快速点「继续」）。pause_seq 变了就说明这次 ABORTED 是暂停造成的，
+            # 必须重入同节，不能静默跳过并把整轮报成 COMPLETED。
+            # R-05：不再 pop outcome —— 挂起为 provisional，重入后原位替换成最终结论；
+            # 若随后在检查点按上限/停止收尾，它就是这条课时留下的 aborted 记录。
             if self.state.outcomes and self.state.outcomes[-1] is outcome:
-                self.state.outcomes.pop()
+                self._provisional_outcome = len(self.state.outcomes) - 1
+                self._provisional_lesson = lesson.index
             boundary = await self._wait_resume()
             if boundary is not None:
-                self.state.lessons_aborted += 1
+                self._finalize_provisional()
                 return boundary, False
             LOGGER.info('暂停结束，重新进入课时（平台进度保留）：%s', lesson.title)
             return None, True
@@ -933,14 +1092,18 @@ class Runner:
             ``None`` = 继续跑下一节；否则是让整轮停下的原因（USER_STOPPED / TIME_LIMIT）。
         '''
         if self.state.stop_requested:
+            self._finalize_provisional()
             self.state.phase = RunPhase.STOPPING
             self.state.stop_detail = '用户请求停止'
             return RunStopCause.USER_STOPPED
         if self.state.pause_requested:
             boundary = await self._wait_resume()
             if boundary is not None:
+                self._finalize_provisional()
                 return boundary
         if self._limit_reached():
+            # R-05：暂停中断挂起的 ABORTED 恰好在这里因上限收尾 → 补记 aborted，记录不丢
+            self._finalize_provisional()
             return RunStopCause.TIME_LIMIT
         self.state.phase = RunPhase.RUNNING
         return None
@@ -966,12 +1129,16 @@ class Runner:
         return False
 
     def _elapsed_total(self) -> float:
-        return max(self._clock() - self._started_mono, 0.0)
+        # R-05：只算活跃学习时长（暂停 + 人工等待都剔除，含进行中的等待）
+        return max(self._clock() - self._started_mono - self._wait_excluded_s(), 0.0)
 
     def _course_elapsed(self) -> float:
         if self._course_started_mono is None:
             return 0.0
-        return max(self._clock() - self._course_started_mono, 0.0)
+        excluded = self._wait_excluded_s() - (
+            self._paused_at_course_start + self._human_wait_at_course_start
+        )
+        return max(self._clock() - self._course_started_mono - max(0.0, excluded), 0.0)
 
     # ---- 内部工具 -------------------------------------------------------
 
@@ -1046,9 +1213,24 @@ class Runner:
         # 那时发出去的 catalog.detected 与后面的 lesson/course/run 事件必须同 id。
         self._started_mono = self._clock()
         self._course_started_mono = None
+        self._paused_total_s = 0.0
+        self._pause_began_mono = None
+        self._human_wait_total_s = 0.0
+        self._human_wait_began_mono = None
+        self._paused_at_course_start = 0.0
+        self._human_wait_at_course_start = 0.0
+        self._carry = None
+        self._carry_key = None
+        self._provisional_outcome = None
+        self._provisional_lesson = None
+        self._pause_seq_before = 0
 
     def _finish_run(self, cause: RunStopCause) -> None:
         '''收尾：落状态 + 发 run.finished（异常路径也走这里）。'''
+        # R-05：结束（含异常/中途停止）时把进行中的暂停、人工等待结算掉；挂起的 aborted 定案
+        self._settle_pause()
+        self._settle_human_wait()
+        self._finalize_provisional()
         self.state.stop_cause = cause
         self.state.stop_reason = _STOP_REASON[cause]
         self.state.finished_at = datetime.now(UTC)

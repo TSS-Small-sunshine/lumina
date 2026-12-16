@@ -16,9 +16,11 @@ T30 重排（真机 1180×760 下右栏长列表被裁、文本墙读不动）�
 from __future__ import annotations
 
 import html
+import platform
 from typing import Final
 
-from PySide6.QtCore import Qt
+import PySide6
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import FluentIcon
 
@@ -30,6 +32,7 @@ from app.components.breakpoints import (
     add_adaptive_rows,
     place,
 )
+from app.diagnostics import EDGE_UNKNOWN, detect_edge_version
 from app.pages.base import (
     Page,
     make_card,
@@ -99,6 +102,9 @@ class AboutPage(ResponsivePage, Page):
     page_title = "关于"
     page_subtitle = "运行环境、许可与免责"
 
+    #: 「查看记录」被点：主窗口接住后切到运行页的「运行记录」tab（UI-06）。
+    view_history_requested = Signal()
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
 
@@ -130,22 +136,41 @@ class AboutPage(ResponsivePage, Page):
     # ---------- 左栏：运行环境 ----------
 
     def _build_environment_card(self) -> QFrame:
+        """运行环境读真值：Python / PySide6 用 runtime 版本，Edge 用本机目录探测。
+
+        UI-16：不再写死「Edge 131.0 / 已连接 / 有效 · 剩余有效期 6 天」。登录状态订阅
+        account.detected（主窗口转给 :meth:`update_account`），没读到就显示「未检测」。
+        """
         card, layout = make_section_card("运行环境")
         version_value = make_label(f"v{VERSION}", "Value")
-        python_value = make_label("3.12.10", "Muted")
+        python_value = make_label(platform.python_version(), "Muted")
         python_value.setFont(mono_font(12))
-        ui_value = make_label("PySide6 6.11.2", "Muted")
+        ui_value = make_label(f"PySide6 {PySide6.__version__}", "Muted")
         ui_value.setFont(mono_font(12))
         self.view_history_button = make_push_button("查看记录", "SecondaryButton")
+        self.view_history_button.setToolTip("切到运行页的「运行记录」tab")
+        self.view_history_button.clicked.connect(self.view_history_requested.emit)
+        edge_version = detect_edge_version()
+        edge_found = edge_version != EDGE_UNKNOWN
+        self.browser_badge = StatusBadge("已安装" if edge_found else "未检测", state="ok" if edge_found else "info")
+        self.browser_row = self._row(
+            "浏览器",
+            (
+                f"Microsoft Edge {edge_version}（系统自带，本机探测）"
+                if edge_found
+                else "未检测到系统 Microsoft Edge（请确认已安装）"
+            ),
+            self.browser_badge,
+        )
+        self.login_badge = StatusBadge("未检测", state="info")
+        self.login_row = self._row(
+            "登录状态", "尚未检测；以侧栏当前账号为准", self.login_badge
+        )
         self.env_rows = [
             self._row("版本", "预览版，功能仍在按里程碑推进", version_value),
             self._row("内核", "Playwright · 事件流 JSONL", StatusBadge("就绪", state="ok")),
-            self._row(
-                "浏览器", "Microsoft Edge 131.0（系统自带）", StatusBadge("已连接", state="ok")
-            ),
-            self._row(
-                "登录状态", "持久化 profile · 剩余有效期 6 天", StatusBadge("有效", state="ok")
-            ),
+            self.browser_row,
+            self.login_row,
             self._row("Python", "uv 管理的项目虚拟环境", python_value),
             self._row("界面", "PySide6 + PySide6-Fluent-Widgets 1.11.3", ui_value),
             self._row(
@@ -154,6 +179,27 @@ class AboutPage(ResponsivePage, Page):
         ]
         add_adaptive_rows(layout, self.env_rows)
         return card
+
+    def update_account(
+        self,
+        display_name: str | None,
+        school: str | None = None,
+        logged_in: bool = True,
+    ) -> None:
+        """主窗口在 account.detected 后调用：把真实账号状态写进「登录状态」行。"""
+        if display_name:
+            suffix = f" · {school}" if school else ""
+            self.login_row.desc_label.setText(f"当前账号：{display_name}{suffix}")
+            self.login_badge.setText("已登录")
+            self.login_badge.setState("ok")
+        elif logged_in:
+            self.login_row.desc_label.setText("尚未检测到账号；以侧栏当前账号为准")
+            self.login_badge.setText("未检测")
+            self.login_badge.setState("info")
+        else:
+            self.login_row.desc_label.setText("未登录：请在浏览器里完成登录（以侧栏当前账号为准）")
+            self.login_badge.setText("未登录")
+            self.login_badge.setState("warn")
 
     def _row(self, title: str, desc: str, control: QWidget) -> AdaptiveRow:
         """一行环境信息（与设置页同一套自适应行）。"""

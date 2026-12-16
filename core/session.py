@@ -294,8 +294,11 @@ class BrowserSession:
         失败时抛 :class:`BrowserSessionError`，消息里带可操作提示（装 Edge 或换通道）。
         已经打开时直接返回 ``self``（幂等）。
         """
-        if self._context is not None:
+        if self._context is not None and self._page is not None:
             return self
+        if self._context is not None or self._playwright is not None:
+            # R-07：万一残留了半开状态（旧版本/异常路径），先清理干净再重开
+            await self._discard_started()
         width, height = self.config.window_size
         self.config.profile_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -309,17 +312,24 @@ class BrowserSession:
                 locale=self.config.locale,
                 slow_mo=self.config.slow_mo_ms,
             )
+            context = self._context
+            context.set_default_timeout(self.config.timeout_ms)
+            context.set_default_navigation_timeout(self.config.navigation_timeout_ms)
+            # 必须在取页面之前注入：第一页导航出去时 cookies 就得带着，否则会被弹登录页。
+            self._state_cookies_loaded = await self._inject_state_cookies(context)
+            pages = list(context.pages)
+            self._page = pages[0] if pages else await context.new_page()
+            self._browser_version = self._read_browser_version()
         except PlaywrightError as err:
             await self._discard_started()
             raise BrowserSessionError(_version_hint(err)) from err
-        context = self._context
-        context.set_default_timeout(self.config.timeout_ms)
-        context.set_default_navigation_timeout(self.config.navigation_timeout_ms)
-        # 必须在取页面之前注入：第一页导航出去时 cookies 就得带着，否则会被弹登录页。
-        self._state_cookies_loaded = await self._inject_state_cookies(context)
-        pages = list(context.pages)
-        self._page = pages[0] if pages else await context.new_page()
-        self._browser_version = self._read_browser_version()
+        except Exception as err:
+            # R-07：启动成功后置步骤（设超时 / 注入 cookie / new_page / 读版本）失败也必须
+            # 清理半开状态（context / page / playwright 全部归零），调用方 catch 后可重试 open()。
+            await self._discard_started()
+            raise BrowserSessionError(
+                f"启动浏览器会话后置步骤失败：{type(err).__name__}: {err}"
+            ) from err
         self._emit_started()
         return self
 
@@ -370,14 +380,14 @@ class BrowserSession:
         if context is not None:
             try:
                 await context.close()
-            except PlaywrightError as err:
+            except Exception as err:  # noqa: BLE001 - 清理路径必须吞掉一切，不能盖住真实错误
                 if not _is_target_closed(err):
                     LOGGER.warning("关闭浏览器上下文失败：%s", err)
         playwright, self._playwright = self._playwright, None
         if playwright is not None:
             try:
                 await playwright.stop()
-            except PlaywrightError as err:
+            except Exception as err:  # noqa: BLE001 - 同上：清理失败只告警
                 if not _is_target_closed(err):
                     LOGGER.warning("停止 Playwright 失败：%s", err)
         self._browser_version = None
@@ -421,14 +431,14 @@ class BrowserSession:
         if context is not None:
             try:
                 await context.close()
-            except PlaywrightError:
-                pass
+            except Exception as err:  # noqa: BLE001 - R-07：清理路径吞掉一切异常
+                LOGGER.debug("丢弃半开上下文时关闭失败（忽略）：%s", err)
         playwright, self._playwright = self._playwright, None
         if playwright is not None:
             try:
                 await playwright.stop()
-            except PlaywrightError:
-                pass
+            except Exception as err:  # noqa: BLE001 - R-07：清理路径吞掉一切异常
+                LOGGER.debug("丢弃半开 Playwright 时停止失败（忽略）：%s", err)
 
     async def _inject_state_cookies(self, context: BrowserContext) -> int:
         """把 ``storage_state`` 里的 cookies 注入新上下文（坏文件只警告，按未登录继续）。
@@ -462,7 +472,7 @@ class BrowserSession:
             return 0
         try:
             await context.add_cookies(cookies)  # type: ignore[arg-type]
-        except PlaywrightError as err:
+        except Exception as err:  # noqa: BLE001 - 坏 cookie 字段（ValueError）也按未登录继续
             LOGGER.warning("注入登录态 cookie 失败（按未登录继续）：%s", err)
             return 0
         LOGGER.debug("已注入登录态 cookie %d 条（%s）", len(cookies), path)

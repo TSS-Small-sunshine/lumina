@@ -228,6 +228,23 @@ async def test_wait_for_login_timeout_constant_is_bounded() -> None:
     assert 0 < DEFAULT_LOGIN_TIMEOUT_S <= 600
 
 
+async def test_wait_for_login_ignores_unknown_domain_and_keeps_waiting() -> None:
+    """R-10：离开登录域但 classify_login 是 UNKNOWN（第三方拦截页）→ 不能当成功返回。"""
+    page = ChangingPage([LOGIN_PAGE, "https://example.com/blocked", STUDENT_HOME])
+    probe = await wait_for_login(page, timeout_s=2.0, poll_s=0.001)
+    assert probe.state is LoginState.LOGGED_IN
+    assert probe.is_logged_in is True
+    assert page.reads >= 3  # 中间那次 UNKNOWN 只是继续等，没有提前返回
+
+
+async def test_wait_for_login_times_out_instead_of_returning_unknown() -> None:
+    """始终停在第三方域（UNKNOWN）→ 超时抛 LoginTimeoutError，绝不返回 UNKNOWN 当成功。"""
+    page = ChangingPage(["https://example.com/blocked"])
+    with pytest.raises(LoginTimeoutError) as err_info:
+        await wait_for_login(page, timeout_s=0.05, poll_s=0.005)
+    assert "example.com" in err_info.value.last_url
+
+
 def test_login_probe_describe_and_properties() -> None:
     """LoginProbe 的属性与 describe() 摘要。"""
     probe = LoginProbe(state=LoginState.LOGIN_REQUIRED, url=LOGIN_PAGE, evidence="被重定向到登录域")

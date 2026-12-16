@@ -2253,7 +2253,7 @@ async def test_lesson_runner_answers_quiz_then_keeps_playing(tmp_path) -> None:
     page = QuizVideoPage(video, html_text=SINGLE_CHOICE_HTML)
     adapter = QuizAdapter(page)
     sink = MemorySink()
-    config = make_config(clock, quiz_dump_root=tmp_path)
+    config = make_config(clock, quiz_dump_root=tmp_path, quiz_archive_path=tmp_path / "userdata" / "quiz-archive.jsonl")
 
     outcome = await learn_lesson(page, adapter, LESSON, config, sink)
 
@@ -2285,7 +2285,7 @@ async def test_lesson_runner_answers_ai_practice_then_keeps_playing(tmp_path) ->
     page = QuizVideoPage(video, html_text=AI_PRACTICE_HTML)
     adapter = QuizAdapter(page)
     sink = MemorySink()
-    config = make_config(clock, quiz_dump_root=tmp_path)
+    config = make_config(clock, quiz_dump_root=tmp_path, quiz_archive_path=tmp_path / "userdata" / "quiz-archive.jsonl")
 
     outcome = await learn_lesson(page, adapter, LESSON, config, sink)
 
@@ -2307,7 +2307,7 @@ async def test_lesson_runner_hands_unparseable_quiz_to_human(tmp_path) -> None:
     page = QuizVideoPage(video, html_text=UNPARSEABLE_QUIZ_HTML)
     adapter = QuizAdapter(page)
     sink = MemorySink()
-    config = make_config(clock, quiz_dump_root=tmp_path)
+    config = make_config(clock, quiz_dump_root=tmp_path, quiz_archive_path=tmp_path / "userdata" / "quiz-archive.jsonl")
 
     outcome = await learn_lesson(page, adapter, LESSON, config, sink)
 
@@ -2338,7 +2338,7 @@ async def test_lesson_runner_reloads_and_reactivates_on_close_failure(tmp_path) 
     adapter = QuizAdapter(page)
     sink = MemorySink()
     config = make_config(
-        clock, quiz_dump_root=tmp_path, quiz_prefer_close_non_ai=True
+        clock, quiz_dump_root=tmp_path, quiz_archive_path=tmp_path / "userdata" / "quiz-archive.jsonl", quiz_prefer_close_non_ai=True
     )
 
     outcome = await learn_lesson(page, adapter, LESSON, config, sink)
@@ -2372,7 +2372,7 @@ async def test_lesson_runner_reloads_at_most_once_then_human(tmp_path) -> None:
     adapter = QuizAdapter(page)
     sink = MemorySink()
     config = make_config(
-        clock, quiz_dump_root=tmp_path, quiz_prefer_close_non_ai=True
+        clock, quiz_dump_root=tmp_path, quiz_archive_path=tmp_path / "userdata" / "quiz-archive.jsonl", quiz_prefer_close_non_ai=True
     )
 
     outcome = await learn_lesson(page, adapter, LESSON, config, sink)
@@ -2392,7 +2392,7 @@ async def test_lesson_runner_video_state_none_after_quiz_reports_failed_player(t
     )
     adapter = QuizAdapter(page)
     sink = MemorySink()
-    config = make_config(clock, quiz_dump_root=tmp_path)
+    config = make_config(clock, quiz_dump_root=tmp_path, quiz_archive_path=tmp_path / "userdata" / "quiz-archive.jsonl")
 
     outcome = await learn_lesson(page, adapter, LESSON, config, sink)
 
@@ -2412,7 +2412,7 @@ async def test_lesson_runner_can_disable_quiz_auto_answer(tmp_path) -> None:
     page = QuizVideoPage(video, html_text=AI_PRACTICE_HTML)
     adapter = QuizAdapter(page)
     sink = MemorySink()
-    config = make_config(clock, quiz_auto_answer=False, quiz_dump_root=tmp_path)
+    config = make_config(clock, quiz_auto_answer=False, quiz_dump_root=tmp_path, quiz_archive_path=tmp_path / "userdata" / "quiz-archive.jsonl")
 
     outcome = await learn_lesson(page, adapter, LESSON, config, sink)
 
