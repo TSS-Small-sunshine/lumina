@@ -1,17 +1,22 @@
-"""设置页（静态版）：六组分组设置卡。
+"""设置页：分组设置卡（T6 静态版 + T25「运行」分组真正落盘）。
 
 分组照需求基线 §6 与 ``_原型/ui-fluent`` 的设置页：
-浏览器 / 账号与凭证 / 播放 / 调度与通知 / AI / 诊断。
+浏览器 / 账号与凭证 / 播放 / 调度与通知 / AI / 诊断；T25 在最后补一组「运行」
+（课程链接 / 倍速 / 模式 / 单次最多课时数），**改动即落盘** ``userdata/config.json``，
+运行页点「开始」时读的就是这份（见 :mod:`app.config`）。其余分组仍是静态展示。
 
 控件按技术栈映射表选型：开关 ``SwitchButton``、下拉 ``ComboBox``、滑块 ``Slider``、
 输入 ``LineEdit``（全部来自 qfluentwidgets），并同时打上主题契约的 objectName
 （``#FormInput`` / ``#FormCombo`` / ``#PrimaryButton`` …）。
 
-静态版只做界面：不落盘、不校验、不联网。唯一的「活」行为是 —— AI 总开关控制下方
-字段可用性（默认关闭，需求 D07），主题开关由主窗口接线（Ctrl+J / 标题栏按钮同步）。
+除「运行」分组外仍是静态版：不落盘、不校验、不联网。已有的「活」行为 ——
+AI 总开关控制下方字段可用性（默认关闭，需求 D07），主题开关由主窗口接线
+（Ctrl+J / 标题栏按钮同步）；T25 新增的「运行」分组改动即落盘（见上）。
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -23,6 +28,15 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import ComboBox, LineEdit, Slider, SwitchButton
 
+from app.config import (
+    MAX_RATE,
+    MIN_RATE,
+    MODE_LEARN,
+    MODE_REVIEW,
+    AppConfig,
+    load_config,
+    save_config,
+)
 from app.pages.base import (
     Page,
     add_rows,
@@ -33,6 +47,12 @@ from app.pages.base import (
     mono_font,
 )
 from app.theme import is_dark
+
+#: 「运行」分组模式下拉的显示文案（键是落盘值：learn / review）。
+RUN_MODE_LABELS: dict[str, str] = {
+    MODE_LEARN: "学习（只跑待学课时）",
+    MODE_REVIEW: "复习（全量重跑）",
+}
 
 
 def _combo(items: list[str], *, width: int = 240) -> ComboBox:
@@ -110,7 +130,14 @@ class SettingsPage(Page):
     page_title = "设置"
     page_subtitle = "所有改动即时生效，无需重启"
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        config_path: Path | str | None = None,
+    ) -> None:
+        #: 配置文件路径（None = userdata/config.json；测试注入临时文件）
+        self._config_path = config_path
         super().__init__(parent)
 
         self.browser_card = self._build_browser_group()
@@ -119,6 +146,8 @@ class SettingsPage(Page):
         self.schedule_card = self._build_schedule_group()
         self.ai_card = self._build_ai_group()
         self.diagnose_card = self._build_diagnose_group()
+        # T25：运行参数分组放最后（前面六组保持 T6 的既有版式与顺序）
+        self.run_card = self._build_run_group()
         for card in (
             self.browser_card,
             self.account_card,
@@ -126,11 +155,14 @@ class SettingsPage(Page):
             self.schedule_card,
             self.ai_card,
             self.diagnose_card,
+            self.run_card,
         ):
             self.body.addWidget(card)
 
         note = make_label(
-            "静态版界面：设置项暂不落盘，配置读写（pydantic + JSON）随 v0.2 接入。", "Muted"
+            "「运行」分组的改动会立即存到 userdata/config.json，点运行页的「开始」即生效；"
+            "其余分组仍是静态版，配置读写随后续任务接入。",
+            "Muted",
         )
         self.body.addWidget(note)
         self.body.addStretch(1)
@@ -332,6 +364,79 @@ class SettingsPage(Page):
         )
         return card
 
+    # ---------- 运行 ----------
+
+    def _build_run_group(self) -> QFrame:
+        """「运行」分组：运行页点「开始」时读的就是这四项（落盘 userdata/config.json）。"""
+        card, layout = make_section_card("运行")
+        config = load_config(self._config_path)
+
+        self.course_url_input = _line(
+            config.course_url,
+            placeholder="https://... 课程播放页链接",
+            width=480,
+        )
+        # 默认链接很长：光标归位，让输入框先露出 https:// 开头而不是结尾
+        self.course_url_input.setCursorPosition(0)
+        self.rate_slider = Slider()
+        self.rate_slider.setRange(round(MIN_RATE * 100), round(MAX_RATE * 100))
+        self.rate_slider.setValue(round(config.rate * 100))
+        self.rate_slider.setFixedWidth(180)
+        self.rate_value = _value_label(f"{config.rate:.1f}x")
+        self.rate_slider.valueChanged.connect(self._on_rate_changed)
+
+        self.mode_combo = _combo(list(RUN_MODE_LABELS.values()), width=220)
+        self.mode_combo.setCurrentIndex(1 if config.is_review else 0)
+
+        self.max_lessons_spin = _spin(0, 999, config.max_lessons, " 节")
+        self.max_lessons_spin.setToolTip("0 = 不限；跑满这个节数就停下")
+
+        add_rows(
+            layout,
+            [
+                make_setting_row(
+                    "课程链接", "粘贴课程播放页 URL（学习/复习都从这门课开始）", self.course_url_input
+                ),
+                make_setting_row(
+                    "倍速",
+                    "1.0~1.8x；平台按墙钟计进度，1.5x 最稳（再高不会更省时间）",
+                    _inline(self.rate_slider, self.rate_value),
+                ),
+                make_setting_row(
+                    "模式", "学习=只跑待学课时；复习=全量重跑", self.mode_combo
+                ),
+                make_setting_row(
+                    "单次最多课时数", "0 表示不限；跑满即停", self.max_lessons_spin
+                ),
+            ],
+        )
+
+        # 改动即落盘：运行页点「开始」时读的就是这份（避免「界面上改了但没保存」）
+        self.course_url_input.textChanged.connect(self._save_run_config)
+        self.rate_slider.valueChanged.connect(self._save_run_config)
+        self.mode_combo.currentIndexChanged.connect(self._save_run_config)
+        self.max_lessons_spin.valueChanged.connect(self._save_run_config)
+        self.mute_switch.checkedChanged.connect(self._save_run_config)
+        return card
+
+    def _on_rate_changed(self, value: int) -> None:
+        """倍速滑块值（100–180）显示成 1.0x–1.8x。"""
+        self.rate_value.setText(f"{value / 100:.1f}x")
+
+    def run_config(self) -> AppConfig:
+        """把「运行」分组的控件值组装成 :class:`AppConfig`（非法值由它归一化兜底）。"""
+        return AppConfig(
+            course_url=self.course_url_input.text().strip(),
+            rate=self.rate_slider.value() / 100.0,
+            mode=MODE_REVIEW if self.mode_combo.currentIndex() == 1 else MODE_LEARN,
+            max_lessons=self.max_lessons_spin.value(),
+            mute=self.mute_switch.isChecked(),
+        )
+
+    def _save_run_config(self, *_args: object) -> None:
+        """控件变更 → 落盘（失败只 warning，绝不让设置页崩）。"""
+        save_config(self.run_config(), self._config_path)
+
     def set_theme_state(self, dark: bool) -> None:
         """由主窗口在切主题后调用，同步「外观」开关而不触发信号。"""
         blocker = self.theme_switch.blockSignals(True)
@@ -339,4 +444,4 @@ class SettingsPage(Page):
         self.theme_switch.blockSignals(blocker)
 
 
-__all__ = ["SettingsPage"]
+__all__ = ["RUN_MODE_LABELS", "SettingsPage"]

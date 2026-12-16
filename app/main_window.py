@@ -11,11 +11,19 @@
 自绘控件不走 QSS，得按新 token 重画。
 
 切换入口：标题栏「外观」按钮 + ``Ctrl+J`` + 设置页的「外观」开关（三处状态互相同步）。
+
+内核装配（T25 M3-a）：主窗口持有 :class:`app.bus.EventBus` 与**懒创建**的
+:class:`app.runner_worker.RunnerWorker`（第一次点运行页的「开始」才建线程），
+把 bus 传给运行页；关窗时先请 worker 停止并有限等待，避免 QThread 被强杀。
 """
 
 from __future__ import annotations
 
-from PySide6.QtGui import QKeySequence, QShortcut
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication, QWidget
 from qfluentwidgets import (
     FluentIcon,
@@ -25,6 +33,7 @@ from qfluentwidgets import (
     setThemeColor,
 )
 
+from app.bus import EventBus
 from app.pages import AboutPage, CoursesPage, LibraryPage, RunPage, SettingsPage
 from app.theme import apply_theme, is_dark
 from app.theme.design_tokens import BRAND_ACCENT
@@ -39,7 +48,16 @@ WINDOW_SIZE = (1180, 800)
 class MainWindow(FluentWindow):
     """主窗口：主题装配 + 五页导航。"""
 
-    def __init__(self, *, dark: bool | None = None, mica: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        dark: bool | None = None,
+        mica: bool = True,
+        bus: EventBus | None = None,
+        worker_factory: Callable[[], Any] | None = None,
+        config_path: Path | str | None = None,
+    ) -> None:
+        """``bus`` / ``worker_factory`` / ``config_path`` 只在测试里注入；默认自建。"""
         super().__init__()
         self.setObjectName("LuminaMainWindow")
         self.setWindowTitle(APP_TITLE)
@@ -52,10 +70,20 @@ class MainWindow(FluentWindow):
         # 3) 套用 QSS（dark=None 时沿用当前全局主题）
         apply_theme(QApplication.instance(), dark=is_dark() if dark is None else dark)
 
-        self.run_page = RunPage(self)
+        # 内核装配：事件总线共享给运行页；worker 懒创建（第一次点「开始」才建线程）
+        self.bus = bus if bus is not None else EventBus(self)
+        self._worker_factory = worker_factory
+        self._worker: Any = None
+
+        self.run_page = RunPage(
+            self,
+            bus=self.bus,
+            worker_factory=self._ensure_worker,
+            config_path=config_path,
+        )
         self.courses_page = CoursesPage(self)
         self.library_page = LibraryPage(self)
-        self.settings_page = SettingsPage(self)
+        self.settings_page = SettingsPage(self, config_path=config_path)
         self.about_page = AboutPage(self)
         self.pages = [
             self.run_page,
@@ -147,6 +175,40 @@ class MainWindow(FluentWindow):
     def _sync_theme_tooltip(self) -> None:
         target = "浅色" if is_dark() else "深色"
         self._theme_button.setToolTip(f"切换到{target}主题（{THEME_SHORTCUT}）")
+
+    # ---------- 内核 worker 装配 ----------
+
+    @property
+    def worker(self) -> Any:
+        """内核工作线程（懒创建：没点过「开始」时为 None）。"""
+        return self._worker
+
+    def _ensure_worker(self) -> Any:
+        """懒创建 RunnerWorker（注入的 worker_factory 优先，测试用替身）。"""
+        if self._worker is None:
+            factory = self._worker_factory
+            if factory is not None:
+                self._worker = factory()
+            else:
+                # 延迟导入：静态 UI（离屏冒烟）不该为了一个按钮就把 Playwright 拉起来
+                from app.runner_worker import RunnerWorker
+
+                self._worker = RunnerWorker(self.bus, parent=self)
+        return self._worker
+
+    def shutdown_worker(self) -> None:
+        """请内核停止并有限等待线程退出（关窗/托盘退出时调）。"""
+        worker = self._worker
+        if worker is None:
+            return
+        shutdown = getattr(worker, "shutdown", None)
+        if callable(shutdown):
+            shutdown()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """关窗：先停内核（否则 QThread 还活着会被强杀），再交给基类关闭。"""
+        self.shutdown_worker()
+        super().closeEvent(event)
 
 
 __all__ = ["APP_TITLE", "MainWindow", "THEME_SHORTCUT", "WINDOW_SIZE"]

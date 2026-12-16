@@ -198,6 +198,9 @@ class LogPanel(QFrame):
         while len(self._rows) > self._max_lines:
             old = self._rows.pop(0)
             self.content.rows.removeWidget(old)
+            # 先摘出控件树再 deleteLater：DeferredDelete 要等下一次事件循环，
+            # 期间 findChildren 还会看到残影（清屏后旧行会"复活"一轮）
+            old.setParent(None)
             old.deleteLater()
 
     def set_entries(self, entries: Iterable[LogEntry]) -> None:
@@ -210,6 +213,8 @@ class LogPanel(QFrame):
         """清空全部日志行（标题/页脚保留）。"""
         for row in self._rows:
             self.content.rows.removeWidget(row)
+            # 同上：立即脱离控件树，清屏后 findChildren/截图都不会再看到旧行
+            row.setParent(None)
             row.deleteLater()
         self._rows.clear()
 
