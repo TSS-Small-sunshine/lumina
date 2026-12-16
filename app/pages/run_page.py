@@ -1188,7 +1188,11 @@ class RunPage(ResponsivePage, Page):
         if hint:
             text += f"（{hint}）"
         self._log("warn", text)
-        self._set_status("● 需要你处理", "warn")
+        # 只有真有一轮在跑的时候才亮「需要你处理」胶囊；
+        # 「刷新课程列表」触发的 login_required 不算（由课程页负责提示），
+        # 否则刷新登录成功后胶囊还挂着，还会把状态机带歪。
+        if self._state in ACTIVE_STATES:
+            self._set_status("● 需要你处理", "warn")
 
     def _on_course_done(self, event: Any) -> None:
         total = int(getattr(event, "total", 0) or 0)
@@ -1282,8 +1286,14 @@ class RunPage(ResponsivePage, Page):
         )
 
     def _mark_running(self) -> None:
-        """把状态拉回运行中（catalog / lesson.start / session.started 都会调）。"""
-        if self._state in (STATE_IDLE, STATE_STARTING):
+        """把状态拉回运行中（catalog / lesson.start / session.started 都会调）。
+
+        只允许从「启动中」升级：课程页的「刷新课程列表」与运行共用同一个事件总线，
+        刷新会话也会发 session.started / catalog 等事件 —— 若 IDLE 也能升级，
+        刷新一轮之后 _state 就卡在 RUNNING，再点「开始」会被 ACTIVE_STATES 拦住
+        （按钮点了没反应）。刷新时状态保持 IDLE，只写日志。
+        """
+        if self._state == STATE_STARTING:
             self._state = STATE_RUNNING
         if self._state == STATE_RUNNING and "运行中" not in self.status_pill.text():
             self._set_status("● 运行中", "running")

@@ -156,7 +156,10 @@ def test_today_stats_counts_only_today(tmp_path: Path) -> None:
     """today_stats 只算今天（本机时区）的轮次：轮数 / 完成课时 / 学习秒数。"""
     path = tmp_path / "history.json"
     now = datetime.now(TZ)
-    today_stamp = (now - timedelta(minutes=30)).isoformat(timespec="seconds")
+    # 用「当天 00:01」而不是 now-30min：凌晨 0 点后 30 分钟内 now-30min 会落到昨天，
+    # 这个用例就会在每天零点后随机失败（时间相关的 flaky）。
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_stamp = (day_start + timedelta(minutes=1)).isoformat(timespec="seconds")
     yesterday_stamp = (now - timedelta(days=1, hours=2)).isoformat(timespec="seconds")
 
     append_run(_record(started_at=today_stamp, completed=3, duration_s=125.5), path)
