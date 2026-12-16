@@ -7,7 +7,10 @@
   事件直接走 EventBus（与内核子线程用的是同一条路：QtEventSink.emit → bus.event）；
 * 设置页改了「运行」分组 → 落盘配置 → 运行页点「开始」读的就是这份配置，
   所以 start_run 的参数断言能证明「界面配置真的传到了内核入口」；
-* 顺手把跑完一轮的样子按成 _诊断/ui-run-live.png（交付物，供人看效果）。
+* 顺手把跑完一轮的样子按成 _诊断/ui-run-live.png、把「真实进度在动」的运行中样子按成
+  _诊断/ui-run-live2.png（交付物，供人看效果）；
+* T27 的三条重点：lesson.progress 心跳 → 本节进度、catalog.detected 的 completed/pending →
+  环与待学、空闲态没有假数据、本次运行计时（注入虚拟时钟）递增并在 run.finished 停表。
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from PySide6.QtWidgets import QApplication, QLabel
 from app.bus import EventBus, QtEventSink
 from app.config import DEFAULT_COURSE_URL, AppConfig, load_config, save_config
 from app.main_window import MainWindow
+from app.pages import RunPage
 from core.events import (
     CatalogDetected,
     CourseDone,
@@ -35,6 +39,7 @@ from core.events import (
     HumanRequired,
     LessonDone,
     LessonFailed,
+    LessonProgress,
     LessonRetry,
     LessonStart,
     OverlayDetected,
@@ -47,6 +52,7 @@ from core.runner import RunState, RunStopCause
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCREENSHOT = REPO_ROOT / "_诊断" / "ui-run-live.png"
+SCREENSHOT_PROGRESS = REPO_ROOT / "_诊断" / "ui-run-live2.png"
 
 #: 测试用课程链接：格式与真机一致，courseId 是假的（本文件绝不联网）。
 TEST_COURSE_URL = "https://studywisdomh5.zhihuishu.com/study/index?recruitAndCourseId=test-m3a"
@@ -162,6 +168,68 @@ def live(qapp: QApplication, tmp_path_factory: pytest.TempPathFactory) -> Any:
     window.close()
     window.deleteLater()
     qapp.processEvents()
+
+
+class FakeClock:
+    """可手动推进的虚拟时钟（「本次运行」计时用，不真等一秒）。"""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def fresh_page(qapp: QApplication, tmp_path: Path) -> Any:
+    """独立运行页：虚拟时钟 + 假 worker + 临时配置（不依赖 module 窗口的残留状态）。"""
+    _prepare_fonts()
+    config_path = tmp_path / "config.json"
+    save_config(AppConfig(), config_path)
+    clock = FakeClock()
+    fake = FakeWorker()
+    bus = EventBus()
+    page = RunPage(
+        bus=bus,
+        worker_factory=lambda: fake,
+        config_path=config_path,
+        clock=clock,
+    )
+    page.resize(1180, 900)
+    qapp.processEvents()
+    yield SimpleNamespace(page=page, fake=fake, bus=bus, clock=clock)
+    page.close()
+    page.deleteLater()
+    qapp.processEvents()
+
+
+# ---------- 空闲态：启动时没有任何假课程 / 假日志 ----------
+
+
+def test_idle_run_page_has_no_fake_data(fresh_page: Any, qapp: QApplication) -> None:
+    """T27：首屏是空状态——课程「未开始」、进度 0、日志空、「最近运行」暂无记录。"""
+    page = fresh_page.page
+    assert page.state == "idle"
+    assert page.course_title.text() == "未开始"
+    assert page.course_badge.text() == "空闲"
+    assert page.lesson_label.text() == "等待开始"
+    assert page.platform_label.text() == ""
+    assert page.ring.value() == 0
+    assert (page.lesson_bar.value(), page.lesson_value_label.text()) == (0, "0%")
+    assert (page.course_bar.value(), page.course_value_label.text()) == (0, "0 / 0")
+    assert page.log_panel.entries() == []
+    assert page.recent_rows == []
+    assert page.recent_empty_label.text() == "暂无记录"
+    assert page.stats[1].value_label.text() == "—"
+    assert page.stats[2].value_label.text() == "0m"
+    assert page.start_button.isEnabled()
+    assert not page.pause_button.isEnabled()
+    assert not page.stop_button.isEnabled()
+    assert page.status_pill.property("state") == "info"
+    assert "未开始" in page.status_pill.text()
 
 
 # ---------- 配置 / 事件总线（这两条不依赖窗口状态）----------
@@ -358,6 +426,154 @@ def test_events_update_run_page(live: Any, qapp: QApplication) -> None:
     assert page.stats[1].value_label.text() == "29"
 
 
+# ---------- T27：进度类数据真的接到界面上了 ----------
+
+
+def test_catalog_and_lesson_progress_drive_metrics(
+    fresh_page: Any, qapp: QApplication
+) -> None:
+    """catalog.detected(completed=8, pending=44, 52 节) + lesson.progress 的界面映射。"""
+    page = fresh_page.page
+    bus: EventBus = fresh_page.bus
+    assert page.start_run() is True
+    qapp.processEvents()
+
+    bus.publish(
+        CatalogDetected(
+            platform_id="wisdom",
+            lesson_count=52,
+            course_id="c1",
+            course_title="人工智能通识基础",
+            completed_count=8,
+            pending_count=44,
+        )
+    )
+    qapp.processEvents()
+    assert page.course_title.text() == "人工智能通识基础"
+    assert page.course_badge.text() == "wisdom"
+    # 课程进度 = 目录已完成 8 / 52 → 15%；待学课时 = 目录给的 44
+    assert page.ring.value() == round(8 * 100 / 52)
+    assert page.course_bar.value() == round(8 * 100 / 52)
+    assert page.course_value_label.text() == "8 / 52"
+    assert page.stats[1].value_label.text() == "44"
+    assert "共 52 节" in page.stats[1].hint_label.text()
+
+    bus.publish(LessonStart(lesson_index=10, lesson_title="第 11 节 AIGC核心概念"))
+    qapp.processEvents()
+    assert page.lesson_label.text() == "第 11 节 · 第 11 节 AIGC核心概念"
+    assert page.lesson_bar.value() == 0
+
+    # lesson.progress：本节进度 = 平台进度，附带播放位置 / 时长 / 读回倍速
+    bus.publish(
+        LessonProgress(
+            lesson_index=10,
+            lesson_title="第 11 节 AIGC核心概念",
+            platform_progress=62.0,
+            current_time_s=372.0,
+            duration_s=600.0,
+            rate=1.8,
+            lag=4.0,
+        )
+    )
+    qapp.processEvents()
+    assert page.lesson_bar.value() == 62
+    assert page.lesson_value_label.text() == "62%"
+    assert page._platform_progress == pytest.approx(62.0)
+    assert "平台 62%" in page.platform_label.text()
+    assert "06:12 / 10:00" in page.platform_label.text()
+    assert "1.8x" in page.platform_label.text()
+    # 心跳本身不刷日志（界面组件更新，不往「实时日志」灌行）
+    assert page.log_panel.entries()[-1].message.startswith("开始学习")
+
+    # 读不到平台进度的心跳：不清零已显示的进度（不拿 0 冒充）
+    bus.publish(
+        LessonProgress(
+            lesson_index=10,
+            lesson_title="第 11 节 AIGC核心概念",
+            platform_progress=None,
+            current_time_s=378.0,
+            duration_s=600.0,
+        )
+    )
+    qapp.processEvents()
+    assert page.lesson_bar.value() == 62
+
+    # lesson.done：完成数 +1 → 环 9/52 = 17%，待学 -1，本节进度 100%
+    bus.publish(
+        LessonDone(
+            lesson_index=10,
+            lesson_title="第 11 节 AIGC核心概念",
+            platform_progress=100.0,
+            duration_s=450.0,
+        )
+    )
+    qapp.processEvents()
+    assert page.ring.value() == round(9 * 100 / 52)
+    assert page.course_value_label.text() == "9 / 52"
+    assert page.lesson_bar.value() == 100
+    assert page.stats[1].value_label.text() == "43"
+    assert page.stats[0].value_label.text() == "7m"  # 450s 累计
+
+    # lesson.failed：失败计数（待学再 -1）+ 状态胶囊提示
+    bus.publish(
+        LessonFailed(
+            lesson_index=11,
+            reason=FailureReason.STALLED,
+            lesson_title="第 12 节 大模型微调",
+            detail="平台进度 120s 未推进",
+        )
+    )
+    qapp.processEvents()
+    assert page.stats[1].value_label.text() == "42"
+    assert page.status_pill.property("state") == "warn"
+    assert "有课时失败" in page.status_pill.text()
+    assert page.log_panel.entries()[-1].level == "error"
+
+
+def test_run_timer_increments_while_running_and_stops_after_finish(
+    fresh_page: Any, qapp: QApplication
+) -> None:
+    """「本次运行」本地计时：运行中每秒递增，run.finished 停表并冻结。"""
+    page = fresh_page.page
+    clock: FakeClock = fresh_page.clock
+    bus: EventBus = fresh_page.bus
+    assert page.stats[2].value_label.text() == "0m"
+
+    assert page.start_run() is True
+    qapp.processEvents()
+    assert page._elapsed_timer.isActive()
+
+    clock.advance(65.0)
+    page.tick()  # 等价于 QTimer.timeout 触发一次
+    assert page.stats[2].value_label.text() == "1m"
+
+    clock.advance(61.0)
+    page.tick()
+    assert page.stats[2].value_label.text() == "2m"
+
+    bus.publish(
+        RunFinished(
+            run_id="run-t27-timer",
+            mode=RunMode.LEARN,
+            lessons_done=2,
+            lessons_failed=0,
+            courses_done=1,
+            duration_s=126.0,
+            stopped_reason=StopReason.COMPLETED,
+        )
+    )
+    qapp.processEvents()
+    assert not page._elapsed_timer.isActive()
+    # 停表后时间继续走，界面不再变（冻结在收尾时刻）
+    clock.advance(600.0)
+    page.tick()
+    assert page.stats[2].value_label.text() == "2m"
+    # 真实 run.finished 才产生「最近运行」记录
+    assert len(page.recent_rows) == 1
+    assert not page.recent_empty_label.isVisible()
+    assert "1 次" in page.recent_count_label.text()
+
+
 def test_pause_resume_stop_calls_worker(live: Any, qapp: QApplication) -> None:
     """暂停/继续/停止真的调 request_*，按钮文案与状态胶囊跟着变。"""
     page = live.window.run_page
@@ -517,6 +733,92 @@ def test_offscreen_screenshot(live: Any, qapp: QApplication) -> None:
     SCREENSHOT.parent.mkdir(parents=True, exist_ok=True)
     assert image.save(str(SCREENSHOT)), f"截图保存失败：{SCREENSHOT}"
     assert SCREENSHOT.stat().st_size > 10_000
+
+
+def test_offscreen_screenshot_live_progress(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """T27 交付截图：真实进度在动的运行中界面（非零进度环 / 本节进度 / 实时日志）。"""
+    _prepare_fonts()
+    config_path = tmp_path / "config.json"
+    save_config(AppConfig(), config_path)
+    fake = FakeWorker()
+    bus = EventBus()
+    window = MainWindow(
+        dark=True,
+        mica=False,
+        bus=bus,
+        worker_factory=lambda: fake,
+        config_path=config_path,
+    )
+    window.resize(1440, 940)
+    window.show()
+    qapp.processEvents()
+    try:
+        page = window.run_page
+        assert page.start_run() is True
+        qapp.processEvents()
+        # 截图演示用：假定已经跑了 12 分钟（计时本身的递增/停表由专门用例断言）
+        page._run_started_mono -= 754.0
+        page.tick()
+        bus.publish(
+            CatalogDetected(
+                platform_id="wisdom",
+                lesson_count=52,
+                course_id="c1",
+                course_title="人工智能通识基础",
+                completed_count=8,
+                pending_count=44,
+            )
+        )
+        # 上一节先完成（环前进），再进当前节并喂一次进度心跳 → 本节 62%
+        bus.publish(
+            LessonDone(
+                lesson_index=9,
+                lesson_title="第 10 节 大模型提示词",
+                platform_progress=100.0,
+                duration_s=418.0,
+            )
+        )
+        bus.publish(
+            LessonStart(lesson_index=10, lesson_title="AIGC核心概念")
+        )
+        bus.publish(
+            LessonProgress(
+                lesson_index=10,
+                lesson_title="AIGC核心概念",
+                platform_progress=62.0,
+                current_time_s=372.0,
+                duration_s=600.0,
+                rate=1.8,
+                lag=4.0,
+            )
+        )
+        bus.publish(
+            LessonRetry(
+                lesson_index=10,
+                attempt=1,
+                reason="检测到课中弹题，重载后继续",
+                budget_left=2,
+                lesson_title="AIGC核心概念",
+            )
+        )
+        qapp.processEvents()
+
+        assert page.state == "running"
+        assert page.ring.value() == round(9 * 100 / 52)  # 非零进度环
+        assert page.lesson_bar.value() == 62  # 非零本节进度
+        assert page.course_value_label.text() == "9 / 52"
+        assert page.stats[1].value_label.text() == "43"
+        image = window.grab()
+        assert not image.isNull()
+        SCREENSHOT_PROGRESS.parent.mkdir(parents=True, exist_ok=True)
+        assert image.save(str(SCREENSHOT_PROGRESS)), f"截图保存失败：{SCREENSHOT_PROGRESS}"
+        assert SCREENSHOT_PROGRESS.stat().st_size > 10_000
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
 
 
 def test_run_finished_user_stopped(live: Any, qapp: QApplication) -> None:

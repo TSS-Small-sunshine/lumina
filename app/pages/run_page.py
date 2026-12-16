@@ -1,26 +1,30 @@
-"""运行页：真实事件流驱动的运行看板（T6 静态版 → T25 M3-a 接线）。
+"""运行页：真实事件流驱动的运行看板（T6 静态版 → T25 M3-a 接线 → T27 进度数据）。
 
-版式照 原型/ui-fluent/截图/run-react-dark.png，数据来源分两种：
+版式照 原型/ui-fluent/截图/run-react-dark.png，数据来源只有一种：**真实事件流**。
 
-* 首屏（还没点过「开始」）保留 T6 的静态演示数据：一眼能看出运行页长什么样，
-  静态 UI 冒烟用例也依赖这组初始值；
-* 点「开始」之后整页切到**真实事件流**：订阅 app.bus.EventBus，按 core.events
-  的 kind 更新课程名 / 课时与序号 / 进度环 / 本节进度 / 三项统计 / 日志。
+* 首屏（还没点过「开始」）是**空状态**：课程名「未开始」、三条进度全 0、日志为空、
+  「最近运行」显示「暂无记录」，按钮只有「开始」可用——不显示任何假课程 / 假日志；
+* 点「开始」之后整页切到真实事件流：订阅 app.bus.EventBus，按 core.events 的 kind
+  更新课程名 / 课时与序号 / 本节进度 / 课程进度 / 进度环 / 三项统计 / 日志；
+  「本次运行」由本地 QTimer 每秒刷新（不依赖内核事件），run.finished 时停表；
+* 真实跑完一轮（run.finished）才往「最近运行」插一行；没有真实记录就显示「暂无记录」。
 
-事件 → 界面的映射（需求 T25 验收口径）：
+事件 → 界面的映射（需求 T25 / T27 验收口径）：
 
-============== ==========================================================
-kind           界面动作
-============== ==========================================================
-catalog.detected 课程名、课型徽章、课时总数、进度环归零
-lesson.start   当前课时与序号（第 N 节 · 标题）、本节进度归零
-lesson.retry   日志 WARN
-lesson.done    完成数 +1（课程进度环前进）、本节进度 100%、日志 OK
-lesson.failed  失败计数 +1、日志 ERROR
+================ ==========================================================
+kind             界面动作
+================ ==========================================================
+catalog.detected 课程名、课型徽章、课时总数；进度环 / 课程进度 = completed_count，
+                 「待学课时」= pending_count（旧事件没这两个字段时退回 0 / lesson_count）
+lesson.start     当前课时与序号（第 N 节 · 标题）、本节进度归零、清空平台读数
+lesson.progress  本节进度条 / 百分比 = platform_progress，附「平台 x% · mm:ss / mm:ss」
+lesson.retry     日志 WARN
+lesson.done      完成数 +1（课程进度环前进、待学 -1）、本节进度 100%、日志 OK
+lesson.failed    失败计数 +1、待学 -1、状态「有课时失败」、日志 ERROR
 overlay.detected / human.required  日志 WARN + 状态胶囊「需要你处理」
-course.done    状态「已完成」、暂停禁用
-run.finished   状态「已完成」/「已停止」、暂停禁用
-============== ==========================================================
+course.done      状态「已完成」、暂停禁用
+run.finished     状态「已完成」/「已停止」、停表、往「最近运行」插一行真实记录
+================ ==========================================================
 
 按钮接线：
 
@@ -38,6 +42,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -72,34 +77,8 @@ from app.pages.base import (
 from core.events import StopReason
 from core.runner import RunStopCause
 
-#: 假日志（与原型截图一致，级别覆盖 info/ok/warn；首屏静态展示用）
-FAKE_LOGS: Final[tuple[tuple[str, str, str], ...]] = (
-    ("19:53:32", "info", "正在校验登录状态"),
-    ("19:53:34", "ok", "登录状态 结果=复用凭证 剩余有效期=6 天"),
-    ("19:53:41", "info", "正在加载播放页"),
-    ("19:53:42", "ok", "课程目录 课型=融合共享课 课时=31 待学=12"),
-    ("19:53:44", "info", "正在学习 2.3 传统节日的由来"),
-    ("19:53:46", "info", "播放器 倍速=1.8 静音=开 音量=0"),
-    ("19:54:10", "warn", "检测到课中弹题，已自动作答"),
-    ("19:54:26", "info", "平台进度 12% 18% 25% 33% …"),
-    ("19:56:02", "ok", "课时完成 平台进度=100% 用时=137s"),
-    ("19:56:03", "info", "正在学习 2.4 二十四节气的智慧"),
-    ("19:56:05", "warn", "进度落后于播放器，已回到 41% 继续"),
-)
-
-#: 最近运行（时间, 课程, 结果, 时长, 状态文案, 状态）
-RECENT_RUNS: Final[tuple[tuple[str, str, str, str, str, str], ...]] = (
-    ("今天 19:53", "中国饮食文化", "已完成 7 节", "42m", "进行中", "running"),
-    ("昨天 22:10", "人工智能与信息社会", "44 / 44 全部完成", "1h 12m", "完成", "ok"),
-    ("12-13 19:53", "中国饮食文化", "复习 31 节", "6m", "手动停止", "info"),
-)
-
-#: 当前运行卡里的三项统计（数值, 标签, 提示）
-HERO_STATS: Final[tuple[tuple[str, str, str], ...]] = (
-    ("2h 24m", "今日已学", "+38 分钟"),
-    ("12", "待学课时", "预计 96 分钟"),
-    ("42m", "本次运行", "已完成 7 节"),
-)
+#: 空闲态文案（首屏不显示任何假课程 / 假日志；点「开始」后由真实事件填充）
+IDLE_COURSE_TITLE: Final = "未开始"
 
 #: 运行页内部状态机（按钮可用性 / 文案都按它判断）
 STATE_IDLE: Final = "idle"
@@ -124,6 +103,16 @@ def format_span(seconds: float) -> str:
     return f"{hours}h {rest:02d}m"
 
 
+def format_clock(seconds: float) -> str:
+    """秒 → 播放器式时钟（02:31 / 1:02:03；进度读数里用）。"""
+    total = int(max(seconds, 0.0))
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes:02d}:{secs:02d}"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}"
+
+
 def short_url(url: str, width: int = 56) -> str:
     """课程链接太长时截断（日志一行能放下；完整链接在设置页）。"""
     text = (url or "").strip()
@@ -144,8 +133,13 @@ class RunPage(Page):
         bus: EventBus | None = None,
         worker_factory: Callable[[], Any] | None = None,
         config_path: Path | str | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
-        """bus 与运行页共用（主窗口装配）；worker_factory 懒创建，第一次点「开始」才调。"""
+        """bus 与运行页共用（主窗口装配）；worker_factory 懒创建，第一次点「开始」才调。
+
+        ``clock`` 是「本次运行」计时用的时间源（默认 ``time.monotonic``；测试注入虚拟时钟，
+        这样计时递增 / 停表可以确定性地断言，不用真等一秒）。
+        """
         super().__init__(parent)
         #: 配置文件路径（None = userdata/config.json；测试注入临时文件）
         self._config_path = config_path
@@ -159,6 +153,13 @@ class RunPage(Page):
         self._done = 0
         self._failed = 0
         self._learned_s = 0.0
+        #: 目录基线：已完成数 / 本次计划待学数（catalog.detected 的 completed_count / pending_count）
+        self._completed_base = 0
+        self._pending_total = 0
+        #: 最近一次 lesson.progress 的平台读数（None = 本轮还没读到，不拿 0 冒充）
+        self._platform_progress: float | None = None
+        #: 「本次运行」计时用的时间源（测试注入虚拟时钟）
+        self._clock: Callable[[], float] = clock or time.monotonic
         self._run_started_mono: float | None = None
         self._elapsed_frozen: float | None = None
         self._worker_failed_during_start = False
@@ -168,6 +169,7 @@ class RunPage(Page):
             "auth.probe": self._on_auth_probe,
             "catalog.detected": self._on_catalog_detected,
             "lesson.start": self._on_lesson_start,
+            "lesson.progress": self._on_lesson_progress,
             "lesson.retry": self._on_lesson_retry,
             "lesson.done": self._on_lesson_done,
             "lesson.failed": self._on_lesson_failed,
@@ -177,7 +179,8 @@ class RunPage(Page):
             "run.finished": self._on_run_finished,
         }
 
-        self.status_pill = StatusBadge("● 运行中 · 00:42:18", state="running", pill=True)
+        #: 首屏是空状态（没有真实运行前不显示「运行中」的假状态）
+        self.status_pill = StatusBadge("● 未开始", state="info", pill=True)
         self.header_actions.addWidget(self.status_pill, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.hero_card = self._build_hero()
@@ -196,9 +199,9 @@ class RunPage(Page):
 
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(1000)
-        self._elapsed_timer.timeout.connect(self._update_stats)
+        self._elapsed_timer.timeout.connect(self.tick)
         self._set_run_controls(False)
-        # 订阅放最后：首屏静态填充不会被事件处理干扰
+        # 订阅放最后：首屏空状态不会被事件处理干扰
         self.bus.subscribe(self._on_event)
 
     # ---------- 对外属性 ----------
@@ -223,27 +226,31 @@ class RunPage(Page):
 
         left = QVBoxLayout()
         left.setSpacing(8)
-        left.addWidget(make_label("正在运行", "SectionKicker"))
-        self.course_title = SubtitleLabel("中国饮食文化")
+        left.addWidget(make_label("当前课程", "SectionKicker"))
+        # 首屏空状态：没有真实事件前不显示任何假课程名
+        self.course_title = SubtitleLabel(IDLE_COURSE_TITLE)
         self.course_title.setObjectName("HeroTitle")
         left.addWidget(self.course_title)
 
         meta = QHBoxLayout()
         meta.setSpacing(10)
-        self.course_badge = StatusBadge("融合共享课", state="running")
+        self.course_badge = StatusBadge("空闲", state="info")
         meta.addWidget(self.course_badge)
         #: 当前课时与序号（lesson.start 更新成「第 N 节 · 标题」）
-        self.lesson_label = make_label("2.4 二十四节气的智慧", "Muted")
+        self.lesson_label = make_label("等待开始", "Muted")
         meta.addWidget(self.lesson_label)
+        #: 平台读数（lesson.progress 更新成「平台 62% · 06:12 / 10:00」；空闲时为空）
+        self.platform_label = make_label("", "Muted")
+        meta.addWidget(self.platform_label)
         meta.addStretch(1)
         left.addLayout(meta)
         left.addSpacing(12)
 
         lesson_row, self.lesson_bar, self.lesson_value_label = self._progress_row(
-            "本节进度", 68, "68%"
+            "本节进度", 0, "0%"
         )
         course_row, self.course_bar, self.course_value_label = self._progress_row(
-            "课程进度", 61, "19 / 31"
+            "课程进度", 0, "0 / 0"
         )
         left.addLayout(lesson_row)
         left.addLayout(course_row)
@@ -251,7 +258,7 @@ class RunPage(Page):
 
         ring_column = QVBoxLayout()
         ring_column.addStretch(1)
-        self.ring = ProgressRing(61, caption="总进度")
+        self.ring = ProgressRing(0, caption="总进度")
         ring_column.addWidget(self.ring, 0, Qt.AlignmentFlag.AlignCenter)
         ring_column.addStretch(1)
         layout.addLayout(ring_column, 0)
@@ -260,8 +267,13 @@ class RunPage(Page):
         right.setSpacing(16)
         stats_row = QHBoxLayout()
         stats_row.setSpacing(20)
+        # 三项统计（数值, 标签, 提示）：首屏 0，运行后由 _update_stats 刷新
         self.stats: list[StatBlock] = []
-        for value, label, hint in HERO_STATS:
+        for value, label, hint in (
+            ("0m", "今日已学", "本次运行累计"),
+            ("—", "待学课时", "等待目录"),
+            ("0m", "本次运行", "已完成 0 节"),
+        ):
             block = StatBlock(value, label, hint=hint)
             self.stats.append(block)
             stats_row.addWidget(block, 1)
@@ -336,18 +348,17 @@ class RunPage(Page):
     # ---------- 日志与最近运行 ----------
 
     def _build_log_panel(self) -> LogPanel:
-        panel = LogPanel(
+        """实时日志面板：首屏为空，只显示真实内核事件（没有假日志）。"""
+        return LogPanel(
             title="实时日志",
-            hint="logs/run-20261215-1953.log",
+            hint="logs/（运行后生成）",
             footer_left="已订阅内核事件流 · JSONL",
-            footer_right="1,284 行 · 自动滚动",
+            footer_right="0 行 · 自动滚动",
             body_height=290,
         )
-        for time_text, level, message in FAKE_LOGS:
-            panel.append(level, message, time_text)
-        return panel
 
     def _build_recent_card(self) -> QFrame:
+        """最近运行：首屏「暂无记录」，每收到一条真实 run.finished 才插一行。"""
         card = make_card("Card")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(20, 14, 20, 16)
@@ -355,30 +366,85 @@ class RunPage(Page):
 
         head = QHBoxLayout()
         head.addWidget(make_label("最近运行", "CardTitle"), 1)
-        count_label = make_label("近 7 天 · 3 次", "Muted")
-        count_label.setFont(mono_font(11))
-        head.addWidget(count_label, 0, Qt.AlignmentFlag.AlignRight)
+        self.recent_count_label = make_label("近 7 天 · 0 次", "Muted")
+        self.recent_count_label.setFont(mono_font(11))
+        head.addWidget(self.recent_count_label, 0, Qt.AlignmentFlag.AlignRight)
         layout.addLayout(head)
         layout.addWidget(make_divider())
 
-        for time_text, course, result, duration, state_text, state in RECENT_RUNS:
-            row = QHBoxLayout()
-            row.setSpacing(12)
-            time_label = make_label(time_text, "Muted")
-            time_label.setFont(mono_font(11))
-            time_label.setFixedWidth(110)
-            row.addWidget(time_label, 0, Qt.AlignmentFlag.AlignVCenter)
-            row.addWidget(make_label(course, "CardTitle"), 1)
-            row.addWidget(make_label(result, "Muted"), 0, Qt.AlignmentFlag.AlignVCenter)
-            duration_label = make_label(duration, "Value")
-            duration_label.setFixedWidth(70)
-            duration_label.setAlignment(
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-            )
-            row.addWidget(duration_label, 0)
-            row.addWidget(StatusBadge(state_text, state=state), 0, Qt.AlignmentFlag.AlignRight)
-            layout.addLayout(row)
+        #: 真实运行记录行（run.finished 一条一个；`recent_rows` 供测试断言）
+        self.recent_rows: list[QWidget] = []
+        self.recent_body = QVBoxLayout()
+        self.recent_body.setSpacing(6)
+        layout.addLayout(self.recent_body)
+        self.recent_empty_label = make_label("暂无记录", "Muted")
+        self.recent_body.addWidget(self.recent_empty_label)
         return card
+
+    def _add_recent_run(
+        self,
+        time_text: str,
+        course: str,
+        result: str,
+        duration: str,
+        state_text: str,
+        state: str,
+    ) -> None:
+        """往「最近运行」插一行（只在真实 run.finished 时调用）。"""
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(12)
+        time_label = make_label(time_text, "Muted")
+        time_label.setFont(mono_font(11))
+        time_label.setFixedWidth(110)
+        row_layout.addWidget(time_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        row_layout.addWidget(make_label(course, "CardTitle"), 1)
+        row_layout.addWidget(make_label(result, "Muted"), 0, Qt.AlignmentFlag.AlignVCenter)
+        duration_label = make_label(duration, "Value")
+        duration_label.setFixedWidth(70)
+        duration_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        row_layout.addWidget(duration_label, 0)
+        row_layout.addWidget(
+            StatusBadge(state_text, state=state), 0, Qt.AlignmentFlag.AlignRight
+        )
+        self.recent_empty_label.hide()
+        self.recent_body.addWidget(row)
+        self.recent_rows.append(row)
+        self.recent_count_label.setText(f"近 7 天 · {len(self.recent_rows)} 次")
+
+    def _record_recent_run(self, event: Any) -> None:
+        """run.finished → 「最近运行」一行真实记录（没有真实运行就不会有这一行）。"""
+        lessons_done = int(getattr(event, "lessons_done", 0) or 0)
+        lessons_failed = int(getattr(event, "lessons_failed", 0) or 0)
+        duration = float(getattr(event, "duration_s", 0.0) or 0.0)
+        stopped = str(getattr(event, "stopped_reason", "") or "") == StopReason.USER_STOPPED.value
+        course = self.course_title.text().strip()
+        if course in (IDLE_COURSE_TITLE, "正在启动浏览器…", ""):
+            course = "未命名课程"
+        result = f"{lessons_done} 节完成"
+        if lessons_failed:
+            result += f" · {lessons_failed} 节失败"
+        self._add_recent_run(
+            self._event_time_text(event),
+            course,
+            result,
+            format_span(duration or self._elapsed_s()),
+            "停止" if stopped else "完成",
+            "info" if stopped else "ok",
+        )
+
+    @staticmethod
+    def _event_time_text(event: Any) -> str:
+        """事件时间 → 「今天 HH:MM」/「MM-DD HH:MM」（用本机时区）。"""
+        ts = getattr(event, "ts", None)
+        local = ts.astimezone() if isinstance(ts, datetime) else datetime.now()
+        now = datetime.now()
+        if local.date() == now.date():
+            return f"今天 {local:%H:%M}"
+        return f"{local:%m-%d %H:%M}"
 
     # ---------- 按钮：开始 / 暂停 / 继续 / 停止 / 跳过 ----------
 
@@ -524,8 +590,15 @@ class RunPage(Page):
         self._log("info", text)
 
     def _on_catalog_detected(self, event: Any) -> None:
-        total = int(getattr(event, "lesson_count", 0) or 0)
-        self._lesson_total = max(total, 0)
+        total = max(int(getattr(event, "lesson_count", 0) or 0), 0)
+        completed = max(int(getattr(event, "completed_count", 0) or 0), 0)
+        pending = max(int(getattr(event, "pending_count", 0) or 0), 0)
+        # 旧事件（T27 之前没有这两个字段）：退回「全部课时都是待学」的旧口径。
+        if completed == 0 and pending == 0 and total > 0:
+            pending = total
+        self._lesson_total = total
+        self._completed_base = min(completed, total) if total > 0 else completed
+        self._pending_total = min(pending, total) if total > 0 else pending
         title = str(getattr(event, "course_title", "") or "").strip() or "未知课程"
         platform = str(getattr(event, "platform_id", "") or "").strip() or "未知课型"
         self.course_title.setText(title)
@@ -534,16 +607,45 @@ class RunPage(Page):
         self._mark_running()
         self._update_course_progress()
         self._update_stats()
-        self._log("info", f"课程目录：{title} · 课型 {platform} · 共 {self._lesson_total} 节")
+        self._log(
+            "info",
+            f"课程目录：{title} · 课型 {platform} · 共 {self._lesson_total} 节 · "
+            f"已完成 {self._completed_base} / 待学 {self._pending_total}",
+        )
 
     def _on_lesson_start(self, event: Any) -> None:
         index = int(getattr(event, "lesson_index", 0) or 0)
         title = str(getattr(event, "lesson_title", "") or "")
         self.lesson_label.setText(f"第 {index + 1} 节 · {title}")
+        self._platform_progress = None
+        self.platform_label.setText("")
         self._set_bar(self.lesson_bar, self.lesson_value_label, 0, "0%")
         self._mark_running()
         self._update_stats()
         self._log("info", f"开始学习：第 {index + 1} 节 {title}")
+
+    def _on_lesson_progress(self, event: Any) -> None:
+        """lesson.progress：本节进度 = 平台进度；附带播放位置 / 倍速（可选展示）。"""
+        percent = getattr(event, "platform_progress", None)
+        if percent is not None:
+            value = float(percent)
+            self._platform_progress = value
+            self._set_bar(
+                self.lesson_bar, self.lesson_value_label, round(value), f"{value:.0f}%"
+            )
+        current = getattr(event, "current_time_s", None)
+        duration = getattr(event, "duration_s", None)
+        rate = getattr(event, "rate", None)
+        parts: list[str] = []
+        if self._platform_progress is not None:
+            parts.append(f"平台 {self._platform_progress:.0f}%")
+        if current is not None and duration:
+            parts.append(
+                f"{format_clock(float(current))} / {format_clock(float(duration))}"
+            )
+        if rate is not None:
+            parts.append(f"{float(rate):.1f}x")
+        self.platform_label.setText(" · ".join(parts))
 
     def _on_lesson_retry(self, event: Any) -> None:
         attempt = int(getattr(event, "attempt", 1) or 1)
@@ -556,7 +658,9 @@ class RunPage(Page):
         progress = float(getattr(event, "platform_progress", 100.0) or 100.0)
         duration = float(getattr(event, "duration_s", 0.0) or 0.0)
         self._done += 1
+        self._platform_progress = progress
         self._learned_s += max(duration, 0.0)
+        self.platform_label.setText(f"平台 {progress:.0f}% · 已完成")
         self._set_bar(
             self.lesson_bar, self.lesson_value_label, round(progress), f"{progress:.0f}%"
         )
@@ -570,6 +674,7 @@ class RunPage(Page):
         detail = str(getattr(event, "detail", "") or "")
         self._failed += 1
         self._update_stats()
+        self._set_status("● 有课时失败", "warn")
         text = f"课时失败：{title} —— {reason}"
         if detail:
             text += f"（{detail}）"
@@ -599,7 +704,10 @@ class RunPage(Page):
         completed = int(getattr(event, "completed", 0) or 0)
         failed = int(getattr(event, "failed", 0) or 0)
         duration = float(getattr(event, "duration_s", 0.0) or 0.0)
-        self._lesson_total = total or self._lesson_total
+        # course.done.total 是「本次计划」的节数；课程总课时仍以 catalog.detected 为准，
+        # 否则课程进度环会在按 max_lessons 截断时被换成计划数（分母变小、进度虚高）。
+        if self._lesson_total <= 0:
+            self._lesson_total = max(total, 0)
         self._done = max(self._done, completed)
         self._failed = max(self._failed, failed)
         self._update_course_progress()
@@ -630,6 +738,8 @@ class RunPage(Page):
             f"运行结束：{tail} · 完成 {lessons_done} 节 · 失败 {lessons_failed} 节 · "
             f"用时 {format_span(duration or self._elapsed_s())}",
         )
+        # 真实跑完一轮才插「最近运行」一行（没有真实运行就没有记录）。
+        self._record_recent_run(event)
 
     # ---------- 小工具 ----------
 
@@ -637,16 +747,20 @@ class RunPage(Page):
         """点「开始」后把整页切到「本轮运行」的干净状态（清掉静态演示数据）。"""
         self._state = STATE_STARTING
         self._lesson_total = 0
+        self._completed_base = 0
+        self._pending_total = 0
+        self._platform_progress = None
         self._done = 0
         self._failed = 0
         self._learned_s = 0.0
-        self._run_started_mono = time.monotonic()
+        self._run_started_mono = self._clock()
         self._elapsed_frozen = None
         self.log_panel.clear()
         self.course_title.setText("正在启动浏览器…")
         self.course_badge.setText("准备中")
         self.course_badge.setState("running")
         self.lesson_label.setText("等待课程目录")
+        self.platform_label.setText("")
         self.ring.setValue(0)
         self._set_bar(self.lesson_bar, self.lesson_value_label, 0, "0%")
         self._set_bar(self.course_bar, self.course_value_label, 0, "0 / 0")
@@ -690,11 +804,12 @@ class RunPage(Page):
         label.setText(text)
 
     def _update_course_progress(self) -> None:
-        """课程进度 = 已完成 / 课时总数（进度环与课程进度条同源）。"""
+        """课程进度 = 目录已完成数 + 本次完成数 / 课时总数（进度环与课程进度条同源）。"""
         total = self._lesson_total
+        completed = self._completed_base + self._done
         if total > 0:
-            percent = round(self._done * 100 / total)
-            text = f"{self._done} / {total}"
+            percent = round(min(completed, total) * 100 / total)
+            text = f"{min(completed, total)} / {total}"
         else:
             percent = 0
             text = "0 / 0"
@@ -702,12 +817,12 @@ class RunPage(Page):
         self._set_bar(self.course_bar, self.course_value_label, percent, text)
 
     def _update_stats(self) -> None:
-        """三项统计：今日已学（本次累计）/ 待学课时 / 本次运行。"""
+        """三项统计：今日已学（本次累计）/ 待学课时（目录待学 - 本次完成失败）/ 本次运行。"""
         total = self._lesson_total
         self.stats[0].setValue(format_span(self._learned_s))
         self.stats[0].setHint("本次运行累计")
         if total > 0:
-            pending = max(total - self._done - self._failed, 0)
+            pending = max(self._pending_total - self._done - self._failed, 0)
             self.stats[1].setValue(str(pending))
             self.stats[1].setHint(f"共 {total} 节")
         else:
@@ -716,13 +831,17 @@ class RunPage(Page):
         self.stats[2].setValue(format_span(self._elapsed_s()))
         self.stats[2].setHint(f"已完成 {self._done} 节")
 
+    def tick(self) -> None:
+        """每秒钟刷新「本次运行」计时（QTimer 槽；测试可手动调用，不必真等一秒）。"""
+        self._update_stats()
+
     def _elapsed_s(self) -> float:
         """本轮已运行秒数（结束后冻结在收尾时刻）。"""
         if self._elapsed_frozen is not None:
             return self._elapsed_frozen
         if self._run_started_mono is None:
             return 0.0
-        return max(time.monotonic() - self._run_started_mono, 0.0)
+        return max(self._clock() - self._run_started_mono, 0.0)
 
     def _log(self, level: str, message: str) -> None:
         """日志面板追加一行（级别决定 #LogLevel 着色）并同步页脚行数。"""
@@ -732,10 +851,9 @@ class RunPage(Page):
 
 __all__ = [
     "ACTIVE_STATES",
-    "FAKE_LOGS",
-    "HERO_STATS",
-    "RECENT_RUNS",
+    "IDLE_COURSE_TITLE",
     "RunPage",
+    "format_clock",
     "format_span",
     "short_url",
 ]

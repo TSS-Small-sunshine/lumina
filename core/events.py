@@ -45,6 +45,7 @@ __all__ = [
     "HumanRequired",
     "LessonDone",
     "LessonFailed",
+    "LessonProgress",
     "LessonRetry",
     "LessonStart",
     "MemorySink",
@@ -107,6 +108,7 @@ class EventKind(StrEnum):
     AUTH_PROBE = "auth.probe"
     CATALOG_DETECTED = "catalog.detected"
     LESSON_START = "lesson.start"
+    LESSON_PROGRESS = "lesson.progress"
     LESSON_RETRY = "lesson.retry"
     LESSON_DONE = "lesson.done"
     LESSON_FAILED = "lesson.failed"
@@ -155,7 +157,13 @@ class AuthProbe(Event):
 
 
 class CatalogDetected(Event):
-    """课型识别 + 目录采集完成（需求 B2/B3）。"""
+    """课型识别 + 目录采集完成（需求 B2/B3）。
+
+    ``completed_count`` / ``pending_count`` 是 T27 的**可选加法字段**（默认 0，旧日志/旧
+    发送端解析不受影响）：前者是目录里平台口径「已完成」的课时数，后者是本次计划要跑的
+    课时数（受起点 / 最大课时数 / 学习或复习模式影响）。UI 用它们先把「课程进度环」和
+    「待学课时」填成真实值，再随 lesson.done / lesson.failed 前进。
+    """
 
     kind: Literal["catalog.detected"] = "catalog.detected"
     platform_id: str
@@ -163,6 +171,10 @@ class CatalogDetected(Event):
     course_id: str | None = None
     course_title: str | None = None
     url: str | None = None
+    #: 目录里平台口径「已完成」的课时数（0 = 没提供，UI 按旧口径从 0 起算）。
+    completed_count: int = Field(default=0, ge=0)
+    #: 本次计划要跑的课时数（0 = 没提供，UI 退回 lesson_count - completed_count）。
+    pending_count: int = Field(default=0, ge=0)
 
 
 class LessonStart(Event):
@@ -173,6 +185,30 @@ class LessonStart(Event):
     lesson_title: str
     course_id: str | None = None
     mode: RunMode | None = None
+
+
+class LessonProgress(Event):
+    """单课时进度心跳（T27）：播放层每 ``progress_interval_s`` 秒发一条，UI 实时更新。
+
+    与 :class:`LessonDone` / :class:`LessonFailed` 的终态事件互补，不是重复：终态只发一次，
+    心跳让界面在长课时里也能看到「本节进度 / 平台进度 / 播放位置」在动。
+
+    各字段都可能读不到（读不到就是 ``None``，**不要拿 0 冒充**）：
+
+    * ``platform_progress``：平台侧课时进度百分比 0~100；
+    * ``current_time_s`` / ``duration_s``：播放器当前位置与总时长（秒）；
+    * ``rate``：**读回**的播放倍速（不是下发的目标值）；
+    * ``lag``：视频进度% − 平台进度%（正数 = 视频跑在平台前面）。
+    """
+
+    kind: Literal["lesson.progress"] = "lesson.progress"
+    lesson_index: int = Field(ge=0)
+    lesson_title: str
+    platform_progress: float | None = None
+    current_time_s: float | None = None
+    duration_s: float | None = None
+    rate: float | None = None
+    lag: float | None = None
 
 
 class LessonRetry(Event):
@@ -257,6 +293,7 @@ EventUnion = Annotated[
     | AuthProbe
     | CatalogDetected
     | LessonStart
+    | LessonProgress
     | LessonRetry
     | LessonDone
     | LessonFailed

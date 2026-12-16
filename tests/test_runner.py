@@ -24,6 +24,7 @@ from core.events import (
     FailureReason,
     LessonDone,
     LessonFailed,
+    LessonProgress,
     LessonStart,
     MemorySink,
     RunFinished,
@@ -720,6 +721,61 @@ async def test_event_sequence_has_no_duplicate_lesson_events() -> None:
     assert len(run_ids) == 1
     assert None not in run_ids
 
+async def test_catalog_detected_carries_completed_and_pending_counts() -> None:
+    '''T27：catalog.detected 带「目录已完成数」与「本次计划数」（UI 进度环的起点）。
+
+    学习模式下 completed=(0,1) 的两节跳过：completed_count=2；计划只剩 3 节 →
+    pending_count=3（19 个目录的一门课里只跑待学）。
+    '''
+    sink = MemorySink()
+    state = await _runner(_lessons(5, completed=(0, 1)), sink=sink).start()
+    catalog_event = sink.events[0]
+    assert catalog_event.kind == 'catalog.detected'
+    assert catalog_event.lesson_count == 5
+    assert catalog_event.completed_count == 2
+    assert catalog_event.pending_count == 3
+    assert state.lessons_done == 3
+
+
+async def test_learner_progress_heartbeat_is_forwarded_with_run_id() -> None:
+    '''T27：播放层发的 lesson.progress 由 _LearnerSink 放行并补本次运行 run_id。
+
+    与 lesson.start/done/failed 不同，进度心跳不重发：JSONL 里只有播放层那一条。
+    '''
+    sink = MemorySink()
+
+    class ProgressLearner:
+        '''假 learn_lesson：发一条进度心跳 + 自己发的终态事件（会被过滤）。'''
+
+        async def __call__(self, page, adapter, lesson, config, learner_sink):
+            learner_sink.emit(
+                LessonProgress(
+                    lesson_index=lesson.index,
+                    lesson_title=lesson.title,
+                    platform_progress=42.0,
+                    current_time_s=126.0,
+                    duration_s=600.0,
+                    rate=1.8,
+                    lag=3.0,
+                )
+            )
+            learner_sink.emit(LessonStart(lesson_index=lesson.index, lesson_title=lesson.title))
+            return _completed()
+
+    runner = _runner(_lessons(1), sink=sink, learner=ProgressLearner())
+    await runner.start()
+
+    progress = [event for event in sink.events if event.kind == 'lesson.progress']
+    assert len(progress) == 1
+    heartbeat = progress[0]
+    assert isinstance(heartbeat, LessonProgress)
+    assert heartbeat.run_id == runner.run_id
+    assert heartbeat.platform_progress == pytest.approx(42.0)
+    assert heartbeat.current_time_s == pytest.approx(126.0)
+    # _LearnerSink 仍然过滤播放层的 lesson.start（Runner 自己发的那条在）
+    starts = [event for event in sink.events if event.kind == 'lesson.start']
+    assert len(starts) == 1
+
 
 async def test_run_finished_counts_and_duration() -> None:
     '''run.finished 的计数 / 耗时用注入时钟算（不依赖 wall clock）。'''
@@ -928,7 +984,9 @@ async def test_stop_inside_lesson_end_to_end_with_real_learner() -> None:
     assert state.lessons_aborted == 1
     assert state.lessons_failed == 0
     assert state.lessons_done == 0
-    assert _kinds(sink) == ('catalog.detected', 'lesson.start', 'course.done', 'run.finished')
+    # T27：真 learn_lesson 会带 lesson.progress 心跳；这里只断言课时级终态序列。
+    terminal_kinds = tuple(kind for kind in _kinds(sink) if kind != 'lesson.progress')
+    assert terminal_kinds == ('catalog.detected', 'lesson.start', 'course.done', 'run.finished')
 
 
 async def test_pause_inside_lesson_end_to_end_reenters_same_lesson() -> None:

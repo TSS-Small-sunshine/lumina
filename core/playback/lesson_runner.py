@@ -187,6 +187,7 @@ from core.events import (
     HumanRequired,
     LessonDone,
     LessonFailed,
+    LessonProgress,
     LessonRetry,
     LessonStart,
     OverlayDetected,
@@ -322,6 +323,9 @@ class PlaybackConfig:
             非预期暂停时重新下发，最快每个间隔一次，避免和平台「每轮改回去」对打。
         diagnostic_interval_s: 播放诊断行的打印间隔（秒，T16），默认每 5s 一行：
             ``rate=1.80 paused=False t=123.4/1188.0 platform=68.0%``。
+        progress_interval_s: 单课时进度心跳（``lesson.progress`` 事件，T27）的发送间隔
+            （秒，默认 5s，与诊断行同频、同位置发送）：视频读到 100% 的那一轮不发
+            （终态 ``lesson.done`` 会带 100%），回退重播 / 完成时不额外补发，避免刷屏。
         human_wait_excludes_stall: 人工等待（弹题/验证）时长是否从 ``elapsed_s`` 中剔除
             （T16，默认 True）；停滞计时在人工等待期间本来就暂停。
         adaptive_rate: 是否按「视频进度 - 平台进度」自适应调整倍速（T19，默认 True）：
@@ -380,6 +384,7 @@ class PlaybackConfig:
     overlay_episode_limit: int = 20
     rate_check_interval_s: float = 2.0
     diagnostic_interval_s: float = 5.0
+    progress_interval_s: float = 5.0
     human_wait_excludes_stall: bool = True
     adaptive_rate: bool = True
     catch_up_high: float = 20.0
@@ -411,6 +416,7 @@ class PlaybackConfig:
             "duration_epsilon_s",
             "rate_check_interval_s",
             "diagnostic_interval_s",
+            "progress_interval_s",
             "catch_up_high",
             "overlay_human_poll_s",
             "activate_retry_interval_s",
@@ -883,6 +889,30 @@ def _format_lag(lag: float | None) -> str:
 def _format_percent(percent: float | None) -> str:
     """平台进度 → ``68.0%``；读不到用 ``?``（不要拿 0 冒充）。"""
     return "?" if percent is None else f"{percent:.1f}%"
+
+
+def _emit_progress(
+    sink: EventSink,
+    lesson: Lesson,
+    video: VideoState | None,
+    percent: float | None,
+) -> None:
+    """发一条 ``lesson.progress`` 心跳（T27）：UI 据此实时更新本节进度。
+
+    各读数读不到就是 ``None``（不拿 0 冒充）；``platform_progress`` 夹进 0~100 后发出。
+    只发心跳、不发终态；``lesson.done`` / ``lesson.failed`` 仍由 :func:`learn_lesson` 收尾。
+    """
+    sink.emit(
+        LessonProgress(
+            lesson_index=lesson.index,
+            lesson_title=lesson.title,
+            platform_progress=None if percent is None else min(100.0, max(0.0, percent)),
+            current_time_s=None if video is None else video.current_time,
+            duration_s=None if video is None else video.duration,
+            rate=None if video is None else video.playback_rate,
+            lag=progress_lag(video, percent),
+        )
+    )
 
 
 def _rate_is_off(video: VideoState, target: float) -> bool:
@@ -1889,6 +1919,8 @@ async def _play_loop(
     # T16：人工等待起点（None = 不在人工等待）、诊断/自愈的节流时间戳
     human_wait_started: float | None = None
     last_diagnostic_at: float | None = None
+    # T27：lesson.progress 心跳的节流时间戳（与诊断行分开，间隔各自可配）
+    last_progress_at: float | None = None
     last_heal_at = config.now()
     # T17：本课第一次遇到弹题时采集一次 DOM（之后不再采，避免刷出几十个目录）
     quiz_dumped = False
@@ -2029,6 +2061,15 @@ async def _play_loop(
         if last_diagnostic_at is None or now - last_diagnostic_at >= config.diagnostic_interval_s:
             LOGGER.info("%s", format_diagnostic(video, percent))
             last_diagnostic_at = now
+        # T27 进度心跳：与诊断行同一位置、按 progress_interval_s 节流发给 UI。
+        # 平台已 100% 的这轮不发（终态 lesson.done 会带 100%）；回退重播 / 完成时也不补发，
+        # 保证事件流里不会有「progress+retry」「progress+done」两组重复刷屏。
+        if (percent is None or percent < 100.0) and (
+            last_progress_at is None
+            or now - last_progress_at >= config.progress_interval_s
+        ):
+            _emit_progress(sink, lesson, video, percent)
+            last_progress_at = now
 
         # T19 自适应倍速对齐：lag 超阈值就临时降速、平台追上再恢复（只在下发时打日志）
         aligned = await _align_rate(page, config, run, video, percent)

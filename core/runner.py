@@ -406,8 +406,10 @@ class _LearnerSink:
 
     learn_lesson 会发 ``lesson.start`` / ``lesson.done`` / ``lesson.failed``；Runner
     也要发同样三条（这样才能带上 course_id / mode，并让假 learner 的用例也有一致的事件
-    序列）。两边都发会在 JSONL 里出现重复，所以这里过滤掉播放层那三条，其余
-    （lesson.retry / overlay.detected / human.required）原样转发，并补上 run_id。
+    序列）。两边都发会在 JSONL 里出现重复，所以这里过滤掉播放层那三条；其余
+    （``lesson.progress`` 进度心跳 / lesson.retry / overlay.detected / human.required）
+    原样转发，并补上本次运行的 run_id——心跳由播放层限频（progress_interval_s），
+    Runner 不再另发，所以 UI 拿到的进度是每秒/数秒一条的稳定流。
     '''
 
     __slots__ = ('_inner', '_run_id')
@@ -599,6 +601,11 @@ class Runner:
                 await self._sleep(CATALOG_RETRY_S)
         if catalog is None:
             raise RuntimeError('目录采集失败：重试次数用尽')
+        # T27：把「目录里已完成数」与「本次计划数」一并带给 UI（进度环 / 待学课时的起点）。
+        # completed_count 是目录的平台口径（完成标记或进度 >=100），与运行模式无关；
+        # pending_count 复用 build_plan（已含学习/复习模式、起点、max_lessons 的筛选）。
+        completed_count = sum(1 for lesson in catalog.lessons if _is_lesson_done(lesson))
+        pending_count = len(self.build_plan(catalog))
         self._emit(
             CatalogDetected(
                 run_id=self._run_id,
@@ -607,6 +614,8 @@ class Runner:
                 course_id=catalog.course_id,
                 course_title=catalog.course_title,
                 url=None,
+                completed_count=completed_count,
+                pending_count=pending_count,
             )
         )
         return catalog

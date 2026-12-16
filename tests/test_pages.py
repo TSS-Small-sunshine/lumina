@@ -142,22 +142,29 @@ def test_ctrl_j_shortcut_is_installed(window: MainWindow) -> None:
 
 
 def test_run_page_controls(window: MainWindow) -> None:
-    """当前运行卡 + 进度环 / 两条进度 / 三项统计 / 三个按钮。"""
+    """空闲态：当前运行卡结构齐全，但进度全 0、只有「开始」可点（T27 去假数据）。"""
     page = window.run_page
     assert page.findChild(QFrame, "HeroCard") is not None
 
     ring = page.findChild(ProgressRing)
     assert ring is not None
-    assert ring.value() == 61
+    assert ring.value() == 0
 
     bars = page.findChildren(QProgressBar, "Progress")
     assert len(bars) >= 2
-    assert {bar.value() for bar in bars} >= {68, 61}
+    assert {bar.value() for bar in bars} == {0}
 
     texts = {label.text() for label in page.findChildren(QLabel)}
     assert "今日已学" in texts
     assert "待学课时" in texts
     assert "本次运行" in texts
+    assert "未开始" in texts
+    assert "等待开始" in texts
+
+    assert page.start_button.isEnabled()
+    assert not page.pause_button.isEnabled()
+    assert not page.stop_button.isEnabled()
+    assert not page.skip_button.isEnabled()
 
     primary = {button.text() for button in page.findChildren(QPushButton, "PrimaryButton")}
     secondary = {button.text() for button in page.findChildren(QPushButton, "SecondaryButton")}
@@ -166,27 +173,25 @@ def test_run_page_controls(window: MainWindow) -> None:
 
     pill = page.findChild(QLabel, "StatusPill")
     assert pill is not None
-    assert pill.property("state") == "running"
-    assert "运行中" in pill.text()
+    assert pill.property("state") == "info"
+    assert "未开始" in pill.text()
 
 
 def test_run_page_log_panel_and_recent_runs(window: MainWindow) -> None:
-    """日志面板逐行着色（#LogLevel 动态属性 level）+ 最近运行表。"""
+    """空闲态日志为空、最近运行「暂无记录」（T27：启动时不显示假日志 / 假课程）。"""
     page = window.run_page
     assert page.findChild(QFrame, "LogPanel") is page.log_panel
-    assert len(page.log_panel.entries()) == 11
-
-    levels = page.findChildren(QLabel, "LogLevel")
-    assert len(levels) == 11
-    assert {label.property("level") for label in levels} == {"info", "ok", "warn"}
-    assert all(label.text() in {"INFO", "OK", "WARN", "ERROR"} for label in levels)
-    assert len(page.findChildren(QLabel, "LogTime")) == 11
-    assert len(page.findChildren(QLabel, "LogMessage")) == 11
+    assert page.log_panel.entries() == []
+    assert page.findChildren(QLabel, "LogLevel") == []
+    assert page.findChildren(QLabel, "LogTime") == []
 
     recent_texts = {label.text() for label in page.findChildren(QLabel)}
     assert "最近运行" in recent_texts
-    assert "中国饮食文化" in recent_texts
-    assert "人工智能与信息社会" in recent_texts
+    assert "暂无记录" in recent_texts
+    assert page.recent_rows == []
+    # 假课程名 / 假「最近运行」都不该出现在首屏
+    assert "中国饮食文化" not in recent_texts
+    assert "人工智能与信息社会" not in recent_texts
 
 
 # ---------- 课程页 ----------

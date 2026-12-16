@@ -334,7 +334,8 @@ async def test_retry_then_platform_reaches_100(event_sink: MemorySink) -> None:
 
     assert outcome.status is LessonStatus.COMPLETED
     assert outcome.retries == 1
-    kinds = event_sink.kinds()
+    # T27：心跳（lesson.progress）会插在中间；这里只断言课时级事件顺序。
+    kinds = tuple(kind for kind in event_sink.kinds() if kind != "lesson.progress")
     assert kinds == ("lesson.start", "lesson.retry", "lesson.done")
     retry = next(event for event in event_sink if isinstance(event, LessonRetry))
     assert retry.attempt == 1
@@ -660,6 +661,8 @@ def test_config_defaults_and_rate_clamp() -> None:
     # T22 起播对齐的生产默认值：开启 + 10s 容差
     assert config.start_align is True
     assert config.start_align_tolerance_s == 10.0
+    # T27 进度心跳：与诊断行同频的生产默认值 5s
+    assert config.progress_interval_s == 5.0
     # 控制注入默认关闭：M1 单独使用时行为与以前完全一致（不查任何外部标志）
     assert config.should_stop is None
     assert config.on_poll is None
@@ -676,6 +679,8 @@ def test_config_defaults_and_rate_clamp() -> None:
         PlaybackConfig(catch_up_low=-1.0)
     with pytest.raises(ValueError):
         PlaybackConfig(start_align_tolerance_s=-1.0)
+    with pytest.raises(ValueError):
+        PlaybackConfig(progress_interval_s=0)
 
 
 # =============================================================================
@@ -764,8 +769,8 @@ async def test_should_stop_aborts_within_two_polls_and_pauses_video(
     assert video.pause_calls == 1 and page.pause_requests == 1
     assert 0.0 < (outcome.platform_progress or 0.0) < 100.0
     assert "中止" in outcome.reason
-    # ABORTED 不发课时终态事件：既不是完成也不是失败
-    assert event_sink.kinds() == ("lesson.start",)
+    # ABORTED 不发课时终态事件：既不是完成也不是失败（T27 的进度心跳不算终态）
+    assert tuple(kind for kind in event_sink.kinds() if kind != "lesson.progress") == ("lesson.start",)
 
 
 async def test_should_stop_before_playback_is_aborted_not_activation_failure(
@@ -1076,6 +1081,47 @@ async def test_diagnostic_line_has_lag_field(caplog: pytest.LogCaptureFixture) -
     lines = [record.getMessage() for record in caplog.records if pattern.match(record.getMessage())]
     assert lines, [record.getMessage() for record in caplog.records]
     assert any(re.search(r"lag=(?:[1-9]\d*\.\d)", line) for line in lines), lines
+
+async def test_lesson_progress_heartbeat_is_throttled_and_carries_readings(
+    event_sink: MemorySink,
+) -> None:
+    """T27：lesson.progress 与诊断行同位置、按 progress_interval_s 节流，字段是真实读数。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=20.0)
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(
+        progress_fn=lambda: min(100.0, video.current_time / video.duration * 100.0)
+    )
+
+    outcome = await _play(
+        clock,
+        video,
+        adapter,
+        event_sink,
+        poll_s=0.5,
+        diagnostic_interval_s=5.0,
+        progress_interval_s=5.0,
+        stall_s=5.0,
+    )
+
+    assert outcome.status is LessonStatus.COMPLETED
+    progress = [event for event in event_sink.events if event.kind == "lesson.progress"]
+    # 20s / 1.8x ≈ 11s 播放，5s 一条 → 2~4 条；不是每 poll（~22 条）一条
+    assert 2 <= len(progress) <= 4, progress
+    first = progress[0]
+    assert first.lesson_index == LESSON.index
+    assert first.lesson_title == LESSON.title
+    assert first.current_time_s is not None and first.current_time_s >= 0.0
+    assert first.duration_s == pytest.approx(20.0)
+    assert first.rate == pytest.approx(1.8)
+    assert first.lag is not None
+    # 平台到 100% 的那轮不发心跳（终态 lesson.done 带 100%，避免同一秒重复刷屏）
+    assert all(
+        event.platform_progress is None or event.platform_progress < 100.0
+        for event in progress
+    )
+    # 真终态事件仍然只有一条 lesson.done（心跳不替代终态）
+    assert event_sink.kinds().count("lesson.done") == 1
 
 
 async def test_adaptive_rate_off_keeps_legacy_fixed_rate_behavior(

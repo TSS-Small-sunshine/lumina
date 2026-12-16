@@ -391,7 +391,8 @@ async def test_activation_blocked_waits_for_human_then_plays(tmp_path: Path) -> 
     assert page.front_calls == 1  # 窗口前置，让用户看见验证
     # 事件顺序：start → overlay.detected(await_human) → human.required →
     #           overlay.detected(resolved) → done
-    assert sink.kinds() == (
+    # T27：播放循环里会有 lesson.progress 心跳；这里过滤掉，只断言课时级事件顺序。
+    assert tuple(kind for kind in sink.kinds() if kind != "lesson.progress") == (
         "lesson.start",
         "overlay.detected",
         "human.required",

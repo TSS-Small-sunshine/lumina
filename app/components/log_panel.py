@@ -127,7 +127,7 @@ class LogRow(QWidget):
 
 
 class LogPanel(QFrame):
-    """实时日志面板（静态版：用假日志填充，接口留给内核事件流）。"""
+    """实时日志面板（运行页只往里追加真实内核事件；测试/预览可用 set_entries 预填）。"""
 
     def __init__(
         self,

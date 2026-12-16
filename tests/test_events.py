@@ -22,6 +22,7 @@ from core.events import (
     HumanRequired,
     LessonDone,
     LessonFailed,
+    LessonProgress,
     LessonRetry,
     LessonStart,
     MemorySink,
@@ -51,10 +52,27 @@ def make_events() -> list[Event]:
             account_masked="13****89",
         ),
         CatalogDetected(
-            ts=TS, run_id=RUN_ID, platform_id="legacy", lesson_count=42, course_title="高等数学"
+            ts=TS,
+            run_id=RUN_ID,
+            platform_id="legacy",
+            lesson_count=42,
+            course_title="高等数学",
+            completed_count=8,
+            pending_count=34,
         ),
         LessonStart(
             ts=TS, run_id=RUN_ID, lesson_index=3, lesson_title="1.3 极限", mode=RunMode.LEARN
+        ),
+        LessonProgress(
+            ts=TS,
+            run_id=RUN_ID,
+            lesson_index=3,
+            lesson_title="1.3 极限",
+            platform_progress=45.0,
+            current_time_s=123.4,
+            duration_s=380.0,
+            rate=1.8,
+            lag=18.3,
         ),
         LessonRetry(
             ts=TS, run_id=RUN_ID, lesson_index=3, attempt=2, reason="回退 5%", budget_left=1
@@ -80,10 +98,10 @@ def make_events() -> list[Event]:
 
 
 def test_every_event_kind_is_covered() -> None:
-    """EventKind 的 11 个值都要有具体事件类，且事件里的 kind 与枚举字面量一致。"""
+    """EventKind 的 12 个值都要有具体事件类，且事件里的 kind 与枚举字面量一致。"""
     events = make_events()
     assert {event.kind for event in events} == EVENT_KINDS
-    assert len(events) == len(EVENT_KINDS) == 11
+    assert len(events) == len(EVENT_KINDS) == 12
 
 
 @pytest.mark.parametrize("event", make_events())
@@ -211,6 +229,7 @@ def test_kind_constants_match_class_literals() -> None:
         EventKind.AUTH_PROBE: AuthProbe,
         EventKind.CATALOG_DETECTED: CatalogDetected,
         EventKind.LESSON_START: LessonStart,
+        EventKind.LESSON_PROGRESS: LessonProgress,
         EventKind.LESSON_RETRY: LessonRetry,
         EventKind.LESSON_DONE: LessonDone,
         EventKind.LESSON_FAILED: LessonFailed,
@@ -221,3 +240,53 @@ def test_kind_constants_match_class_literals() -> None:
     }
     for kind, event_cls in mapping.items():
         assert event_cls.model_fields["kind"].default == kind.value
+
+
+def test_lesson_progress_roundtrip_with_unknown_readings() -> None:
+    """lesson.progress 的读数都可能读不到：None 原样序列化/反序列化，不拿 0 冒充。"""
+    event = LessonProgress(lesson_index=11, lesson_title="第 11 节 AIGC核心概念")
+    assert event.platform_progress is None
+    parsed = parse_event(event.to_jsonl())
+    assert isinstance(parsed, LessonProgress)
+    assert parsed == event
+    payload = json.loads(event.to_jsonl())
+    assert payload["kind"] == EventKind.LESSON_PROGRESS.value
+    assert payload["platform_progress"] is None
+
+
+def test_catalog_counts_are_optional_and_backward_compatible() -> None:
+    """旧日志没有 completed_count / pending_count：仍能解析，两个字段默认 0。"""
+    legacy = (
+        '{"kind": "catalog.detected", "platform_id": "wisdom",'
+        ' "lesson_count": 52, "course_title": "人工智能通识基础"}'
+    )
+    parsed = parse_event(legacy)
+    assert isinstance(parsed, CatalogDetected)
+    assert parsed.completed_count == 0
+    assert parsed.pending_count == 0
+
+    fresh = CatalogDetected(
+        platform_id="wisdom",
+        lesson_count=52,
+        course_title="人工智能通识基础",
+        completed_count=8,
+        pending_count=44,
+    )
+    again = parse_event(fresh.to_jsonl())
+    assert again == fresh
+    assert again.completed_count == 8
+    assert again.pending_count == 44
+
+
+@pytest.mark.parametrize(
+    ("factory",),
+    [
+        (lambda: LessonProgress(lesson_index=-1, lesson_title="x"),),
+        (lambda: CatalogDetected(platform_id="w", lesson_count=1, completed_count=-1),),
+        (lambda: CatalogDetected(platform_id="w", lesson_count=1, pending_count=-2),),
+    ],
+)
+def test_new_progress_fields_enforce_non_negative(factory) -> None:
+    """新增字段同样在模型层拦住负数（事件契约不因为「可选」就放水）。"""
+    with pytest.raises(ValidationError):
+        factory()
