@@ -352,7 +352,7 @@ async def test_completed_returns_0_and_writes_lesson_done(
     assert [index for index, _config in learner.calls] == [0]
     config = learner.calls[0][1]
     assert config.mute is True  # 默认静音
-    assert config.rate == 1.8  # 默认倍速
+    assert config.rate == learn_one.DEFAULT_RATE  # 默认倍速（2026-12-16 起 1.5）
 
     events = _read_events(tmp_path / "out" / "events.jsonl")
     assert [event["kind"] for event in events] == ["lesson.start", "lesson.done"]
