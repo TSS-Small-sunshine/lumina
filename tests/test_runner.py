@@ -977,3 +977,57 @@ async def test_pause_inside_lesson_end_to_end_reenters_same_lesson() -> None:
     assert 'lesson.failed' not in _kinds(sink)
     assert video.pause_calls == 1
     assert video.paused is False  # 重入后继续播放
+
+async def test_browser_closed_is_not_a_lesson_failure() -> None:
+    '''浏览器被用户关掉 → 整轮以 BROWSER_CLOSED 正常结束，**不计课时失败**（真机 2026-12-16 08:05）。'''
+    clock = FakeClock()
+    sink = MemorySink()
+    adapter = FakeAdapter(_lessons(2))
+
+    def boom(index: int) -> None:
+        raise RuntimeError('Page.evaluate: Target page, context or browser has been closed')
+
+    learner = FakeLearner(on_call=boom)
+    runner = Runner(
+        RunConfig(courses=(COURSE_URL,), max_lessons=2),
+        sink=sink,
+        page=object(),
+        adapter=adapter,
+        learner=learner,
+        clock=clock,
+    )
+    state = await runner.start()
+
+    assert state.stop_cause is RunStopCause.BROWSER_CLOSED
+    assert state.lessons_failed == 0
+    assert state.lessons_aborted == 1
+    assert len(learner.calls) == 1  # 立刻结束，不再跑下一节
+
+
+async def test_browser_closed_reason_in_outcome_is_reclassified() -> None:
+    '''适配器把关闭包成失败结果（activate_timeout/playback_error）时也要改判。'''
+    clock = FakeClock()
+    sink = MemorySink()
+    adapter = FakeAdapter(_lessons(2))
+    learner = FakeLearner({0: LessonStatus.FAILED_ACTIVATION})
+
+    async def wrapped(page: object, adapter_: object, lesson: Lesson, config: object, sink_: object) -> LessonOutcome:
+        await learner(page, adapter_, lesson, config, sink_)
+        return LessonOutcome(
+            status=LessonStatus.FAILED_ACTIVATION,
+            reason="激活课时失败：TargetClosedError('Locator.count: Target page, context or browser has been closed')",
+        )
+
+    runner = Runner(
+        RunConfig(courses=(COURSE_URL,), max_lessons=2),
+        sink=sink,
+        page=object(),
+        adapter=adapter,
+        learner=wrapped,
+        clock=clock,
+    )
+    state = await runner.start()
+
+    assert state.stop_cause is RunStopCause.BROWSER_CLOSED
+    assert state.lessons_failed == 0
+    assert state.lessons_aborted == 1

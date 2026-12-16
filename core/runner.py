@@ -142,6 +142,26 @@ __all__ = [
 
 LOGGER = logging.getLogger(__name__)
 
+#: 浏览器被关 / 崩溃时 Playwright 抛的典型文案（真机 2026-12-16 08:05 复现：用户手动关窗）。
+_BROWSER_CLOSED_MARKERS: Final[tuple[str, ...]] = (
+    'target page, context or browser has been closed',
+    'browser has been closed',
+    'browser closed',
+    'targetclosederror',
+)
+
+
+def is_browser_closed(error: object) -> bool:
+    '''判断异常/文案是不是「浏览器被关闭」。
+
+    用户手动关窗、浏览器崩溃、进程被杀都会走到这里；这类情况**不是课时失败**，
+    应该优雅结束整轮（``RunStopCause.BROWSER_CLOSED``），而不是记 2 次失败 + 连续失败停止。
+    '''
+    if error is None:
+        return False
+    text = f'{type(error).__name__}: {error}'.lower()
+    return any(marker in text for marker in _BROWSER_CLOSED_MARKERS)
+
 #: 时间源：单调秒（测试注入虚拟时钟）。
 ClockFn = Callable[[], float]
 #: 等待函数（测试注入「立刻返回 + 快进虚拟时钟」的实现）。
@@ -187,6 +207,8 @@ class RunStopCause(StrEnum):
     NO_COURSES = 'no_courses'
     #: 计划为空：学习模式下全已完成，或 start_from 指到不存在的课时。
     EMPTY_PLAN = 'empty_plan'
+    #: 浏览器被关闭（用户手动关窗 / 浏览器崩溃）：本轮结束，但**不算课时失败**。
+    BROWSER_CLOSED = 'browser_closed'
     #: 其它未分类异常（目录采集失败、没有页面等）。
     FATAL_ERROR = 'fatal_error'
 
@@ -200,6 +222,7 @@ _STOP_REASON: Final[dict[RunStopCause, StopReason]] = {
     RunStopCause.UNSUPPORTED: StopReason.UNSUPPORTED,
     RunStopCause.NO_COURSES: StopReason.COMPLETED,
     RunStopCause.EMPTY_PLAN: StopReason.COMPLETED,
+    RunStopCause.BROWSER_CLOSED: StopReason.USER_STOPPED,
     RunStopCause.FATAL_ERROR: StopReason.FATAL_ERROR,
 }
 
@@ -764,15 +787,34 @@ class Runner:
                 page, adapter, lesson, playback_config, _LearnerSink(self._sink, self._run_id)
             )
         except Exception as err:
-            # learn_lesson 契约上不抛异常；真抛了也按 FAILED_PLAYER 记账，绝不毁整轮（E6）。
-            LOGGER.warning('播放函数抛异常（%s）：%r', lesson.title, err)
-            outcome = LessonOutcome(
-                status=LessonStatus.FAILED_PLAYER,
-                reason=f'播放函数抛异常：{type(err).__name__}: {err}',
-            )
+            if is_browser_closed(err):
+                # 用户关窗 / 浏览器崩溃：不是课时失败，直接结束本轮（issue：真机手动关窗被记 2 次失败）。
+                LOGGER.warning('浏览器已关闭（%s），本轮结束：%r', lesson.title, err)
+                self.state.stop_requested = True
+                self.state.stop_cause = RunStopCause.BROWSER_CLOSED
+                self.state.stop_detail = f'浏览器被关闭：{type(err).__name__}'
+                outcome = LessonOutcome(
+                    status=LessonStatus.ABORTED,
+                    reason='浏览器被关闭（用户关窗或崩溃）',
+                )
+            else:
+                # learn_lesson 契约上不抛异常；真抛了也按 FAILED_PLAYER 记账，绝不毁整轮（E6）。
+                LOGGER.warning('播放函数抛异常（%s）：%r', lesson.title, err)
+                outcome = LessonOutcome(
+                    status=LessonStatus.FAILED_PLAYER,
+                    reason=f'播放函数抛异常：{type(err).__name__}: {err}',
+                )
         elapsed = max(self._clock() - started_at, 0.0)
         if outcome.elapsed_s <= 0.0 and elapsed > 0.0:
             outcome = replace(outcome, elapsed_s=elapsed)
+        if not outcome.ok and is_browser_closed(outcome.reason):
+            # 适配器/内核把 TargetClosedError 包成了失败结果（activate_timeout / playback_error），
+            # 这里改判为「浏览器被关闭」，避免记成课时失败。
+            LOGGER.warning('浏览器已关闭（%s），本轮结束：%s', lesson.title, outcome.reason)
+            self.state.stop_requested = True
+            self.state.stop_cause = RunStopCause.BROWSER_CLOSED
+            self.state.stop_detail = '浏览器被关闭（用户关窗或崩溃）'
+            outcome = replace(outcome, status=LessonStatus.ABORTED, reason='浏览器被关闭（用户关窗或崩溃）')
         self.state.outcomes.append(outcome)
         if outcome.ok:
             self.state.lessons_done += 1
@@ -848,6 +890,10 @@ class Runner:
         '''
         if self.state.stop_requested:
             self.state.lessons_aborted += 1
+            if self.state.stop_cause is RunStopCause.BROWSER_CLOSED:
+                # 浏览器被关（用户关窗/崩溃）：保留 BROWSER_CLOSED，不要覆盖成 USER_STOPPED。
+                self.state.stop_detail = self.state.stop_detail or '浏览器被关闭（用户关窗或崩溃）'
+                return RunStopCause.BROWSER_CLOSED, False
             self.state.stop_detail = '用户请求停止（课时内即时生效）'
             return RunStopCause.USER_STOPPED, False
         if self.state.pause_requested:

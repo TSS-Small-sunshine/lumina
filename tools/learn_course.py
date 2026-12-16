@@ -350,7 +350,12 @@ def _exit_code(state: RunState) -> int:
     cause = state.stop_cause
     if cause is RunStopCause.CONSECUTIVE_FAILURES:
         return EXIT_CONSECUTIVE_FAILURES
-    if cause in (RunStopCause.COMPLETED, RunStopCause.TIME_LIMIT, RunStopCause.USER_STOPPED):
+    if cause in (
+        RunStopCause.COMPLETED,
+        RunStopCause.TIME_LIMIT,
+        RunStopCause.USER_STOPPED,
+        RunStopCause.BROWSER_CLOSED,
+    ):
         return EXIT_OK
     if cause in (RunStopCause.EMPTY_PLAN, RunStopCause.NO_COURSES):
         return EXIT_EMPTY_PLAN
