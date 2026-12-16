@@ -529,7 +529,12 @@ async def test_overlay_clears_then_playback_resumes(event_sink: MemorySink) -> N
     def overlays() -> tuple[Overlay, ...]:
         return (CAPTCHA,) if clock.now() < 0.2 else ()
 
-    adapter = FakeAdapter(progress_fn=lambda: 100.0, overlay_fn=overlays)
+    def progress() -> float:
+        # T24：起播时平台不是 100%（否则起播前跳会把视频直接跳到末尾，
+        # 测不到「干扰消失后恢复播放」这条路径）；干扰消失后平台记到 100%。
+        return 54.0 if clock.now() < 0.2 else 100.0
+
+    adapter = FakeAdapter(progress_fn=progress, overlay_fn=overlays)
 
     outcome = await _play(clock, video, adapter, event_sink)
 
@@ -1253,25 +1258,85 @@ async def test_start_align_does_nothing_when_platform_progress_unreadable(
     assert "读不到平台进度" in outcome.reason
 
 
-async def test_start_align_never_jumps_forward_when_video_lags_platform(
+async def test_start_align_seeks_forward_to_platform_progress(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """视频落后平台：不前跳（会跳过没看过的内容），只记一条 INFO 说明按正常播放追。"""
+    """T24 真机 2026-12-16 13:14：起播 0.3s、平台已记 50.0%（目标 424.8s）→ 必须**前跳**。
+
+    这段平台已经记成学过，按正常播放追等于白看一遍（真机在平台 50%→80% 期间视频才
+    0→385s，白跑约 258s 墙钟）。日志要能一眼读出「谁落后、目标多少、已前跳」，并且
+    前跳后必须读回确认（第一行诊断的 t= 就是目标位置）。
+    """
     clock = FakeClock()
-    video = FakeVideo(duration=20.0)
-    video.current_time = 2.0  # 10%，平台 54%
+    video = FakeVideo(duration=849.6)
+    video.current_time = 0.3  # 浏览器记住的位置（真机原样：0.3s）
     clock.on_tick(video.tick)
-    adapter = FakeAdapter(progress_fn=lambda: 54.0)
+
+    def progress() -> float:
+        # 前跳前平台只认 50%；seek 之后按内容记账，直到 100%
+        if not video.seek_calls:
+            return 50.0
+        return min(100.0, video.current_time / video.duration * 100.0)
 
     with caplog.at_level(logging.INFO, logger="core.playback.lesson_runner"):
-        outcome = await _play(
-            clock, video, adapter, MemorySink(), retry_budget=0, start_align_tolerance_s=5.0
-        )
+        outcome = await _play(clock, video, FakeAdapter(progress_fn=progress), MemorySink())
 
-    assert video.seek_calls == []  # 不前跳：真机上会直接跳过没看过的内容
+    target = 849.6 * 0.50
+    assert outcome.status is LessonStatus.COMPLETED
+    assert outcome.retries == 0  # 前跳后不用再靠回退重播补
+    assert len(video.seek_calls) == 1
+    assert video.seek_calls[0] == pytest.approx(target, abs=0.05)
+    # 前跳读回确认：对齐后的第一行诊断 t= 就在目标位置（±2s），证明 seek 真的落过去了
+    positions = _diagnostic_positions(caplog)
+    assert positions and positions[0] == pytest.approx(target, abs=2.0), positions
+    lags = _diagnostic_lags(caplog)
+    assert lags and abs(lags[0]) < 3.0, lags
     lines = _alignment_lines(caplog)
-    assert len(lines) == 1 and "落后平台" in lines[0] and "不前跳" in lines[0], lines
-    assert outcome.status is LessonStatus.FAILED_PROGRESS  # 假平台常数 54，播完也补不上
+    assert lines == [
+        f"起播对齐：视频 0.3s 落后平台 50.0%（目标 {target:.1f}s），已前跳到平台位置"
+    ], lines
+
+
+async def test_start_align_three_states(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """三态回归：超前 → 回退；落后 → 前跳；容差内 → 不动（同一个假平台口径下依次验证）。"""
+    cases = [
+        # (起播位置, 平台进度, duration, 期望 seek 目标 or None, 期望日志关键词)
+        (81.8, 54.0, 100.0, 54.0, "已回退对齐"),
+        (0.3, 50.0, 100.0, 50.0, "已前跳到平台位置"),
+        (52.0, 54.0, 100.0, None, ""),
+    ]
+    for current, percent, duration, expected_seek, keyword in cases:
+        clock = FakeClock()
+        video = FakeVideo(duration=duration)
+        video.current_time = current
+        clock.on_tick(video.tick)
+
+        def progress(value: float = percent) -> float:
+            return value
+
+        with caplog.at_level(logging.INFO, logger="core.playback.lesson_runner"):
+            await _play(
+                clock,
+                video,
+                FakeAdapter(progress_fn=progress),
+                MemorySink(),
+                retry_budget=0,
+                start_align_tolerance_s=5.0,
+            )
+        lines = _alignment_lines(caplog)
+        caplog.clear()
+        if expected_seek is None:
+            assert video.seek_calls == [], (current, percent)
+            assert lines == [], (current, percent, lines)
+            continue
+        assert video.seek_calls == [pytest.approx(expected_seek, abs=0.05)], (
+            current,
+            percent,
+            video.seek_calls,
+        )
+        assert len(lines) == 1 and keyword in lines[0], (current, percent, lines)
 
 
 async def test_start_align_off_falls_back_to_legacy_behavior(

@@ -13,7 +13,8 @@
    点选/提交前都重新探测（平台重绘后旧句柄失效）：STALE / REDRAWN 是细分失败原因；
 4. 点击：**一律真实鼠标事件**（``page.mouse.click(坐标)``，假页记录坐标并改状态），
    合成点击（``locator.click`` / ``element.click``）在假页上直接抛 AssertionError 并计数，
-   断言整个测试里一次都没发生；点前命中测试被遮挡 → CLICK_BLOCKED；点完没选中 → CLICK_FAILED；
+   断言整个测试里一次都没发生；点前命中测试被遮挡 → CLICK_BLOCKED；鼠标异常 → CLICK_FAILED；
+   点完读不到 selected 态**不算失败**（T24：只写日志 info，成功判据是提交 + 弹层消失）；
 5. 失败路径全部有明确原因（不静默）：无选项 / 没提交入口 / 提交后弹层不消失 / 非 rule 策略；
 6. DOM 采集：quiz.html + quiz.png + meta.json + visible-text.txt，脚本被剥离、URL 脱敏、
    本模块标记被剥掉、候选选择器命中数落盘；截图失败只记 warning；
@@ -31,6 +32,7 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import logging
 import time
 from html.parser import HTMLParser
 from pathlib import Path
@@ -61,6 +63,7 @@ from core.playback.quiz import (
     QUIZ_READY_SELECTORS,
     QUIZ_READY_WAIT_S,
     QUIZ_REPROBE_ATTEMPTS,
+    QUIZ_SUBMIT_ATTEMPTS,
     QUIZ_TOPIC_TITLE_SELECTOR,
     QuizInfo,
     QuizKind,
@@ -373,6 +376,7 @@ class FakeQuizPage:
         present: bool = True,
         selectable: bool = True,
         dismiss_on_submit: bool = True,
+        submit_dismiss_after: int = 1,
         close_works: bool = True,
         close_modes: frozenset[str] | None = None,
         mask_closes: bool = False,
@@ -397,6 +401,8 @@ class FakeQuizPage:
         self.present = present
         self.selectable = selectable
         self.dismiss_on_submit = dismiss_on_submit
+        #: T24：第 N 次提交点击后弹层才消失（1 = 一次就消失；2 = 第一次被忽略）。
+        self.submit_dismiss_after = max(1, int(submit_dismiss_after))
         self.close_works = close_works
         #: 哪种关闭方式真的能关掉弹层（None = 用 close_works；元素 = {"close-box", "icon"}）。
         self.close_modes = close_modes
@@ -778,7 +784,7 @@ class FakeQuizPage:
             self.submit_clicks += 1
             if self.submit_error is not None:
                 raise self.submit_error
-            if self.dismiss_on_submit:
+            if self.dismiss_on_submit and self.submit_clicks >= self.submit_dismiss_after:
                 self.present = False
             return
         if role == "option" and element is not None:
@@ -1561,16 +1567,28 @@ async def test_click_blocked_by_overlay_reports_blocked_without_clicking() -> No
     assert_no_synthetic_clicks(page)
 
 
-async def test_click_not_registered_retries_then_click_failed() -> None:
-    """点了但平台没接收（checked 不变）：重试一次后仍失败 → CLICK_FAILED，不假装成功。"""
-    page = FakeQuizPage(SINGLE_CHOICE_HTML, selectable=False)
-    result = await answer_quiz(page, await quiz_of(page), **FAST)
+async def test_selection_state_invisible_is_still_answered(
+    caplog: Any,
+) -> None:
+    """T24 真机事实：点完读不到 selected 态（平台用样式表达选中）也照样作答成功。
 
-    assert result.status is QuizStatus.CLICK_FAILED
-    assert "未选中" in result.reason
-    assert page.option_clicks == [0] * QUIZ_REPROBE_ATTEMPTS  # 每次重新探测后再点（有上限）
-    assert page.submit_clicks == 0
-    assert page.present is True
+    真机 2026-12-16 13:14：日志判「点选选项 0（A、对）3 次后仍然是未选中状态（平台没接收
+    这次点击）」，可同一时刻用户截图里 A 已经变成选中样式（蓝色圆点）——平台用样式/伪元素
+    表达选中，class 不变、aria/checked 也读不到。T24 成功判据 = **提交 + 弹层消失**，
+    选中态读数只写进日志/dump 的 info 字段，绝不再当作失败理由。
+    """
+    page = FakeQuizPage(SINGLE_CHOICE_HTML, selectable=False)
+    with caplog.at_level(logging.INFO, logger="core.playback.quiz"):
+        result = await answer_quiz(page, await quiz_of(page), **FAST)
+
+    assert result.status is QuizStatus.ANSWERED
+    assert result.ok is True
+    assert page.option_clicks == [0]  # 只点一次：不再为「读不到选中态」反复点
+    assert page.submit_clicks == 1
+    assert page.present is False
+    # 选中态读数只进日志 info（诊断用），不进失败理由
+    assert any("选中态读数" in record.getMessage() for record in caplog.records)
+    assert "未选中" not in result.reason
     assert_no_synthetic_clicks(page)
 
 
@@ -1631,7 +1649,7 @@ async def test_missing_submit_and_overlay_stays_returns_submit_failed() -> None:
 
 
 async def test_submit_but_overlay_not_dismissed_returns_not_dismissed() -> None:
-    """提交点了但弹层不消失 → NOT_DISMISSED，且等待有上限（不挂死）。"""
+    """提交两次（首次 + 重试 1 次）弹层都不消失 → NOT_DISMISSED，且等待有上限（不挂死）。"""
     page = FakeQuizPage(SINGLE_CHOICE_HTML, dismiss_on_submit=False)
     started = time.perf_counter()
 
@@ -1640,9 +1658,35 @@ async def test_submit_but_overlay_not_dismissed_returns_not_dismissed() -> None:
     elapsed = time.perf_counter() - started
     assert result.status is QuizStatus.NOT_DISMISSED
     assert "没有消失" in result.reason
-    assert page.submit_clicks == 1
+    assert page.submit_clicks == QUIZ_SUBMIT_ATTEMPTS  # 首次 + 重试 1 次，有上限
     assert page.present is True
     assert elapsed < 1.0
+
+
+async def test_submit_retried_once_when_overlay_not_dismissed() -> None:
+    """T24：第一次提交后弹层没消失 → 重新探测并重试提交 1 次；第二次消失 = ANSWERED。"""
+    page = FakeQuizPage(SINGLE_CHOICE_HTML, submit_dismiss_after=2)
+    result = await answer_quiz(page, await quiz_of(page), **FAST)
+
+    assert result.status is QuizStatus.ANSWERED
+    assert result.ok is True
+    assert page.submit_clicks == 2  # 首次没消失 + 重试一次
+    assert page.present is False
+    assert "提交 2 次" in result.reason
+    assert_no_synthetic_clicks(page)
+
+
+async def test_submit_twice_still_present_goes_human() -> None:
+    """T24：两次提交后弹层仍在 → NOT_DISMISSED（转人工），不假装成功。"""
+    page = FakeQuizPage(SINGLE_CHOICE_HTML, submit_dismiss_after=99)
+    result = await answer_quiz(page, await quiz_of(page), **FAST)
+
+    assert result.status is QuizStatus.NOT_DISMISSED
+    assert result.needs_human is True
+    assert page.submit_clicks == QUIZ_SUBMIT_ATTEMPTS
+    assert page.present is True
+    assert "没有消失" in result.reason
+    assert_no_synthetic_clicks(page)
 
 
 async def test_submit_mouse_error_returns_submit_failed() -> None:
@@ -2202,7 +2246,7 @@ async def test_lesson_runner_can_disable_quiz_auto_answer(tmp_path) -> None:
 
 
 async def test_quiz_scenarios_wall_clock_under_two_seconds() -> None:
-    """直接作答 / 无选项 / 点不中 / 提交后不消失 / 关闭+重载 六个场景合计真实耗时 < 2s。"""
+    """直接作答 / 无选项 / 选中态读不到 / 提交重试 / 两次不消失 / 关闭+重载 场景合计 < 2s。"""
     started = time.perf_counter()
     statuses: list[QuizStatus] = []
 
@@ -2218,6 +2262,10 @@ async def test_quiz_scenarios_wall_clock_under_two_seconds() -> None:
     statuses.append(
         (await answer_quiz(not_selectable, await quiz_of(not_selectable), **FAST)).status
     )
+
+    # T24 提交重试：第一次提交不消失、第二次才消失
+    retried = FakeQuizPage(SINGLE_CHOICE_HTML, submit_dismiss_after=2)
+    statuses.append((await answer_quiz(retried, await quiz_of(retried), **FAST)).status)
 
     stuck = FakeQuizPage(SINGLE_CHOICE_HTML, dismiss_on_submit=False)
     statuses.append((await answer_quiz(stuck, await quiz_of(stuck), **FAST)).status)
@@ -2248,8 +2296,9 @@ async def test_quiz_scenarios_wall_clock_under_two_seconds() -> None:
     assert statuses == [
         QuizStatus.ANSWERED,  # AI 练习直接作答（不关闭）
         QuizStatus.NEED_HUMAN,
-        QuizStatus.CLICK_FAILED,
-        QuizStatus.NOT_DISMISSED,
+        QuizStatus.ANSWERED,  # T24 选中态读不到也照样作答成功
+        QuizStatus.ANSWERED,  # T24 提交重试 1 次后弹层消失
+        QuizStatus.NOT_DISMISSED,  # 提交两次都不消失
         QuizStatus.ANSWERED,
         QuizStatus.RELOAD_RESUMED,
     ]
@@ -2268,6 +2317,7 @@ async def test_quiz_scenarios_wall_clock_under_two_seconds() -> None:
     assert QUIZ_CLOSE_TIMEOUT_S == 5.0
     assert QUIZ_POLL_S == 0.5
     assert QUIZ_CLICK_TIMEOUT_MS == 3000
+    assert QUIZ_SUBMIT_ATTEMPTS == 2  # T24：首次 + 重试 1 次，有上限
     # T23 口径：两种弹题都默认直接作答，关闭只作显式可选的兜底
     assert QUIZ_PREFER_CLOSE_AI is False
     assert QUIZ_PREFER_CLOSE_NON_AI is False

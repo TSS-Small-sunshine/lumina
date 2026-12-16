@@ -112,7 +112,7 @@ lesson.failed / overlay.detected / human.required），不新增 kind、不改�
 ``transform: translate(-1000000px)`` 会直接写在 meta 里。证据由适配器提供（谁懂 DOM 谁采），
 播放内核只负责落盘。
 
-## 起播对齐：按平台进度把「上次播放位置」拉回来（T22，真机 2026-12-16 11:36）
+## 起播对齐：按平台进度把「上次播放位置」拉回来（T22，真机 2026-12-16 11:36；T24 补前跳）
 
 真机：课时 ``3.1 大模型定义和发展历程``（1188.4s）起播的**第一行**诊断就是
 ``rate=1.80 lag=27.8 t=972.2/1188.4 platform=54.0%``——浏览器记住了上次的播放位置，
@@ -126,8 +126,11 @@ lesson.failed / overlay.detected / human.required），不新增 kind、不改�
 * ``target_s = platform% / 100 * duration``；
 * ``currentTime > target_s + 容差`` → ``seek(target_s)`` 并读回确认（±2s），日志
   ``起播对齐：视频 972.2s 超前平台 54.0%（目标 641.7s），已回退对齐``；
-* ``currentTime < target_s - 容差`` → **不动**：视频落后平台时按正常播放追，前跳会跳过
-  未看内容（平台的进度记账也依赖连续播放）；
+* ``currentTime < target_s - 容差`` → **前跳** ``seek(target_s)``（T24，真机
+  2026-12-16 13:14：起播 0.3s、平台 50%（目标 424.8s），旧口径「不前跳」导致之后约 258s
+  墙钟白看平台已记为学过的内容）；日志
+  ``起播对齐：视频 0.3s 落后平台 50.0%（目标 424.8s），已前跳到平台位置``，同样读回确认；
+* ``|currentTime - target_s| <= 容差`` → **不动**（不为几秒差异抖动）；
 * 对齐后复位 lag 基准（``run.last_progress`` / 自适应状态），避免刚对齐就被 T19 误判成
   「视频跑太快」而立刻降速。
 
@@ -304,10 +307,11 @@ class PlaybackConfig:
         overlay_wait_s: 干扰（验证码/弹窗）消失的等待上限（需求 D3/D6）。
         activation_timeout_s: 点击课时后等 active 的上限。
         seek_back_margin_s: 回退目标 = 平台进度对应时间 − 该余量（秒）。
-        start_align: 起播对齐（T22，默认 True）：开始播放前按平台进度把视频位置拉回来，
-            只在视频**超前**平台时回退，落后平台不前跳；平台进度读不到就不动。
-        start_align_tolerance_s: 起播对齐的容差（秒，T22，默认 10.0）：超前不到该值
-            （或落后不到该值）视为已对齐，不做 seek，避免为几秒差异抖动。
+        start_align: 起播对齐（T22/T24，默认 True）：开始播放前按平台进度对齐视频位置——
+            视频**超前**平台就回退，**落后**平台就前跳（T24：落后那段平台已记为学过，
+            按正常播放追等于白看）；平台进度读不到就不动。
+        start_align_tolerance_s: 起播对齐的容差（秒，T22，默认 10.0）：与平台位置相差不到
+            该值视为已对齐，不做 seek，避免为几秒差异抖动。
         video_ready_timeout_s: 等 ``<video>`` 就绪（``duration`` > 0）的上限（替代上游 24h）。
         recover_attempts: 停滞时 ``play()`` 恢复的最大次数。
         end_tolerance_s: 判「到末尾」的容差（与上游 1.0s 一致）。
@@ -704,20 +708,26 @@ async def _align_start_position(
     config: PlaybackConfig,
     run: _LessonRun,
 ) -> VideoState | None:
-    """起播对齐（T22）：按平台进度把「浏览器记住的上次播放位置」拉回来。
+    """起播对齐（T22/T24）：按平台进度把「浏览器记住的上次播放位置」对齐过来。
 
-    真机 2026-12-16：1188.4s 的课时起播时 ``currentTime`` 就是 972.2s（81.8%，上次的
+    T22 真机 2026-12-16：1188.4s 的课时起播时 ``currentTime`` 就是 972.2s（81.8%，上次的
     播放位置），平台只认 54.0%（641.7s）→ 第一行诊断 lag=27.8 → 自适应立刻降到 1.0，
-    白跑约 330s 视频时间。这里在起播前对齐一次，把 lag 从 0 开始。
+    白跑约 330s 视频时间。
 
-    规则（**只对齐到平台进度**，不猜、不前跳）：
+    T24 真机 2026-12-16 13:14（``_诊断/run-20261216-131441/run.log``）：849.6s 的课时起播
+    只有 0.3s、平台却已记 50.0%（424.8s）；旧逻辑「落后不前跳」→ 之后约 258s 墙钟都在
+    白看平台早已记成学过的 0→385s。所以视频落后也要**前跳**到平台位置。
+
+    三态规则（只对齐到平台进度，不猜）：
 
     * 平台进度读不到（``None``）或 ``<video>`` 不就绪 → 返回 ``None``（保持现状）；
     * ``current_time > target + start_align_tolerance_s`` → seek 到 ``target``，
       读回 ``currentTime`` 确认（±:data:`START_ALIGN_READBACK_TOLERANCE_S`），
       INFO 日志「起播对齐：视频 972.2s 超前平台 54.0%（目标 641.7s），已回退对齐」；
-    * ``current_time < target - tolerance`` → **不动**（视频落后平台按正常播放追；
-      前跳会跳过没看过的内容，平台的进度记账也依赖连续播放），只记一条 INFO；
+    * ``current_time < target - tolerance`` → **前跳**到 ``target``（T24：视频落后平台时
+      按正常播放追等于白看一遍平台已记为学过的内容），读回确认，INFO 日志
+      「起播对齐：视频 0.3s 落后平台 50.0%（目标 424.8s），已前跳到平台位置」；
+    * ``abs(current_time - target) <= tolerance`` → **不动**（不为几秒差异抖动）；
     * 对齐成功后复位 lag 基准（``run.last_progress`` / 自适应状态），避免刚对齐就被
       T19 判成「视频跑太快」立刻降速。
 
@@ -739,23 +749,27 @@ async def _align_start_position(
     current = state.current_time
     target = min(max(percent, 0.0), 100.0) / 100.0 * duration
     tolerance = config.start_align_tolerance_s
-    if current <= target + tolerance:
-        if current < target - tolerance:
-            LOGGER.info(
-                "起播对齐：视频 %.1fs 落后平台 %s（目标 %.1fs），不前跳（按正常播放追）",
-                current,
-                _format_percent(percent),
-                target,
-            )
+    if abs(current - target) <= tolerance:
+        # 容差内视为已对齐：不为几秒差异抖动
         return None
+    forward = current < target
     await seek_to(page, target)
     after = await read_video_state(page)
-    LOGGER.info(
-        "起播对齐：视频 %.1fs 超前平台 %s（目标 %.1fs），已回退对齐",
-        current,
-        _format_percent(percent),
-        target,
-    )
+    if forward:
+        # T24：平台进度领先视频 → 前跳（这段平台已记为学过，按正常播放追纯属白看）
+        LOGGER.info(
+            "起播对齐：视频 %.1fs 落后平台 %s（目标 %.1fs），已前跳到平台位置",
+            current,
+            _format_percent(percent),
+            target,
+        )
+    else:
+        LOGGER.info(
+            "起播对齐：视频 %.1fs 超前平台 %s（目标 %.1fs），已回退对齐",
+            current,
+            _format_percent(percent),
+            target,
+        )
     if after is not None:
         drift = abs(after.current_time - target)
         if drift > START_ALIGN_READBACK_TOLERANCE_S:
@@ -2180,10 +2194,11 @@ async def learn_lesson(
        （每 ``overlay_human_poll_s`` 轮询、上限 ``overlay_wait_s``）→ 消失后重试 activate
        （≤ ``activate_retries`` 次）→ 超时 ``INTERRUPTED_OVERLAY``（T20）；
     2. 等 ``<video>`` 就绪（``duration`` > 0，≤ ``video_ready_timeout_s``）；
-    2b. 起播对齐（T22）：读平台进度算目标位置 = ``进度% × duration``；视频**超前**
-        目标 + ``start_align_tolerance_s`` 就 seek 回去并读回确认（±2s）——真机
-        「浏览器记住上次位置 → 起播就 lag=27.8 → 立刻降速白跑 330s」的修法；视频**落后**
-        平台则不动（正常播放追，不前跳）；平台进度读不到就不动（不猜）；
+    2b. 起播对齐（T22/T24）：读平台进度算目标位置 = ``进度% × duration``；视频**超前**
+        目标 + ``start_align_tolerance_s`` 就 seek 回去、**落后**就前跳到目标（T24：
+        落后那段平台已记为学过），都读回确认（±2s）——真机「浏览器记住上次位置 → 起播
+        就 lag=27.8 → 立刻降速白跑 330s」与「起播 0.3s、平台 50% → 白看 258s」的修法；
+        与目标相差在容差内不动；平台进度读不到就不动（不猜）；
     3. 静音 + 倍速 + play；
     4. 轮询（``poll_s``）：读 currentTime/duration 与平台进度；``duration`` 变了就复位基准；
        同时读回真实 ``playbackRate`` / ``paused``（T16）：倍速漂移或非预期暂停就重下发并

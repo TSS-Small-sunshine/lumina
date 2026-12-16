@@ -32,6 +32,18 @@ T21 真机事实（2026-12-16 10:09，``_诊断/quiz-20261216-100935/``，改关
   options 只有一条、题干是「AI随堂练习」），所以「点第一个选项」点的是整道题——这是「点选选项 0 …
   2 次后仍然是未选中状态」的根因之一；另一个根因是 DOM 合成点击被平台拦（见下条）。
 
+T24 真机事实（2026-12-16 13:14，``_诊断/run-20261216-131441/run.log``，改成功判据前必读）：
+
+* 弹题：点选选项 0（A、对）**3 次**后日志仍判「未选中（平台没接收这次点击）」→ 转人工、
+  白等 183.4s；可同一时刻用户截图里 A 已经是选中样式（蓝色圆点）——平台用**样式/伪元素**
+  表达选中，``class`` 不变、``aria-checked`` / ``checked`` 也读不到。也就是说 T23 的
+  「selected class 校验」把真成功误判成了失败。
+* 由此定下 T24 成功判据：**提交 + 弹层消失**。选中态只剩诊断意义（写进日志 / dump 的
+  info 字段），**绝不**再作为拒绝理由；点选失败只剩「真实鼠标点不出去」（命中被遮挡 /
+  句柄失效 / 鼠标异常）。
+* 提交后弹层没消失 → 重新探测一次并重试提交 1 次（共 2 次）；仍不消失才 NOT_DISMISSED
+  转人工。
+
 反爬（``_方案/spec/overlays.yaml`` 的 anti_bot_click 段 + wisdom 激活链路的真机结论）：
 
 * DOM 合成点击（``element.click`` / ``locator.click`` 这套 API）触发的合成事件
@@ -61,11 +73,13 @@ T21 真机事实（2026-12-16 10:09，``_诊断/quiz-20261216-100935/``，改关
 
 * 所有等待都有上限（D3）：等弹层消失 QUIZ_DISMISS_TIMEOUT_S（10s）、关闭后等消失
   QUIZ_CLOSE_TIMEOUT_S（5s）、轮询 QUIZ_POLL_S（0.5s）、单次真实鼠标点击 QUIZ_CLICK_TIMEOUT_MS（3s）；
-* 不静默失败：解析不到选项 / 点选被拦 / 句柄失效（平台重绘）/ 点完没选中 / 没提交入口 /
-  提交后弹层不消失 / 异常，都返回带人话 reason 的 QuizResult（NEED_HUMAN / CLICK_BLOCKED /
+* 不静默失败：解析不到选项 / 点选被拦 / 句柄失效（平台重绘）/ 没提交入口 / 提交后弹层
+  不消失 / 异常，都返回带人话 reason 的 QuizResult（NEED_HUMAN / CLICK_BLOCKED /
   CLICK_FAILED / STALE / REDRAWN / SUBMIT_FAILED / NOT_DISMISSED / ERROR），由上层决定续播还是
   发 human.required 转人工（D5）；失败原因**分级**：STALE = 快照句柄失效、重新探测也拿不到；
   REDRAWN = 重新探测到弹层还在但结构被平台重绘（选项全没了/对不上），不再闷头点旧节点；
+  **T24**：选中态读不到（selected class / aria / checked 都没有）**不再**是失败理由——
+  成功只由「提交 + 弹层消失」判；
 * 解析不到选项 → NEED_HUMAN，绝不「随便点一个」然后假装成功。
 
 探测实现（为什么不是「一步 evaluate 出结果」）：
@@ -140,6 +154,7 @@ __all__ = [
     "QUIZ_RELAXED_SELECTORS",
     "QUIZ_REPROBE_ATTEMPTS",
     "QUIZ_STEM_SELECTORS",
+    "QUIZ_SUBMIT_ATTEMPTS",
     "QUIZ_SUBMIT_SELECTORS",
     "QUIZ_SUBMIT_TEXTS",
     "QUIZ_TOPIC_TITLE_SELECTOR",
@@ -360,8 +375,11 @@ QUIZ_POLL_S: Final = 0.5
 QUIZ_CLICK_TIMEOUT_MS: Final = 3_000
 #: 没有提交按钮时，等「平台自己收题」的上限（秒，避免白等满 10s）。
 QUIZ_AUTOSUBMIT_WAIT_S: Final = 2.0
-#: 单个选项的点选重试次数（第一次没变成选中才重试一次）。
+#: 单个选项的点选重试次数（T24：只用于「句柄失效」这类点击没发出去的重探，不再用于
+#: 「复核 selected 态」——选中态读不到不算失败；保留常量避免破坏外部 import）。
 QUIZ_CLICK_ATTEMPTS: Final = 2
+#: T24 提交次数上限：首次提交 + 弹层没消失后重新探测重试 1 次。
+QUIZ_SUBMIT_ATTEMPTS: Final = 2
 
 # T23 真机（2026-12-16 12:10，_诊断/run-20261216-120300）：AI 随堂练习的 4 种关闭策略 × 2 轮
 # 共 8 次点击**全部无效**，而且点击过程触发平台重绘，把选项节点换掉（之后点选报「已不在 DOM
@@ -814,7 +832,8 @@ class QuizStatus(StrEnum):
     NEED_HUMAN = "need_human"
     #: 真实鼠标点击的坐标被别的元素挡住（遮罩/浮层），点下去只会点到遮罩上。
     CLICK_BLOCKED = "click_blocked"
-    #: 点了但没变成选中状态（平台没接收这次点击）。
+    #: 真实鼠标点击本身失败（没有 mouse 能力 / 点击抛错 / 超时）。
+    #: T24：**选中态读不到不再算失败**（平台用样式/伪元素表达选中，class 不变）。
     CLICK_FAILED = "click_failed"
     #: 快照句柄失效（节点已不在 DOM 上），重新探测也拿不到可用句柄（T23：STALE）。
     STALE = "stale"
@@ -1943,7 +1962,12 @@ _DIRECT_CHECKED_TOKENS: Final[tuple[str, ...]] = (
 
 
 def _option_selected(quiz: QuizInfo, option: QuizOption) -> bool:
-    """复核某个选项是否真的变成选中态（序号/文案对应 + 平台自定义 class 变化兜底）。"""
+    """读一次选项选中态（**仅诊断用**，T24：绝不再作为作答成败判据）。
+
+    真机 2026-12-16 13:14：选项点完后这里读不到任何 selected class / aria-checked，但用户
+    截图显示 A 已经是选中样式（蓝色圆点）——平台用样式/伪元素表达选中，class 不变。所以
+    这个函数只把读数写进日志 / dump 的 info 字段，成功判据是「提交 + 弹层消失」。
+    """
     label = _option_label(option.text)
     for candidate in quiz.options:
         same = candidate.index == option.index or (
@@ -1971,6 +1995,13 @@ def _option_selected(quiz: QuizInfo, option: QuizOption) -> bool:
             )
             return True
     return False
+
+
+def _selection_note_text(notes: Sequence[str]) -> str:
+    """把选中态读数拼成成功说明里的 info 字段（T24：只记录，不作判据）。"""
+    if not notes:
+        return ""
+    return "（选中态读数仅记录，不作判据：" + "；".join(notes) + "）"
 
 
 async def _quiz_container_gone(page: QuizPage) -> bool:
@@ -2368,7 +2399,8 @@ async def _answer_with_rule(
     clock: ClockFn,
     sleep: SleepFn,
 ) -> QuizResult:
-    """规则作答主流程：**每次点选/提交前重新探测**（取最新句柄）→ 复核 → 提交 → 确认消失。
+    """规则作答主流程：**每次点选/提交前重新探测**（取最新句柄）→ 真实鼠标点击 → 提交 →
+    确认弹层消失（T24 成功判据）。
 
     T23 真机（2026-12-16 12:10）：点关闭按钮时平台把弹层重绘了，旧快照里的
     ``data-lumina-quiz-node`` 标记全部失效（点选直接报「已不在 DOM 上」）。所以这里
@@ -2377,10 +2409,13 @@ async def _answer_with_rule(
     1. 开始作答前重新探测一次（拿实时快照，规则目标按实时选项算）；
     2. 每一次点选、每一次提交前都重新探测，用最新快照的句柄/几何去点；
     3. 点击命中测试说「节点不在 DOM」= STALE，重新探测后再点（次数上限
-       ``QUIZ_REPROBE_ATTEMPTS``）；点了但没选中 = CLICK_FAILED（同样重试）；
+       ``QUIZ_REPROBE_ATTEMPTS``）；鼠标异常 / 被遮挡 = CLICK_FAILED / CLICK_BLOCKED；
     4. 重新探测到容器还在、选项却全没了/对不上 = REDRAWN（平台重绘改了结构），不再闷头点旧节点；
-    5. 提交后按**容器可见性**确认弹层消失（``_quiz_dismissed`` 优先用平台原生容器判，
-       平台重绘不影响判定）。
+    5. **T24 成功判据 = 提交 + 弹层消失**：提交后用 ``_quiz_dismissed``（优先
+       ``_measured_container_gone`` 按平台原生容器判，平台重绘不影响判定）等弹层消失
+       （上限 ``dismiss_timeout_s``，默认 10s）；没消失就重新探测并重试提交 1 次，仍不消失
+       才 NOT_DISMISSED。点完选项读不到 selected 态**不再**判失败（真机平台用样式/伪元素
+       表达选中，class 不变），读数只写进日志/dump 的 info 字段。
     """
     # 1) 作答前重新探测：上游快照可能来自关闭尝试/内容等待之前，节点标记会过期。
     current = quiz
@@ -2417,6 +2452,8 @@ async def _answer_with_rule(
             quiz=current,
         )
     selected: list[int] = []
+    #: T24 选中态读数（info）：只进日志/成功说明，绝不参与成败判定。
+    selection_notes: list[str] = []
     for target in targets:
         clicked = target
         for attempt in range(1, QUIZ_REPROBE_ATTEMPTS + 1):
@@ -2506,48 +2543,64 @@ async def _answer_with_rule(
                     quiz=current,
                     selected=tuple(selected),
                 )
-            await sleep(poll_s)
-            after = await _reprobe_quiz(page)
-            if after is None:
-                if await _quiz_dismissed(page, current):
-                    return QuizResult(
-                        status=QuizStatus.ANSWERED,
-                        reason=(
-                            f"点选选项 {clicked.index}（{clicked.text}）后弹层自己消失，"
-                            "平台已收题"
-                        ),
-                        quiz=current,
-                        selected=(*selected, clicked.index),
-                    )
-                # 探针暂时读不到但容器还在：不臆造「已选中」，继续走提交 + 消失确认
-                break
-            current = after
-            if _option_selected(current, clicked):
-                break
-            if attempt >= QUIZ_REPROBE_ATTEMPTS:
+            # T24：点击已经发出，就**不再回去复核 selected 态**。真机 2026-12-16 13:14：
+            # 日志判「未选中（平台没接收这次点击）」，可用户截图显示 A 已变成选中样式
+            # （蓝色圆点）——平台用样式/伪元素表达选中，class/aria 都读不到。成功与否只由
+            # 「提交 + 弹层消失」判，选中态读数只写进日志/dump 的 info 字段。
+            break
+        selected.append(clicked.index)
+        # 点完轻等一下再读一次快照：仅记录选中态（info），绝不用它判失败。
+        await sleep(poll_s)
+        after = await _reprobe_quiz(page)
+        if after is None:
+            if await _quiz_dismissed(page, current):
                 return QuizResult(
-                    status=QuizStatus.CLICK_FAILED,
+                    status=QuizStatus.ANSWERED,
                     reason=(
-                        f"点选选项 {target.index}（{target.text}）{QUIZ_REPROBE_ATTEMPTS} 次后"
-                        "仍然是未选中状态（平台没接收这次点击）"
+                        f"点选选项 {clicked.index}（{clicked.text}）后弹层自己消失，"
+                        "平台已收题" + _selection_note_text(selection_notes)
                     ),
                     quiz=current,
                     selected=tuple(selected),
                 )
-        selected.append(clicked.index)
+            selection_notes.append(
+                f"选项 {clicked.index}（{clicked.text}）点击后探针读不到（容器仍在）"
+            )
+            continue
+        current = after
+        observed = _option_selected(current, clicked)
+        note = (
+            f"选项 {clicked.index}（{clicked.text}）点击后选中态读数="
+            f"{'已选中' if observed else '未读到 selected token'}"
+        )
+        selection_notes.append(note)
+        LOGGER.info(
+            "%s（T24：平台可能用样式/伪元素表达选中，class 不变；该读数只记录，不作成败判据）",
+            note,
+        )
 
     # 3) 提交：重新定位提交按钮再点（平台可能已重绘，绝不复用旧节点）。
-    submitted = False
-    for attempt in range(1, QUIZ_REPROBE_ATTEMPTS + 1):
+    #    T24 成功判据 = **提交 + 弹层消失**：提交一次没消失 → 重新探测并重试提交 1 次；
+    #    两次都不消失才 NOT_DISMISSED 转人工（选中态读数不参与判定）。
+    submit_attempts = max(1, int(QUIZ_SUBMIT_ATTEMPTS))
+    selection_text = _selection_note_text(selection_notes)
+    not_dismissed_reason = ""
+    for submit_attempt in range(1, submit_attempts + 1):
         fresh = await _reprobe_quiz(page)
         if fresh is None:
             if await _quiz_dismissed(page, current):
                 return QuizResult(
                     status=QuizStatus.ANSWERED,
-                    reason="点选完选项后弹层自己消失（平台自动收题）",
+                    reason="点选完选项后弹层自己消失（平台自动收题）" + selection_text,
                     quiz=current,
                     selected=tuple(selected),
                 )
+            # 探针读不到但容器还在：可能只是平台重绘中的一瞬间 —— 还有重试额度就再探测
+            # 一次（可能拿回句柄继续提交），额度用完才按 STALE 判。
+            if submit_attempt < submit_attempts:
+                not_dismissed_reason = "提交后重新探测不到弹层（容器仍在）"
+                LOGGER.info("%s：重新探测并重试提交（%d/%d）", not_dismissed_reason, submit_attempt + 1, submit_attempts)
+                continue
             return QuizResult(
                 status=QuizStatus.STALE,
                 reason="提交前重新探测不到弹层（容器仍在）：快照句柄已失效（STALE）",
@@ -2559,7 +2612,7 @@ async def _answer_with_rule(
             if await _quiz_dismissed(page, current):
                 return QuizResult(
                     status=QuizStatus.ANSWERED,
-                    reason="点选完选项后弹层自己消失（平台自动收题）",
+                    reason="点选完选项后弹层自己消失（平台自动收题）" + selection_text,
                     quiz=current,
                     selected=tuple(selected),
                 )
@@ -2574,7 +2627,9 @@ async def _answer_with_rule(
             ):
                 return QuizResult(
                     status=QuizStatus.ANSWERED,
-                    reason="点完选项后弹层自己消失（没有提交按钮，平台自动收题）",
+                    reason=(
+                        "点完选项后弹层自己消失（没有提交按钮，平台自动收题）" + selection_text
+                    ),
                     quiz=current,
                     selected=tuple(selected),
                 )
@@ -2582,7 +2637,7 @@ async def _answer_with_rule(
                 status=QuizStatus.SUBMIT_FAILED,
                 reason=(
                     "实时快照里找不到「提交作答/提交/确定/交卷」按钮"
-                    f"（已重新探测 {attempt} 次），已选项没有提交入口，转人工"
+                    f"（已重新探测 {submit_attempt} 次），已选项没有提交入口，转人工"
                 ),
                 quiz=current,
                 selected=tuple(selected),
@@ -2594,55 +2649,98 @@ async def _answer_with_rule(
                 quiz=current,
                 selected=tuple(selected),
             )
+        # 点提交：句柄失效（平台重绘）时重新探测再点，次数上限 QUIZ_REPROBE_ATTEMPTS。
         label = f"提交按钮（{current.submit_text or '提交'}）"
-        failure = await _click_node(
-            page,
-            selector=node_selector(current.candidate_index, current.submit_node),
-            rect=current.submit_rect,
-            label=label,
-            click_timeout_ms=click_timeout_ms,
-        )
+        failure: _ClickError | None = None
+        submit_gone = False
+        for click_attempt in range(1, QUIZ_REPROBE_ATTEMPTS + 1):
+            label = f"提交按钮（{current.submit_text or '提交'}）"
+            failure = await _click_node(
+                page,
+                selector=node_selector(current.candidate_index, current.submit_node),
+                rect=current.submit_rect,
+                label=label,
+                click_timeout_ms=click_timeout_ms,
+            )
+            if failure is None:
+                break
+            if failure.kind is not _ClickErrorKind.STALE:
+                break
+            if click_attempt >= QUIZ_REPROBE_ATTEMPTS:
+                break
+            LOGGER.info("提交按钮句柄失效（平台重绘），重新探测后再点：%s", failure.reason)
+            refreshed = await _reprobe_quiz(page)
+            if refreshed is None:
+                if await _quiz_dismissed(page, current):
+                    return QuizResult(
+                        status=QuizStatus.ANSWERED,
+                        reason="点选完选项后弹层自己消失（平台自动收题）" + selection_text,
+                        quiz=current,
+                        selected=tuple(selected),
+                    )
+                submit_gone = True
+                break
+            if (
+                not refreshed.has_submit
+                or refreshed.submit_node is None
+                or refreshed.candidate_index is None
+            ):
+                submit_gone = True
+                break
+            current = refreshed
+        if submit_gone:
+            return QuizResult(
+                status=QuizStatus.SUBMIT_FAILED,
+                reason=(
+                    "平台重绘后提交按钮消失（实时快照里找不到提交入口），"
+                    "已选项没有提交出口，转人工"
+                ),
+                quiz=current,
+                selected=tuple(selected),
+            )
         if failure is not None:
-            if failure.kind is _ClickErrorKind.STALE and attempt < QUIZ_REPROBE_ATTEMPTS:
-                LOGGER.info("提交按钮句柄失效（平台重绘），重新探测后再点：%s", failure.reason)
-                continue
             return QuizResult(
                 status=QuizStatus.SUBMIT_FAILED,
                 reason=f"{label}点不动：{failure.reason}",
                 quiz=current,
                 selected=tuple(selected),
             )
-        submitted = True
-        break
-    if not submitted:  # pragma: no cover - 循环要么返回要么 submitted=True
-        return QuizResult(
-            status=QuizStatus.SUBMIT_FAILED,
-            reason="提交阶段没有拿到可用结论（内部状态异常），转人工",
-            quiz=current,
-            selected=tuple(selected),
+        # T24：提交后等弹层消失 = 成功判据（沿用 _measured_container_gone，上限 dismiss_timeout_s）。
+        if await _wait_quiz_gone(
+            page,
+            current,
+            timeout_s=dismiss_timeout_s,
+            poll_s=poll_s,
+            clock=clock,
+            sleep=sleep,
+        ):
+            return QuizResult(
+                status=QuizStatus.ANSWERED,
+                reason=(
+                    "真实鼠标作答 + 提交成功，"
+                    f"弹层在 {dismiss_timeout_s:g}s 内消失（提交 {submit_attempt} 次）"
+                    + selection_text
+                ),
+                quiz=current,
+                selected=tuple(selected),
+            )
+        not_dismissed_reason = (
+            f"第 {submit_attempt} 次点击「{current.submit_text or '提交'}」后 "
+            f"{dismiss_timeout_s:g}s 内弹层没消失"
         )
-    if await _wait_quiz_gone(
-        page,
-        current,
-        timeout_s=dismiss_timeout_s,
-        poll_s=poll_s,
-        clock=clock,
-        sleep=sleep,
-    ):
-        return QuizResult(
-            status=QuizStatus.ANSWERED,
-            reason=(
-                "真实鼠标作答 + 提交成功，"
-                f"弹层在 {dismiss_timeout_s:g}s 内消失"
-            ),
-            quiz=current,
-            selected=tuple(selected),
-        )
+        if submit_attempt < submit_attempts:
+            LOGGER.info(
+                "提交后弹层没消失（%s）：重新探测并重试提交（%d/%d）",
+                not_dismissed_reason,
+                submit_attempt + 1,
+                submit_attempts,
+            )
     return QuizResult(
         status=QuizStatus.NOT_DISMISSED,
         reason=(
-            f"已作答并点击「{current.submit_text or '提交'}」，但 {dismiss_timeout_s:g}s 内"
-            "弹层没有消失（提交可能被校验拦下）"
+            f"已作答并点击「{current.submit_text or '提交'}」{submit_attempts} 次，但 "
+            f"{dismiss_timeout_s:g}s 内弹层都没有消失（提交可能被校验拦下；"
+            f"{not_dismissed_reason}），转人工"
         ),
         quiz=current,
         selected=tuple(selected),
@@ -2847,18 +2945,21 @@ async def answer_quiz(
        * 单选 / 未知题型：每题点第一个可见选项；
        * 多选：每题全选；
        * 判断：每题选文案为「正确/对/√/是/true」的那个；
-       * **每次点选 / 提交前都重新探测**（平台重绘后旧快照句柄失效），点完重读确认选中；
+       * **每次点选 / 提交前都重新探测**（平台重绘后旧快照句柄失效）；
+       * **T24**：点完选项**不再复核 selected 态**（真机平台用样式/伪元素表达选中，class
+         不变，读不到不等于没选中），读数只写进日志/dump 的 info 字段；
        * 提交按钮按「提交作答/提交/确定/交卷」重新定位，点完在 ``dismiss_timeout_s``
-         （默认 10s）内按容器可见性确认弹层消失；不消失就是失败，不是成功。
+         （默认 10s）内确认弹层消失 = 成功；没消失就重新探测并重试提交 1 次，仍不消失
+         才是失败（NOT_DISMISSED）。
     3. 只有显式 ``prefer_close_non_ai=True``（默认取 :data:`QUIZ_PREFER_CLOSE_NON_AI`=False）
        时，普通弹题才**先尝试关闭**：T21 四级策略（``.close-box`` → ``svg.icon-close`` →
        ``Escape`` → 容器外遮罩；每步 2s、最多 2 轮，**每条策略前重新探测容器**）→ 关闭全失败
        且给了 ``reload_resume`` → 重载课程页 + 重新激活当前课时续播 → 重载失败则重新探测后作答。
 
     所有点击都是 ``page.mouse.click(坐标)`` + 命中测试（合成点击会被平台拦，见模块 docstring）。
-    任何失败（解析不到选项 / 命中被遮挡 / 句柄失效 STALE / 弹层重绘 REDRAWN / 点不中 /
-    没提交入口 / 提交后弹层不消失 / 异常）都返回非 ok 的 QuizResult 并带明确 reason；
-    给了 ``dump_dir`` 时还会顺手落一份 DOM 采集。
+    任何失败（解析不到选项 / 命中被遮挡 / 句柄失效 STALE / 弹层重绘 REDRAWN / 鼠标异常 /
+    没提交入口 / 两次提交后弹层仍不消失 / 异常）都返回非 ok 的 QuizResult 并带明确 reason；
+    给了 ``dump_dir`` 时还会顺手落一份 DOM 采集（meta 的 note 里带作答结论与选中态读数）。
 
     Args:
         page: 播放页（Playwright Page 或同构假对象；需要 ``locator`` / ``evaluate`` / ``mouse``）。
@@ -2913,7 +3014,12 @@ async def answer_quiz(
     dump_path: Path | None = None
     if not result.ok and dump_dir is not None:
         try:
-            dump = await capture_quiz(page, dump_dir)
+            # T24：把作答结论与选中态读数写进 dump meta 的 note（info 字段，方便下次真机回溯）
+            dump = await capture_quiz(
+                page,
+                dump_dir,
+                note=f"自动作答结论：{result.status.value} —— {result.reason}"[:500],
+            )
         except Exception as err:  # noqa: BLE001 - 采集失败不影响播放（只少一份证据）
             LOGGER.warning("弹题 DOM 采集失败（忽略）：%s", err)
         else:
