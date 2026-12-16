@@ -652,6 +652,9 @@ def test_config_defaults_and_rate_clamp() -> None:
     assert (config.catch_up_high, config.catch_up_low) == (20.0, 8.0)
     assert config.catch_up_rate == 1.0
     assert PlaybackConfig(catch_up_rate=9.0).catch_up_rate == 1.8  # 降速档同样夹进 0.5~1.8
+    # T22 起播对齐的生产默认值：开启 + 10s 容差
+    assert config.start_align is True
+    assert config.start_align_tolerance_s == 10.0
     # 控制注入默认关闭：M1 单独使用时行为与以前完全一致（不查任何外部标志）
     assert config.should_stop is None
     assert config.on_poll is None
@@ -666,6 +669,8 @@ def test_config_defaults_and_rate_clamp() -> None:
         PlaybackConfig(catch_up_high=8.0, catch_up_low=8.0)
     with pytest.raises(ValueError):
         PlaybackConfig(catch_up_low=-1.0)
+    with pytest.raises(ValueError):
+        PlaybackConfig(start_align_tolerance_s=-1.0)
 
 
 # =============================================================================
@@ -942,7 +947,9 @@ class CatchUpPlatform:
         duration = self.video.duration
         wall_pct = min(100.0, now / duration * 100.0)
         pos_pct = min(100.0, self.video.current_time / duration * 100.0)
-        if (self.video.playback_rate or 1.0) <= 1.0 + 1e-9:
+        # T22 起播对齐会在 t=0 先读一次进度：此时还没下发倍速（rate 仍是初始 1.0），
+        # 这次读不能算「降速后补报」，否则假平台一上来就切到「按内容计」模式。
+        if now > 0.0 and (self.video.playback_rate or 1.0) <= 1.0 + 1e-9:
             self.synced = True  # 降速后平台补报：aria-valuenow 直接跳到视频进度
         if self.synced:
             self.reported = max(self.reported, pos_pct)
@@ -1091,3 +1098,230 @@ async def test_adaptive_rate_off_keeps_legacy_fixed_rate_behavior(
     assert not [record for record in caplog.records if "倍速对齐" in record.getMessage()]
     # 关掉开关不改变诊断格式：lag= 仍然在
     assert any("lag=" in record.getMessage() for record in caplog.records)
+
+
+# =============================================================================
+# 11. T22 起播对齐：按平台进度把「上次播放位置」拉回来
+# =============================================================================
+
+#: 诊断行正则（与 format_diagnostic 的固定格式一致，只取 lag 数值）
+_DIAGNOSTIC_RE = re.compile(
+    r"^rate=\d\.\d\d lag=(-?\d+\.\d) paused=(?:True|False) "
+    r"t=(\d+\.\d)/(\d+\.\d) platform=\d+\.\d%$"
+)
+
+
+def _alignment_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """日志里所有「起播对齐」行（T22 唯一能回溯「有没有对齐」的凭据）。"""
+    return [
+        record.getMessage() for record in caplog.records if "起播对齐" in record.getMessage()
+    ]
+
+
+def _diagnostic_lags(caplog: pytest.LogCaptureFixture) -> list[float]:
+    """从诊断行里按打印顺序取出 lag 数值。"""
+    lags: list[float] = []
+    for record in caplog.records:
+        match = _DIAGNOSTIC_RE.match(record.getMessage())
+        if match:
+            lags.append(float(match.group(1)))
+    return lags
+
+
+def _diagnostic_positions(caplog: pytest.LogCaptureFixture) -> list[float]:
+    """从诊断行里按打印顺序取出 currentTime（t=... 的第一个数）。"""
+    positions: list[float] = []
+    for record in caplog.records:
+        match = _DIAGNOSTIC_RE.match(record.getMessage())
+        if match:
+            positions.append(float(match.group(2)))
+    return positions
+
+
+def test_start_align_defaults_are_production_values() -> None:
+    """生产默认值：开关默认开、容差 10s（关掉立即回到现状行为）。"""
+    config = PlaybackConfig()
+    assert config.start_align is True
+    assert config.start_align_tolerance_s == pytest.approx(10.0)
+    assert PlaybackConfig(start_align=False).start_align is False
+
+
+async def test_start_align_seeks_back_to_platform_progress(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """真机 2026-12-16：1188.4s 的课从 972.2s（81.8%）起播、平台只有 54% → seek 回 641.7s。
+
+    这是本任务要修的原样现场：起播超前 330s 会让自适应立刻降到 1.0、白跑 330s 视频时间，
+    所以对齐必须发生在「开始播放」之前，日志也要能一眼读出「谁超前、目标是多少」。
+    """
+    clock = FakeClock()
+    video = FakeVideo(duration=1188.4)
+    video.current_time = 972.2  # 浏览器记住的上次播放位置
+    clock.on_tick(video.tick)
+
+    def progress() -> float:
+        # 对齐前平台只认 54%；对齐（seek 过）之后按内容记账，直到 100%
+        if not video.seek_calls:
+            return 54.0
+        return min(100.0, video.current_time / video.duration * 100.0)
+
+    adapter = FakeAdapter(progress_fn=progress)
+
+    with caplog.at_level(logging.INFO, logger="core.playback.lesson_runner"):
+        outcome = await _play(clock, video, adapter, MemorySink())
+
+    target = 1188.4 * 0.54
+    assert outcome.status is LessonStatus.COMPLETED
+    assert outcome.retries == 0  # 对齐后不用再靠回退重播补
+    assert len(video.seek_calls) == 1
+    assert video.seek_calls[0] == pytest.approx(target, abs=0.05)
+    # 读回确认：对齐后的第一行诊断 t= 就是目标位置（±2s），证明 seek 真的落到了那里
+    positions = _diagnostic_positions(caplog)
+    assert positions and positions[0] == pytest.approx(target, abs=2.0), positions
+    lines = _alignment_lines(caplog)
+    assert lines == [
+        f"起播对齐：视频 972.2s 超前平台 54.0%（目标 {target:.1f}s），已回退对齐"
+    ], lines
+
+
+async def test_start_align_after_seek_first_diagnostic_lag_near_zero(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """对齐后的**第一行**诊断 lag 绝对值 < 3：起播就从 0 起算，不会立刻触发降速。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=100.0)
+    video.current_time = 81.8  # 视频在 81.8%，平台只有 54%
+    clock.on_tick(video.tick)
+
+    def progress() -> float:
+        if not video.seek_calls:
+            return 54.0
+        return min(100.0, video.current_time / video.duration * 100.0)
+
+    with caplog.at_level(logging.INFO, logger="core.playback.lesson_runner"):
+        outcome = await _play(clock, video, FakeAdapter(progress_fn=progress), MemorySink())
+
+    assert outcome.status is LessonStatus.COMPLETED
+    assert video.seek_calls[0] == pytest.approx(54.0, abs=0.05)
+    lags = _diagnostic_lags(caplog)
+    assert lags, [record.getMessage() for record in caplog.records]
+    assert abs(lags[0]) < 3.0, lags
+
+
+async def test_start_align_keeps_position_when_already_aligned(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """视频位置与平台进度一致（差 < 容差）：不 seek，也不打「起播对齐」日志。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=100.0)
+    video.current_time = 54.0  # 与平台 54% 对齐
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(
+        progress_fn=lambda: min(100.0, video.current_time / video.duration * 100.0)
+    )
+
+    with caplog.at_level(logging.INFO, logger="core.playback.lesson_runner"):
+        outcome = await _play(clock, video, adapter, MemorySink())
+
+    assert outcome.status is LessonStatus.COMPLETED
+    assert video.seek_calls == []  # 不为几秒差异抖动
+    assert _alignment_lines(caplog) == []
+
+
+async def test_start_align_does_nothing_when_platform_progress_unreadable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """平台进度读不到 → 保持当前位置（不猜、不 seek），后续按原逻辑失败。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    video.current_time = 8.18
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: None)
+
+    with caplog.at_level(logging.DEBUG, logger="core.playback.lesson_runner"):
+        outcome = await _play(clock, video, adapter, MemorySink())
+
+    assert video.seek_calls == []  # 读不到进度就没有对齐依据
+    notes = [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if "起播对齐" in record.getMessage()
+    ]
+    assert notes and all(level < logging.INFO for level, _ in notes)  # 只有 DEBUG 说明
+    assert "读不到平台进度" in notes[0][1]  # 但要说清「为什么不猜」
+    assert outcome.status is LessonStatus.FAILED_PROGRESS
+    assert "读不到平台进度" in outcome.reason
+
+
+async def test_start_align_never_jumps_forward_when_video_lags_platform(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """视频落后平台：不前跳（会跳过没看过的内容），只记一条 INFO 说明按正常播放追。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=20.0)
+    video.current_time = 2.0  # 10%，平台 54%
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: 54.0)
+
+    with caplog.at_level(logging.INFO, logger="core.playback.lesson_runner"):
+        outcome = await _play(
+            clock, video, adapter, MemorySink(), retry_budget=0, start_align_tolerance_s=5.0
+        )
+
+    assert video.seek_calls == []  # 不前跳：真机上会直接跳过没看过的内容
+    lines = _alignment_lines(caplog)
+    assert len(lines) == 1 and "落后平台" in lines[0] and "不前跳" in lines[0], lines
+    assert outcome.status is LessonStatus.FAILED_PROGRESS  # 假平台常数 54，播完也补不上
+
+
+async def test_start_align_off_falls_back_to_legacy_behavior(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """start_align=False：行为回到现状（不读进度决策、不 seek、无对齐日志）。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=30.0)
+    video.current_time = 25.0  # 83%，平台 54%
+    clock.on_tick(video.tick)
+    adapter = FakeAdapter(progress_fn=lambda: 54.0)
+
+    with caplog.at_level(logging.INFO, logger="core.playback.lesson_runner"):
+        outcome = await _play(
+            clock,
+            video,
+            adapter,
+            MemorySink(),
+            retry_budget=0,
+            start_align=False,
+            start_align_tolerance_s=5.0,
+        )
+
+    assert video.seek_calls == []  # 回归：不 seek
+    assert _alignment_lines(caplog) == []  # 回归：没有对齐日志
+    assert outcome.status is LessonStatus.FAILED_PROGRESS  # 现状：从 83% 播完也补不上
+
+
+async def test_start_align_does_not_trigger_catch_up_slowdown() -> None:
+    """对齐后从 lag≈0 起算：不会刚起播就被 T19 误判成「视频跑太快」而降速。
+
+    真机的浪费正是这一步：起播 lag=27.8 → 立刻降速到 1.0 → 白跑 330s 视频时间。
+    这里断言全程只有起播那一次 1.8 下发（没有 1.0 的降速档）。
+    """
+    clock = FakeClock()
+    video = RateAwareVideo(duration=100.0)
+    video.current_time = 81.8  # 视频 81.8%，平台 54%
+    clock.on_tick(video.tick)
+    page = RateTracePage(video, clock)
+
+    def progress() -> float:
+        if not video.seek_calls:
+            return 54.0
+        return min(100.0, video.current_time / video.duration * 100.0)
+
+    outcome = await learn_lesson(
+        page, FakeAdapter(progress_fn=progress), LESSON, make_config(clock), MemorySink()
+    )
+
+    assert outcome.status is LessonStatus.COMPLETED
+    assert outcome.retries == 0
+    assert [round(rate, 2) for rate in page.applied_rates] == [1.8]  # 只有起播一次下发
+
