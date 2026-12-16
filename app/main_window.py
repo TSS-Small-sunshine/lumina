@@ -45,6 +45,7 @@ from app.bus import EventBus
 from app.pages import AboutPage, CoursesPage, LibraryPage, RunPage, SettingsPage
 from app.theme import apply_theme, is_dark
 from app.theme.design_tokens import BRAND_ACCENT
+from core.library import LibraryIndex
 
 APP_TITLE = "拾光 Lumina"
 THEME_SHORTCUT = "Ctrl+J"
@@ -104,8 +105,18 @@ class MainWindow(FluentWindow):
             worker_factory=self._ensure_worker,
             config_path=config_path,
         )
-        self.library_page = LibraryPage(self)
-        self.settings_page = SettingsPage(self, config_path=config_path)
+        # 资料库 / AI 配置跟着配置文件走：测试注入临时 config.json 时不会读写真实 userdata
+        data_dir = Path(config_path).parent if config_path is not None else None
+        library_db = data_dir / "library.db" if data_dir is not None else None
+        ai_config_path = data_dir / "ai.json" if data_dir is not None else None
+        self.library_page = LibraryPage(
+            self,
+            index_factory=(lambda: LibraryIndex(db_path=library_db)) if library_db else None,
+            ai_config_path=ai_config_path,
+        )
+        self.settings_page = SettingsPage(
+            self, config_path=config_path, ai_config_path=ai_config_path
+        )
         self.about_page = AboutPage(self)
         self.pages = [
             self.run_page,
@@ -127,6 +138,13 @@ class MainWindow(FluentWindow):
         self.account_school: str | None = None
         self.account_card = self._create_account_card()
         self.bus.subscribe(self._on_event)
+
+        # T32：设置页改了 AI 配置 → 资料页重读（提问立刻用新配置，不用重启）
+        self.settings_page.ai_config_saved.connect(self.library_page.reload_ai_config)
+        # 设置页的「导出诊断包」复用运行页的入口（路径与脱敏逻辑只写一份）
+        self.settings_page.export_button.clicked.connect(
+            lambda: self.run_page.export_diagnostics()
+        )
 
         self._theme_button = self._create_theme_button()
         self._theme_shortcut = QShortcut(QKeySequence(THEME_SHORTCUT), self)
@@ -313,8 +331,12 @@ class MainWindow(FluentWindow):
             shutdown()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """关窗：先停内核（否则 QThread 还活着会被强杀），再交给基类关闭。"""
+        """关窗：先停内核与页面的后台线程（QThread 活着被强拆会崩），再交给基类。"""
         self.shutdown_worker()
+        for page in (self.library_page, self.settings_page):
+            shutdown = getattr(page, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
         super().closeEvent(event)
 
 

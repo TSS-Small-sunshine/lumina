@@ -13,7 +13,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtGui import QFont, QFontDatabase, QShortcut
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QProgressBar, QPushButton, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QLabel,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QWidget,
+)
 from qfluentwidgets import Slider, SwitchButton
 from qfluentwidgets.components.navigation.navigation_widget import NavigationTreeWidget
 
@@ -229,34 +237,38 @@ def test_courses_page_cards(window: MainWindow) -> None:
 # ---------- 资料页 ----------
 
 
-def test_library_page_placeholders(window: MainWindow) -> None:
-    """空状态 + 按课程分组占位 + RAG 问答占位（都不实现功能）。"""
+def test_library_page_is_wired(window: MainWindow) -> None:
+    """T32：资料页不再是占位壳——添加入库 / 列表 / 检索 / 问答都可用。"""
     page = window.library_page
     texts = {label.text() for label in page.findChildren(QLabel)}
-    assert "还没有资料" in texts
-    assert any("RAG" in text for text in texts)
+    assert "资料列表" in texts
+    assert any("引用" in text for text in texts)
     assert any("PDF" in text for text in texts)
+    # 空库提示（主窗口用临时配置目录，库是空的）
+    assert any("还没有资料" in text for text in texts)
 
-    uploads = [
-        button
-        for button in page.findChildren(QPushButton, "PrimaryButton")
-        if button.text() == "上传资料"
-    ]
-    assert uploads
+    primary = {button.text() for button in page.findChildren(QPushButton, "PrimaryButton")}
+    assert {"添加资料", "提问"} <= primary
 
+    # 检索框与问题框都能用（占位时代是全部 disabled 的）
     inputs = page.findChildren(QWidget, "FormInput")
-    assert inputs
-    assert all(not widget.isEnabled() for widget in inputs)
+    assert len(inputs) == 2
+    assert all(widget.isEnabled() for widget in inputs)
+    assert page.search_button.isEnabled()
+    assert page.ask_button.isEnabled()
+    # 回答区（等宽只读文本）与状态行都在
+    assert page.findChild(QPlainTextEdit) is not None
+    assert page.status_label.text()
 
 
 # ---------- 设置页 ----------
 
 
-def test_settings_page_has_five_groups(window: MainWindow) -> None:
-    """T30 的信息架构：外观 / 播放 / 运行 / 数据 / 关于（五组，顺序固定）。"""
+def test_settings_page_has_six_groups(window: MainWindow) -> None:
+    """T32 的信息架构：外观 / 播放 / 运行 / 数据 / AI 服务 / 关于（六组，顺序固定）。"""
     page = window.settings_page
     kickers = [label.text() for label in page.findChildren(QLabel, "SectionKicker")]
-    group_titles = ["外观", "播放", "运行", "数据", "关于"]
+    group_titles = ["外观", "播放", "运行", "数据", "AI 服务", "关于"]
     assert set(group_titles) <= set(kickers)
     positions = [kickers.index(title) for title in group_titles]
     assert positions == sorted(positions), kickers
@@ -266,6 +278,8 @@ def test_settings_page_has_five_groups(window: MainWindow) -> None:
         "调度",
         "问答模型 · chat",
         "向量模型 · embedding",
+        "请求参数",
+        "连通性",
         "日志与诊断",
     } <= set(kickers)
 
@@ -274,7 +288,9 @@ def test_settings_page_controls(window: MainWindow) -> None:
     """控件按契约用 qfluentwidgets：SwitchButton / ComboBox / Slider / LineEdit。"""
     page = window.settings_page
     assert len(page.findChildren(QWidget, "FormCombo")) >= 4
-    assert len(page.findChildren(QWidget, "FormInput")) >= 6
+    # 运行两行 + AI 三行（接口地址 / 模型 / 密钥）+ 向量模型一行 = 5 起，别再往下掉
+    assert len(page.findChildren(QWidget, "FormInput")) >= 5
+    assert page.ai_test_button.text() == "测试连接"
     assert len(page.findChildren(QWidget, "FormSpin")) >= 2
     assert len(page.findChildren(SwitchButton)) >= 8
     assert len(page.findChildren(Slider)) >= 1
@@ -320,6 +336,48 @@ def test_about_page_license_and_disclaimer(window: MainWindow) -> None:
     assert "ok" in states
     assert "3.12.10" in joined
 
+
+# ---------- T32：页面接线 ----------
+
+
+def test_run_page_has_record_tabs(window: MainWindow, qapp: QApplication) -> None:
+    """运行页多了「弹题归档 / 学习报告」两个 tab（同页切换，不新增导航）。"""
+    page = window.run_page
+    try:
+        assert page.set_tab("quiz") == "quiz"
+        qapp.processEvents()
+        assert not page.quiz_panel.isHidden()
+        assert page.status_card.isHidden()
+        assert page.set_tab("report") == "report"
+        qapp.processEvents()
+        assert not page.report_panel.isHidden()
+        assert page.quiz_panel.isHidden()
+    finally:
+        page.set_tab("current")
+        qapp.processEvents()
+    assert page.quiz_panel.isHidden()
+    assert not page.status_card.isHidden()
+
+
+def test_settings_ai_save_refreshes_library_hint(window: MainWindow) -> None:
+    """设置页保存 AI 配置 → 资料页提示行立刻更新（不用重启）。"""
+    settings = window.settings_page
+    library = window.library_page
+    try:
+        assert "未配置 AI" in library.ai_hint_label.text()
+        settings.ai_switch.setChecked(True)
+        assert "AI 已启用" in library.ai_hint_label.text()
+    finally:
+        settings.ai_switch.setChecked(False)
+    assert "未配置 AI" in library.ai_hint_label.text()
+
+
+def test_library_page_uses_temporary_database(window: MainWindow) -> None:
+    """资料库跟着配置目录走：测试不会读写真实 userdata/library.db。"""
+    index = window.library_page.index
+    assert index is not None
+    assert index.db_path is not None
+    assert "userdata" not in str(index.db_path)
 
 # ---------- 主题切换 ----------
 

@@ -55,6 +55,7 @@ from typing import Any, Final
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -80,7 +81,13 @@ from app.components.breakpoints import (
     layout_columns,
     place,
 )
+from app.components.records import QuizArchivePanel, ReportPanel, resolve_data_path
 from app.config import AppConfig, load_config
+from app.diagnostics import (
+    DiagnosticsResult,
+    DiagnosticsSources,
+    build_diagnostics_zip,
+)
 from app.history import (
     RunRecord,
     append_run,
@@ -114,6 +121,15 @@ EMPTY_HINT: Final = (
 
 #: 「最近运行」显示几行（history 里留住 200 条，页面只露最近几次）
 RECENT_LIMIT: Final = 5
+
+#: 运行页的分段视图路由键（前三个是运行视图，后两个是 T32 新增的记录视图）
+TAB_CURRENT: Final = "current"
+TAB_HISTORY: Final = "history"
+TAB_PLAN: Final = "plan"
+TAB_QUIZ: Final = "quiz"
+TAB_REPORT: Final = "report"
+#: 全部分段视图（顺序即界面顺序）
+TABS: Final[tuple[str, ...]] = (TAB_CURRENT, TAB_HISTORY, TAB_PLAN, TAB_QUIZ, TAB_REPORT)
 
 #: 运行页内部状态机（按钮可用性 / 文案都按它判断）
 STATE_IDLE: Final = "idle"
@@ -169,6 +185,7 @@ class RunPage(ResponsivePage, Page):
         worker_factory: Callable[[], Any] | None = None,
         config_path: Path | str | None = None,
         history_path: Path | str | None = None,
+        quiz_archive_path: Path | str | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         """bus 与运行页共用（主窗口装配）；worker_factory 懒创建，第一次点「开始」才调。
@@ -176,14 +193,20 @@ class RunPage(ResponsivePage, Page):
         `clock` 是「本次运行」计时用的时间源（默认 `time.monotonic`；测试注入虚拟时钟，
         这样计时递增 / 停表可以确定性地断言，不用真等一秒）。
 
-        `history_path` 省略时跟着 `config_path` 走（测试注入临时配置 → 历史也进临时目录），
-        两个都省略才是用户数据目录里的那份。
+        `history_path` / `quiz_archive_path` 省略时跟着 `config_path` 走（测试注入临时配置
+        → 历史与归档也进临时目录），三个都省略才是用户数据目录里的那份。
         """
         super().__init__(parent)
         #: 配置文件路径（None = userdata/config.json；测试注入临时文件）
         self._config_path = config_path
         #: 运行历史文件路径（与配置文件同目录：测试不会污染真实 userdata）
         self._history_path = resolve_history_path(history_path, config_path=config_path)
+        #: 弹题归档路径（同上，跟着配置文件走）
+        self._quiz_path = (
+            Path(quiz_archive_path)
+            if quiz_archive_path is not None
+            else resolve_data_path("quiz-archive.jsonl", config_path)
+        )
         #: 事件总线（不传就自己建一个，页面也能单独用/单独测）
         self.bus = bus if bus is not None else EventBus(self)
         self._worker_factory = worker_factory
@@ -248,6 +271,21 @@ class RunPage(ResponsivePage, Page):
         self.recent_card = self._build_recent_card()
         self.body.addWidget(self.recent_card)
 
+        # T32：弹题归档 / 学习报告放在同一页的两个 tab（不新增导航，也不改运行视图）
+        self.quiz_panel = QuizArchivePanel(
+            self, config_path=config_path, archive_path=self._quiz_path
+        )
+        self.report_panel = ReportPanel(
+            self,
+            config_path=config_path,
+            history_path=self._history_path,
+            archive_path=self._quiz_path,
+        )
+        self.quiz_panel.hide()
+        self.report_panel.hide()
+        self.body.addWidget(self.quiz_panel)
+        self.body.addWidget(self.report_panel)
+
         # 内容比窗口矮时把多余高度留在底部，别让卡片被拉长（页面基类用了 AlignTop，
         # 但 QBoxLayout 在全部 stretch=0 时仍会把多余空间摊给各控件）
         self.body.addStretch(1)
@@ -258,6 +296,12 @@ class RunPage(ResponsivePage, Page):
         self._set_run_controls(False)
         self._refresh_history_views()
         self._update_timer()
+        # T32：分段视图切换 + 记录面板的回调（放最后接，构造期切 tab 时面板已就绪）
+        self.tabs.currentItemChanged.connect(self._on_tab_changed)
+        self.quiz_panel.exported.connect(self._on_export_done)
+        self.report_panel.exported.connect(self._on_export_done)
+        self.report_panel.generated.connect(self._on_report_generated)
+        self.export_button.clicked.connect(lambda: self.export_diagnostics())
         # 订阅放最后：首屏空状态不会被事件处理干扰
         self.bus.subscribe(self._on_event)
         # 三档断点（宽窗口左右分栏，窄窗口上下叠；1180 下不允许横向滚动）
@@ -494,10 +538,15 @@ class RunPage(ResponsivePage, Page):
         tabs_layout.setContentsMargins(0, 0, 0, 0)
         tabs_layout.setSpacing(0)
         self.tabs = SegmentedWidget(tabs_holder)
-        self.tabs.addItem("current", "当前运行", lambda: None)
-        self.tabs.addItem("history", "运行记录", lambda: None)
-        self.tabs.addItem("plan", "定时计划", lambda: None)
-        self.tabs.setCurrentItem("current")
+        for route_key, caption in (
+            (TAB_CURRENT, "当前运行"),
+            (TAB_HISTORY, "运行记录"),
+            (TAB_PLAN, "定时计划"),
+            (TAB_QUIZ, "弹题归档"),
+            (TAB_REPORT, "学习报告"),
+        ):
+            self.tabs.addItem(route_key, caption, lambda: None)
+        self.tabs.setCurrentItem(TAB_CURRENT)
         tabs_layout.addWidget(self.tabs, 0, Qt.AlignmentFlag.AlignLeft)
         tabs_layout.addStretch(1)
         self.toolbar_tabs = tabs_holder
@@ -1108,6 +1157,92 @@ class RunPage(ResponsivePage, Page):
         """日志面板追加一行（级别决定 #LogLevel 着色）并同步页脚行数。"""
         self.log_panel.append(level, message)
         self.log_panel.footer_right.setText(f"{len(self.log_panel.entries())} 行 · 自动滚动")
+
+    # ---------- 记录视图（T32：弹题归档 / 学习报告） ----------
+
+    @property
+    def tab(self) -> str:
+        """当前分段视图的路由键（current / history / plan / quiz / report）。"""
+        return str(self.tabs.currentRouteKey() or TAB_CURRENT)
+
+    def set_tab(self, route_key: str) -> str:
+        """切到某个分段视图（程序化切页用；非法键回落到「当前运行」）。"""
+        key = route_key if route_key in TABS else TAB_CURRENT
+        self.tabs.setCurrentItem(key)
+        self._apply_tab(key)
+        return key
+
+    def _on_tab_changed(self, route_key: str) -> None:
+        """分段视图切换（用户点击）：把运行视图与记录视图互斥显示。"""
+        self._apply_tab(str(route_key))
+
+    def _apply_tab(self, route_key: str) -> None:
+        """运行视图只在前三个 tab 里显示；归档 / 报告 tab 各自独占整页。"""
+        record_view = route_key in (TAB_QUIZ, TAB_REPORT)
+        for widget in (self.status_card, self.main_area, self.recent_card):
+            widget.setVisible(not record_view)
+        self.quiz_panel.setVisible(route_key == TAB_QUIZ)
+        self.report_panel.setVisible(route_key == TAB_REPORT)
+        if route_key == TAB_QUIZ:
+            # 每次打开归档都重读：跑完一轮后归档文件刚被追加过
+            self.quiz_panel.reload()
+
+    def _on_export_done(self, result: object) -> None:
+        """归档 / 报告的导出回调：往日志面板记一行（用户能看见写到哪里了）。"""
+        path = getattr(result, "path", "") or ""
+        rows = int(getattr(result, "rows", 0) or 0)
+        self._log("ok", f"已导出 {rows} 行：{path}")
+
+    def _on_report_generated(self, report: object) -> None:
+        """报告生成回调：日志里留一行（课程数与题数来自内核聚合）。"""
+        totals = getattr(report, "totals", None)
+        courses = int(getattr(totals, "course_count", 0) or 0)
+        quizzes = int(getattr(totals, "quiz_total", 0) or 0)
+        self._log("info", f"学习报告已生成：{courses} 门课 · 弹题 {quizzes} 题")
+
+    # ---------- 导出诊断包（T32） ----------
+
+    def _diagnostics_sources(self) -> DiagnosticsSources:
+        """诊断包的数据源：跟着本页的配置 / 历史 / 归档路径走（测试不碰真实 userdata）。"""
+        if self._config_path is None:
+            return DiagnosticsSources.from_config_path()
+        base = Path(self._config_path).parent
+        return DiagnosticsSources(
+            config_path=base / "config.json",
+            ai_config_path=base / "ai.json",
+            history_path=self._history_path,
+            quiz_archive_path=self._quiz_path,
+            log_dir=None,
+        )
+
+    def export_diagnostics(self, dest: Path | str | None = None) -> DiagnosticsResult | None:
+        """把日志 + 脱敏配置 + 历史 + 归档 + 环境信息打成一个 zip。
+
+        Args:
+            dest: 目标 zip 路径；``None`` 弹系统保存对话框（用户取消返回 ``None``）。
+
+        Returns:
+            导出结果（路径 + 条目名）；取消或写不进去时返回 ``None``。
+        """
+        if dest is None:
+            default_name = f"lumina-diagnostics-{datetime.now():%Y%m%d-%H%M%S}.zip"
+            selected, _ = QFileDialog.getSaveFileName(
+                self,
+                "导出诊断包",
+                str(Path.home() / default_name),
+                "ZIP 压缩包 (*.zip)",
+            )
+            if not selected:
+                self._log("info", "已取消导出诊断包")
+                return None
+            dest = selected
+        try:
+            result = build_diagnostics_zip(dest, self._diagnostics_sources())
+        except OSError as err:
+            self._log("error", f"导出诊断包失败：{err}")
+            return None
+        self._log("ok", f"诊断包已导出：{result.path}（{len(result.entries)} 个条目）")
+        return result
 
     # ---------- 自适应 ----------
 

@@ -18,9 +18,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -47,6 +49,7 @@ from app.config import (
     load_config,
     save_config,
 )
+from app.diagnostics import APP_VERSION
 from app.pages.base import (
     Page,
     make_label,
@@ -55,6 +58,15 @@ from app.pages.base import (
     mono_font,
 )
 from app.theme import is_dark
+from app.workers import AsyncWorker
+from core.ai import AiClient, AiConfig, load_ai_config
+from core.ai import save_ai_config as write_ai_config
+from core.ai.config import (
+    MAX_CONTEXT_CHARS,
+    MAX_TIMEOUT_S,
+    MIN_CONTEXT_CHARS,
+    MIN_TIMEOUT_S,
+)
 
 #: 「运行」分组模式下拉的显示文案（键是落盘值：learn / review）。
 RUN_MODE_LABELS: dict[str, str] = {
@@ -69,8 +81,8 @@ BREAKPOINT_LABELS: dict[str, str] = {
     "wide": "宽屏",
 }
 
-#: 外观分组的版本信息（与 about_page.VERSION 同源，避免两处各写一份）
-APP_VERSION: str = "0.1.0"
+#: AI 表单改完到落盘之间的防抖（毫秒）：既不会每敲一个字写一次盘，也不会丢改动
+AI_SAVE_DEBOUNCE_MS: int = 400
 
 
 def _combo(items: list[str], *, width: int = 260) -> ComboBox:
@@ -166,14 +178,30 @@ class SettingsPage(ResponsivePage, Page):
     page_title = "设置"
     page_subtitle = "所有改动即时生效，无需重启"
 
+    #: AI 配置已落盘（主窗口据此让资料页重读 ai.json，不必重启）
+    ai_config_saved = Signal()
+
     def __init__(
         self,
         parent: QWidget | None = None,
         *,
         config_path: Path | str | None = None,
+        ai_config_path: Path | str | None = None,
+        ai_client_factory: Callable[[AiConfig], Any] | None = None,
     ) -> None:
+        """``config_path`` / ``ai_config_path`` / ``ai_client_factory`` 只给测试注入。
+
+        省略时：运行配置写 ``userdata/config.json``，AI 配置写 ``userdata/ai.json``，
+        「测试连接」用真的 :class:`core.ai.AiClient`（**只有用户点按钮才发请求**）。
+        """
         #: 配置文件路径（None = userdata/config.json；测试注入临时文件）
         self._config_path = config_path
+        #: AI 配置路径（None = userdata/ai.json；测试注入临时文件）
+        self._ai_config_path = ai_config_path
+        #: AI 客户端工厂（测试注入假客户端，不联网）
+        self._ai_client_factory = ai_client_factory
+        #: 「测试连接」的后台线程（同一时刻只允许一个）
+        self._probe_worker: AsyncWorker | None = None
         #: 全部自适应设置行（切档时统一置紧凑 / 展开）
         self._rows: list[AdaptiveRow] = []
         super().__init__(parent)
@@ -182,19 +210,21 @@ class SettingsPage(ResponsivePage, Page):
         self.playback_card = self._build_playback_group()
         self.run_card = self._build_run_group()
         self.data_card = self._build_data_group()
+        self.ai_card = self._build_ai_group()
         self.about_card = self._build_about_group()
         for card in (
             self.appearance_card,
             self.playback_card,
             self.run_card,
             self.data_card,
+            self.ai_card,
             self.about_card,
         ):
             self.body.addWidget(card)
 
         note = make_label(
-            "「运行」分组的改动会立即存到 userdata/config.json，点运行页的「开始」即生效；"
-            "其余分组仍是静态版，配置读写随后续任务接入。",
+            "「运行」写入 userdata/config.json，「AI 服务」写入 userdata/ai.json，都是改完即生效；"
+            "外观 / 播放 / 调度里的其余开关仍是静态展示。",
             "Muted",
             wrap=True,
         )
@@ -409,68 +439,16 @@ class SettingsPage(ResponsivePage, Page):
         """数据：AI（默认关闭）+ 数据清理 + 日志与诊断。"""
         card, layout = make_section_card("数据")
 
-        self.ai_switch = _switch(checked=False)
         self.ai_hint = make_label(
-            "AI 默认关闭：开启前不读资料、不调用任何外部接口", "Muted", wrap=True
+            "AI 的开关与接口在下面的「AI 服务」分组：默认关闭，关闭时只做本地检索，不联网",
+            "Muted",
+            wrap=True,
         )
         layout.addWidget(self.ai_hint)
-        add_adaptive_rows(
-            layout,
-            [
-                self._row(
-                    "启用 AI",
-                    "默认关闭；开启后才会读取资料并调用你配置的接口",
-                    self.ai_switch,
-                ),
-            ],
-        )
-
-        self._sub_kicker(layout, "问答模型 · chat")
-        self.chat_base_input = _line("https://api.siliconflow.cn/v1", width=360)
-        self.chat_model_input = _line("Qwen/Qwen2.5-7B-Instruct")
-        self.chat_key_input = _line(
-            "", placeholder="sk-…（只存本地，DPAPI 加密）", password=True
-        )
-        add_adaptive_rows(
-            layout,
-            [
-                self._row(
-                    "接口地址",
-                    "OpenAI 兼容接口，可换自建或别的云",
-                    self.chat_base_input,
-                    alignment=None,
-                ),
-                self._row(
-                    "模型", "无 Key / 调用失败时退回规则作答", self.chat_model_input
-                ),
-                self._row("API Key", "只存本地，日志与诊断包脱敏", self.chat_key_input),
-            ],
-        )
-
-        self._sub_kicker(layout, "向量模型 · embedding")
-        self.embedding_base_input = _line("https://api.siliconflow.cn/v1", width=360)
-        self.embedding_model_input = _line("BAAI/bge-m3")
-        self.embedding_key_input = _line("", placeholder="sk-…", password=True)
-        self.test_connection_button = make_push_button("测试连接", "SecondaryButton")
         self.purge_button = make_push_button("清空本地 AI 数据", "DangerButton")
         add_adaptive_rows(
             layout,
             [
-                self._row(
-                    "接口地址",
-                    "推荐硅基流动，BAAI/bge-m3 免费额度够用",
-                    self.embedding_base_input,
-                    alignment=None,
-                ),
-                self._row(
-                    "模型",
-                    "索引只存在本地，题目/资料不出机器",
-                    self.embedding_model_input,
-                ),
-                self._row("API Key", "与问答 Key 分开配置", self.embedding_key_input),
-                self._row(
-                    "连通性", "只发一次最小请求，失败不影响主流程", self.test_connection_button
-                ),
                 self._row(
                     "隐私", "删除归档的弹题与问答记录（不可恢复）", self.purge_button
                 ),
@@ -494,24 +472,256 @@ class SettingsPage(ResponsivePage, Page):
             ],
         )
 
+        return card
+
+    # ---------- AI 服务（T32：写 userdata/ai.json，改动即时生效） ----------
+
+    def _build_ai_group(self) -> QFrame:
+        """「AI 服务」分组：开关 / 接口 / 密钥 / 模型 / 请求参数 / 测试连接。
+
+        所有改动都落到 ``userdata/ai.json``（:mod:`core.ai.config` 负责归一化与原子写），
+        资料页每次提问都会重读这份配置，所以**改完立刻生效、不用重启**。
+        """
+        card, layout = make_section_card("AI 服务")
+        config = load_ai_config(self._ai_config_path)
+        self.ai_config = config
+
+        # 防抖保存：先建定时器，后面任何控件触发都不会碰到未初始化的属性
+        self._ai_save_timer = QTimer(self)
+        self._ai_save_timer.setSingleShot(True)
+        self._ai_save_timer.setInterval(AI_SAVE_DEBOUNCE_MS)
+        self._ai_save_timer.timeout.connect(lambda: self.save_ai_config())
+
+        self.ai_switch = _switch(checked=config.enabled)
+        self.ai_intro = make_label(
+            "改动即时写入 userdata/ai.json；密钥只存本地（混淆存储，日志与诊断包都脱敏）",
+            "Muted",
+            wrap=True,
+        )
+        layout.addWidget(self.ai_intro)
+        add_adaptive_rows(
+            layout,
+            [
+                self._row(
+                    "启用 AI",
+                    "默认关闭；关闭时只用离线关键词检索，不读资料、不联网",
+                    self.ai_switch,
+                ),
+            ],
+        )
+
+        self._sub_kicker(layout, "问答模型 · chat")
+        self.chat_base_input = _line(config.base_url, placeholder="https://.../v1", width=420)
+        self.chat_model_input = _line(config.chat_model)
+        self.chat_key_input = _line(
+            "", placeholder=self._key_placeholder(config), password=True
+        )
+        self.ai_key_state = _value_label(config.masked() or "未配置")
+        add_adaptive_rows(
+            layout,
+            [
+                self._row(
+                    "接口地址",
+                    "OpenAI 兼容接口根地址（换成自建或别的云都行）",
+                    self.chat_base_input,
+                    alignment=None,
+                ),
+                self._row(
+                    "模型", "对话模型名，例如 gpt-4o-mini / Qwen2.5-7B-Instruct", self.chat_model_input
+                ),
+                self._row(
+                    "API Key",
+                    "留空表示不修改；输入后回车或失焦即保存，界面只显示脱敏值",
+                    _inline(self.chat_key_input, self.ai_key_state),
+                ),
+            ],
+        )
+
+        self._sub_kicker(layout, "向量模型 · embedding")
+        self.embedding_model_input = _line(config.embedding_model)
+        add_adaptive_rows(
+            layout,
+            [
+                self._row(
+                    "模型", "建向量索引时用；v1 检索默认只走关键词，可以先不动", self.embedding_model_input
+                ),
+            ],
+        )
+
+        self._sub_kicker(layout, "请求参数")
+        self.ai_timeout_spin = _spin(
+            int(MIN_TIMEOUT_S), int(MAX_TIMEOUT_S), int(config.timeout_s), " 秒"
+        )
+        self.ai_context_spin = _spin(
+            MIN_CONTEXT_CHARS, MAX_CONTEXT_CHARS, config.max_context_chars, " 字", width=160
+        )
+        add_adaptive_rows(
+            layout,
+            [
+                self._row("请求超时", "单次调用最长等多久（1~600 秒）", self.ai_timeout_spin),
+                self._row("上下文上限", "一次问答最多喂多少字资料（200~20000）", self.ai_context_spin),
+            ],
+        )
+
+        self._sub_kicker(layout, "连通性")
+        self.ai_test_button = make_push_button("测试连接", "SecondaryButton")
+        self.ai_test_result = make_label(
+            "还没测试：只发一次最小请求，失败会给出错误分类", "Muted", wrap=True
+        )
+        add_adaptive_rows(
+            layout,
+            [
+                self._row(
+                    "测试连接", "验证地址 / 密钥 / 模型名是否配对（不测检索）", self.ai_test_button
+                ),
+            ],
+        )
+        layout.addWidget(self.ai_test_result)
+
+        #: AI 关闭时禁用的控件（开关本身永远可点，否则用户没法再打开）
         self.ai_fields: list[QWidget] = [
             self.chat_base_input,
             self.chat_model_input,
             self.chat_key_input,
-            self.embedding_base_input,
             self.embedding_model_input,
-            self.embedding_key_input,
-            self.test_connection_button,
-            self.purge_button,
+            self.ai_timeout_spin,
+            self.ai_context_spin,
+            self.ai_test_button,
         ]
-        self._set_ai_enabled(False)
+
+        # 改动即落盘：文本走 400ms 防抖，开关 / 数值 / 密钥失焦立即保存
+        self.chat_base_input.textChanged.connect(self._schedule_ai_save)
+        self.chat_model_input.textChanged.connect(self._schedule_ai_save)
+        self.embedding_model_input.textChanged.connect(self._schedule_ai_save)
+        self.ai_timeout_spin.valueChanged.connect(self._schedule_ai_save)
+        self.ai_context_spin.valueChanged.connect(self._schedule_ai_save)
+        self.chat_key_input.editingFinished.connect(self._on_api_key_edited)
+        self.ai_test_button.clicked.connect(lambda: self.test_ai_connection())
         self.ai_switch.checkedChanged.connect(self._set_ai_enabled)
+        self._set_ai_enabled(config.enabled)
         return card
 
+    @staticmethod
+    def _key_placeholder(config: AiConfig) -> str:
+        """密钥输入框的占位文案：已经配过就把脱敏值写在占位里。"""
+        masked = config.masked()
+        if masked:
+            return f"留空表示不修改（当前 {masked}）"
+        return "sk-…（只存本地；本地 Ollama 一类服务可以不填）"
+
+    def ai_config_from_fields(self, *, api_key: str | None = None) -> AiConfig:
+        """把表单值组装成 :class:`AiConfig`（密钥留空 = 沿用已保存的那份）。
+
+        Args:
+            api_key: 刚输入、还没写进输入框历史的那份密钥（``None`` = 读输入框）。
+        """
+        typed = (api_key if api_key is not None else self.chat_key_input.text()).strip()
+        stored = load_ai_config(self._ai_config_path)
+        return AiConfig(
+            enabled=self.ai_switch.isChecked(),
+            base_url=self.chat_base_input.text().strip(),
+            api_key=typed or stored.api_key,
+            chat_model=self.chat_model_input.text().strip(),
+            embedding_model=self.embedding_model_input.text().strip(),
+            timeout_s=self.ai_timeout_spin.value(),
+            max_context_chars=self.ai_context_spin.value(),
+        )
+
+    def save_ai_config(self, *, api_key: str | None = None) -> AiConfig:
+        """落盘 ``userdata/ai.json`` 并刷新脱敏提示（返回归一化后的配置）。
+
+        Args:
+            api_key: 刚输入的新密钥（密钥框会被清空，所以由调用方显式传进来）。
+        """
+        if self._ai_save_timer.isActive():
+            self._ai_save_timer.stop()
+        config = self.ai_config_from_fields(api_key=api_key)
+        saved = write_ai_config(config, self._ai_config_path)
+        self.ai_config = config
+        self._apply_ai_config(config)
+        if not saved:
+            self.ai_test_result.setText("配置写入失败：检查 userdata 目录是否可写")
+        self.ai_config_saved.emit()
+        return config
+
+    def _apply_ai_config(self, config: AiConfig) -> None:
+        """把配置回写到「当前密钥」提示与占位文案（不覆盖用户正在输入的内容）。"""
+        self.ai_key_state.setText(config.masked() or "未配置")
+        self.chat_key_input.setPlaceholderText(self._key_placeholder(config))
+
+    def _schedule_ai_save(self, *_args: object) -> None:
+        """控件变更 → 防抖保存（每敲一个字就写盘太吵，400ms 足够跟手）。"""
+        self._ai_save_timer.start()
+
+    def _on_api_key_edited(self) -> None:
+        """密钥框失焦 / 回车：有内容就保存并清空输入，只留脱敏值。"""
+        typed = self.chat_key_input.text().strip()
+        if not typed:
+            return
+        self.chat_key_input.clear()
+        self.save_ai_config(api_key=typed)
+
     def _set_ai_enabled(self, enabled: bool) -> None:
-        """AI 总开关联动下方字段（D07：默认关闭）。"""
+        """AI 总开关（D07：默认关闭）：联动字段可用性，并把开关状态落盘。"""
         for field in self.ai_fields:
             field.setEnabled(enabled)
+        if enabled != self.ai_config.enabled:
+            self.save_ai_config()
+
+    def test_ai_connection(self) -> bool:
+        """「测试连接」：后台线程发一次最小请求，失败按错误分类提示。
+
+        Returns:
+            ``True`` 表示已经开跑（上一次还没回来时返回 ``False``）。
+        """
+        if self._probe_worker is not None and self._probe_worker.isRunning():
+            return False
+        form = self.ai_config_from_fields()
+        # 测试与开关无关：配置对就应当能连上，所以探针配置强制 enabled=True
+        probe = AiConfig(
+            enabled=True,
+            base_url=form.base_url,
+            api_key=form.api_key,
+            chat_model=form.chat_model,
+            embedding_model=form.embedding_model,
+            timeout_s=form.timeout_s,
+            max_context_chars=form.max_context_chars,
+        )
+        self.ai_test_button.setEnabled(False)
+        self.ai_test_result.setText(f"正在测试 {probe.base_url}（{probe.chat_model}）…")
+        worker = AsyncWorker(lambda: self._probe_coro(probe), parent=self)
+        worker.done.connect(self._on_probe_done)
+        worker.failed.connect(self._on_probe_failed)
+        worker.finished.connect(self._on_probe_finished)
+        self._probe_worker = worker
+        worker.start()
+        return True
+
+    async def _probe_coro(self, config: AiConfig) -> int:
+        """探针协程：一次 ``chat``（内容只有 ``ping``），返回回复字数。"""
+        factory = self._ai_client_factory
+        client = factory(config) if factory is not None else AiClient(config)
+        try:
+            reply = await client.chat(
+                [{"role": "user", "content": "ping"}], model=config.chat_model
+            )
+        finally:
+            close = getattr(client, "aclose", None)
+            if callable(close):
+                await close()
+        return len(reply)
+
+    def _on_probe_done(self, chars: object) -> None:
+        """探针成功：报出返回字数（够证明地址 / 密钥 / 模型都对）。"""
+        self.ai_test_result.setText(f"连接成功：模型返回 {int(chars or 0)} 字")
+
+    def _on_probe_failed(self, kind: str, message: str) -> None:
+        """探针失败：分类 + 下一步建议（消息由 app.workers 分类给出）。"""
+        self.ai_test_result.setText(f"连接失败（{kind}）：{message}")
+
+    def _on_probe_finished(self) -> None:
+        """探针线程收尾：按开关状态恢复按钮（否则按钮会一直禁用）。"""
+        self.ai_test_button.setEnabled(self.ai_switch.isChecked())
 
     # ---------- 关于 ----------
 
@@ -535,6 +745,14 @@ class SettingsPage(ResponsivePage, Page):
             ],
         )
         return card
+
+    # ---------- 生命周期 ----------
+
+    def shutdown(self, timeout_ms: int = 3000) -> None:
+        """关窗时等「测试连接」线程收尾（同上：别让 QThread 被强拆）。"""
+        worker = self._probe_worker
+        if worker is not None and worker.isRunning():
+            worker.wait(timeout_ms)
 
     # ---------- 主题与自适应 ----------
 
