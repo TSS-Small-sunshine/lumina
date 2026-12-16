@@ -48,6 +48,7 @@ from PySide6.QtCore import QObject, QThread, Signal
 
 from app.bus import EventBus, QtEventSink
 from app.config import MAX_RATE, MIN_RATE
+from app.paths import userdata_dir
 from core.auth import (
     DEFAULT_LOGIN_POLL_S,
     DEFAULT_LOGIN_TIMEOUT_S,
@@ -179,7 +180,12 @@ class RunnerWorker(QThread):
         )
         self._session_factory = session_factory or self._default_session_factory
         self._session_config_factory = session_config_factory or (
-            lambda: SessionConfig(headless=False)
+            # 浏览器持久 profile 落在 userdata/ 下：目录交给 app.paths 解析（打包后是
+            # exe 同目录），不传的话 core 会按 __file__ 推到 _internal/，登录态会跟着
+            # 安装目录走、重装即丢。
+            lambda: SessionConfig(
+                headless=False, profile_dir=userdata_dir() / "browser-profile"
+            )
         )
         self._registry_factory = registry_factory or build_default_registry
         #: 单课时播放函数（默认 learn_lesson；测试注入桩实现，连播放器都不碰）

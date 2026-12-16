@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from app.paths import userdata_dir
+
 __all__ = [
     "CONFIG_PATH",
     "DEFAULT_COURSE_URL",
@@ -42,10 +44,10 @@ __all__ = [
 
 LOGGER = logging.getLogger(__name__)
 
-#: 仓库根（``app/config.py`` 往上两级）：默认配置与 userdata 都相对它定位。
-REPO_ROOT: Final = Path(__file__).resolve().parents[1]
-#: 默认配置文件（``userdata/`` 在 .gitignore 里，属于运行期数据）。
-CONFIG_PATH: Final = REPO_ROOT / "userdata" / "config.json"
+#: 默认配置文件（``userdata/`` 在 .gitignore 里，属于运行期数据）。目录由
+#: :mod:`app.paths` 统一解析：源码运行=仓库下 ``userdata/``；打包后=exe 同目录
+#: ``userdata/``（只读安装目录回落 ``%LOCALAPPDATA%\\Lumina\\userdata``）。
+CONFIG_PATH: Final = userdata_dir() / "config.json"
 
 #: 默认课程链接：2026-12-16 真机验收用的智慧共享课播放页（需求 B1：v0.1 手动粘贴）。
 DEFAULT_COURSE_URL: Final = (

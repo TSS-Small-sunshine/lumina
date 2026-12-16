@@ -36,6 +36,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
+from app.paths import userdata_dir
+
 __all__ = [
     "HISTORY_PATH",
     "HISTORY_VERSION",
@@ -55,10 +57,9 @@ __all__ = [
 
 LOGGER = logging.getLogger(__name__)
 
-#: 仓库根（`app/history.py` 往上两级）：与 config.json 同住在 `userdata/` 下。
-REPO_ROOT: Final = Path(__file__).resolve().parents[1]
-#: 默认运行历史文件（`userdata/` 在 .gitignore 里，属于运行期数据）。
-HISTORY_PATH: Final = REPO_ROOT / "userdata" / "history.json"
+#: 默认运行历史文件（`userdata/` 在 .gitignore 里，属于运行期数据）；与 config.json
+#: 同住一个目录，目录由 :mod:`app.paths` 统一解析（打包后是 exe 同目录 `userdata/`）。
+HISTORY_PATH: Final = userdata_dir() / "history.json"
 
 #: 磁盘格式版本（v1 冻结；将来加字段走 version 2，读取端再分支）。
 HISTORY_VERSION: Final = 1

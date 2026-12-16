@@ -36,6 +36,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
+from app.paths import log_dir, userdata_dir
+
 __all__ = [
     "APP_VERSION",
     "EDGE_UNKNOWN",
@@ -59,12 +61,11 @@ REDACTED: Final = "***"
 #: 探测不到 Edge 时的取值（需求：探测失败写 unknown，不写空、不写假版本）。
 EDGE_UNKNOWN: Final = "unknown"
 
-#: 仓库根（``app/diagnostics.py`` 往上两级）。
-REPO_ROOT: Final = Path(__file__).resolve().parents[1]
 #: 运行期数据目录（``config.json`` / ``ai.json`` / ``history.json`` 都在这）。
-USERDATA_DIR: Final = REPO_ROOT / "userdata"
-#: 运行日志目录（``RunnerWorker`` 落 JSONL 的位置；没有就跳过）。
-LOG_DIR: Final = REPO_ROOT / "logs"
+#: 目录由 :mod:`app.paths` 统一解析（源码=仓库 ``userdata/``，打包=exe 同目录）。
+USERDATA_DIR: Final = userdata_dir()
+#: 运行日志目录（``RunnerWorker`` 落 JSONL 的位置；没有就跳过），与 ``userdata/`` 同级。
+LOG_DIR: Final = log_dir()
 
 #: 需要脱敏的键名（大小写不敏感；``apiKey`` / ``api-key`` 也一并覆盖）。
 _SECRET_KEY_RE: Final = re.compile(

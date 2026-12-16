@@ -24,6 +24,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
+from app.paths import resource_dir
+
 from .design_tokens import (
     FONT_TOKENS,
     PALETTES,
@@ -44,8 +46,8 @@ _current_theme: str = DEFAULT_THEME
 
 
 def resources_dir() -> Path:
-    """``resources/`` 目录（仓库根下，跟随源码，不依赖 CWD）。"""
-    return Path(__file__).resolve().parents[2] / "resources"
+    """``resources/`` 目录（源码运行=仓库下，打包后=``_MEIPASS/resources``，都不依赖 CWD）。"""
+    return resource_dir() / "resources"
 
 
 def qss_dir(theme: str | bool | Palette = "") -> Path:

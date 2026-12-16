@@ -43,6 +43,7 @@ from qfluentwidgets import (
 
 from app.bus import EventBus
 from app.pages import AboutPage, CoursesPage, LibraryPage, RunPage, SettingsPage
+from app.paths import userdata_dir
 from app.theme import apply_theme, is_dark
 from app.theme.design_tokens import BRAND_ACCENT
 from core.library import LibraryIndex
@@ -105,13 +106,14 @@ class MainWindow(FluentWindow):
             worker_factory=self._ensure_worker,
             config_path=config_path,
         )
-        # 资料库 / AI 配置跟着配置文件走：测试注入临时 config.json 时不会读写真实 userdata
-        data_dir = Path(config_path).parent if config_path is not None else None
-        library_db = data_dir / "library.db" if data_dir is not None else None
-        ai_config_path = data_dir / "ai.json" if data_dir is not None else None
+        # 资料库 / AI 配置跟着配置文件走：测试注入临时 config.json 时不会读写真实 userdata；
+        # 没注入时用 :mod:`app.paths` 统一解析的目录（打包后是 exe 同目录 `userdata/`）。
+        data_dir = Path(config_path).parent if config_path is not None else userdata_dir()
+        library_db = data_dir / "library.db"
+        ai_config_path = data_dir / "ai.json"
         self.library_page = LibraryPage(
             self,
-            index_factory=(lambda: LibraryIndex(db_path=library_db)) if library_db else None,
+            index_factory=lambda: LibraryIndex(db_path=library_db),
             ai_config_path=ai_config_path,
         )
         self.settings_page = SettingsPage(

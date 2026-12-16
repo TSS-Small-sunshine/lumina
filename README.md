@@ -40,7 +40,10 @@ lumina/
 ├─ spec/                选择器 / 时序 / 状态机等知识抽取
 ├─ tests/               单测与 fixture
 ├─ resources/           icons、qss/{light,dark}
-├─ tools/               构建、打包、开发运行脚本
+├─ tools/               开发期探测 / 学习脚本（命令行）
+├─ scripts/             打包脚本（build_app.py：一条命令出 exe）
+├─ packaging/           PyInstaller 描述（lumina.spec）
+├─ docs/                使用文档（如 docs/打包.md）
 ├─ pyproject.toml       依赖与工程配置
 ├─ uv.lock              锁定的依赖版本
 └─ README.md / LICENSE
@@ -72,6 +75,21 @@ uv run python -m app.main
 $env:QT_QPA_PLATFORM = "offscreen"
 uv run python -c "from PySide6.QtWidgets import QApplication; from qfluentwidgets import FluentWindow; import sys; app=QApplication(sys.argv); w=FluentWindow(); print('window-ok')"
 ```
+
+## 打包（Windows 可执行文件）
+
+一条命令：构建 onedir 窗口程序 + 顺带跑一次离屏冒烟。
+
+```powershell
+uv sync                                  # 首次：装运行时依赖与 pyinstaller（dev 组）
+uv run python scripts/build_app.py
+```
+
+产物是 `dist\Lumina\Lumina.exe`；**整个 `dist\Lumina` 目录一起分发**（onedir，exe 离不开 `_internal`）。脚本会顺带做三件事：把 `LICENSE` / `THIRD-PARTY-NOTICES.md` 拷到 exe 旁边、核对 QSS 与 Qt 插件与 Playwright 驱动是否进包、跑 `Lumina.exe --smoke --shot smoke.png`（离屏；窗口程序没有控制台时结论落在 `logs\smoke.log`，命令行里跑则直接打在终端）。
+
+- 环境要求 / 体积 / 常见失败排查：[docs/打包.md](docs/打包.md)
+- 许可与再分发：[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)（GPLv3 要求分发二进制时随附 `LICENSE`、第三方声明与对应源码 + 构建方式）
+- 包内**不含浏览器内核**：自动化只用系统 Edge（`channel=msedge`）；首次运行在 exe 同目录生成 `userdata\`（目录不可写时回落 `%LOCALAPPDATA%\Lumina\userdata`）。
 
 ## 许可
 

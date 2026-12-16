@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.paths import userdata_dir
 from core.export import (
     ExportResult,
     export_anki_csv,
@@ -66,10 +67,9 @@ __all__ = [
 
 LOGGER = logging.getLogger(__name__)
 
-#: 仓库根（``app/components/records.py`` 往上两级）。
-REPO_ROOT: Final = Path(__file__).resolve().parents[2]
-#: 运行期数据目录（没给 ``config_path`` 时的落点）。
-USERDATA_DIR: Final = REPO_ROOT / "userdata"
+#: 运行期数据目录（没给 ``config_path`` 时的落点）；目录由 :mod:`app.paths` 统一解析，
+#: 打包后是 exe 同目录 ``userdata/``。
+USERDATA_DIR: Final = userdata_dir()
 
 #: 题型 → 中文（与导出 CSV 的表头用词一致，不另立一套叫法）。
 QUIZ_KIND_LABELS: Final[dict[QuizKind, str]] = {

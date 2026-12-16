@@ -10,6 +10,7 @@ venv/
 build/
 dist/
 *.spec
+!packaging/lumina.spec
 
 # 测试与临时产物
 pytest.out
