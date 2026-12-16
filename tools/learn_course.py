@@ -497,7 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
         '--rate',
         type=float,
         default=DEFAULT_RATE,
-        help='倍速（默认 1.8；交给 PlaybackConfig 夹进 0.5~1.8）',
+        help='倍速（默认 1.5；交给 PlaybackConfig 夹进 0.5~1.8；平台按墙钟计时，调高不会更省时间）',
     )
     parser.add_argument('--no-mute', action='store_true', help='不静音（默认静音播放）')
     parser.add_argument('--dry-run', action='store_true', help='只打印计划表：不激活、不播放、不写事件文件')

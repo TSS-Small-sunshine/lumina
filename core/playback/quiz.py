@@ -11,6 +11,21 @@
   ``.question`` → 选项 ``.options .option``（标签 ``.class-question-select`` A/B + 文案 ``.answer``
   对/错）→ 提交按钮 ``.submit-footer .submit-btn``（文本「提交作答」）。
 * 选项**没有** input[type=radio/checkbox]（真机 0 命中）：题型只能从 ``.type`` 前缀或「对/错」文案判。
+
+T21 真机事实（2026-12-16 10:09，``_诊断/quiz-20261216-100935/``，改关闭/解析前必读）：
+
+* 弹层出现**瞬间**容器里的 ``.ques`` 是**空的**（``<div class="ques"></div>``，可见文本只有
+  标题 + 「提交作答」）：题目内容是**异步加载**的，T18 抢跑解析必然 0 选项；所以检测后先等
+  内容就绪（容器内 ``.ques .item`` / ``.options .option`` > 0），上限 ``QUIZ_READY_WAIT_S``
+  （默认 8s；``PlaybackConfig.quiz_ready_wait_s`` 可配）。未就绪也允许继续——关闭不需要内容。
+* 同一份证据里 ``selector_hits`` 的 ``.options .option`` = 4，但容器内 0 个：那 4 个在
+  **容器外面**（页面其它区域）。所以解析与计数一律用 ``container.locator(...)`` 严格限定在
+  容器内部，绝不整页计数（否则会把别处的选项当成这道题的）。
+* 关闭按钮 ``.close-box`` 在内容没就绪时也在，所以「内容未就绪」不阻止关闭尝试。
+* 真机点 ``.close-box`` 后 5s 弹层没消失（可能是内容未就绪 / 关闭按钮作用域 / 遮挡）：关闭
+  必须逐级升级（``.close-box`` → ``svg.icon-close`` → ``Escape`` → 容器外遮罩），全失败且是
+  AI 随堂练习 → **重载课程页 + 重新激活当前课时**续播（进度在服务端，每课时最多一次），
+  重载后弹层仍在才转人工——别再无谓地等人工 300s（11 分钟白跑）。
 * T17 的启发式（找标题节点再向上找容器）在真机把整个 ``.ques .item`` 当成了 1 个选项（meta.json 的
   options 只有一条、题干是「AI随堂练习」），所以「点第一个选项」点的是整道题——这是「点选选项 0 …
   2 次后仍然是未选中状态」的根因之一；另一个根因是 DOM 合成点击被平台拦（见下条）。
@@ -27,8 +42,11 @@
 策略（顺序即优先级，可用 ``answer_quiz(prefer_close_ai=...)`` 配置）：
 
 1. 识别为 **AI 随堂练习**（容器/标题命中）且 ``prefer_close_ai``（默认 ``QUIZ_PREFER_CLOSE_AI=True``）
-   → 优先**关闭**：不影响课程成绩、最稳、不产生随机答案；
-2. 关闭失败（没有关闭按钮 / 点不动 / 点了弹层不消失）→ 退到**真实鼠标作答 + 提交**；
+   → 优先**关闭**：不影响课程成绩、最稳、不产生随机答案；关闭按 T21 的四级策略升级
+   （``.close-box`` → ``svg.icon-close`` → ``Escape`` → 容器外遮罩；每步最多 2s 确认消失，
+   整轮最多 2 轮）；
+2. 关闭全失败且是 AI 练习 → **重载课程页 + 重新激活当前课时**续播（``reload_resume`` 回调，
+   每课时最多一次）；重载后弹层仍在 → 转人工；页面没有重载能力/重载失败 → 退到作答；
 3. 普通弹题（非 AI 练习）→ 直接真实鼠标作答 + 提交。
 
 设计约束：
@@ -86,19 +104,28 @@ __all__ = [
     "QUIZ_AI_CONTAINER_SELECTORS",
     "QUIZ_CANDIDATE_SELECTORS",
     "QUIZ_CLICK_TIMEOUT_MS",
+    "QUIZ_CLOSE_BOX_SELECTOR",
+    "QUIZ_CLOSE_ICON_SELECTOR",
+    "QUIZ_CLOSE_ROUNDS",
     "QUIZ_CLOSE_SELECTORS",
+    "QUIZ_CLOSE_STEP_TIMEOUT_S",
+    "QUIZ_CLOSE_STRATEGIES",
     "QUIZ_CLOSE_TIMEOUT_S",
     "QUIZ_CONTAINER_SELECTOR",
     "QUIZ_CONTAINER_SELECTORS",
+    "QUIZ_DEFAULT_VIEWPORT",
     "QUIZ_DISMISS_TIMEOUT_S",
     "QUIZ_DUMP_DIRNAME",
     "QUIZ_HIT_TEST_JS",
+    "QUIZ_MASK_CLICK_MARGIN_PX",
     "QUIZ_MEASURED_CONTAINER_SELECTOR",
     "QUIZ_POLL_S",
     "QUIZ_PREFER_CLOSE_AI",
     "QUIZ_PROBE_JS",
     "QUIZ_PROBE_SPEC",
     "QUIZ_QUESTION_ITEM_SELECTORS",
+    "QUIZ_READY_SELECTORS",
+    "QUIZ_READY_WAIT_S",
     "QUIZ_RELAXED_SELECTORS",
     "QUIZ_STEM_SELECTORS",
     "QUIZ_SUBMIT_SELECTORS",
@@ -113,10 +140,12 @@ __all__ = [
     "QuizQuestion",
     "QuizResult",
     "QuizStatus",
+    "ReloadResumeFn",
     "SnapshotCandidate",
     "SnapshotNode",
     "answer_quiz",
     "capture_quiz",
+    "container_content_counts",
     "count_quiz_selector_hits",
     "default_quiz_dump_root",
     "detect_quiz",
@@ -134,6 +163,9 @@ LOGGER = logging.getLogger(__name__)
 ClockFn = Callable[[], float]
 #: 等待函数（测试注入「立刻返回 + 快进虚拟时钟」的实现）。
 SleepFn = Callable[[float], Awaitable[None]]
+#: T21 关闭兜底：重载课程页 + 重新激活当前课时；返回 True = 重载并激活成功。
+#: 由播放层（core.playback.lesson_runner）用适配器接线，quiz 模块不硬编码 wisdom。
+ReloadResumeFn = Callable[[], Awaitable[bool]]
 
 
 def _default_clock() -> float:
@@ -318,16 +350,43 @@ QUIZ_CLICK_TIMEOUT_MS: Final = 3_000
 QUIZ_AUTOSUBMIT_WAIT_S: Final = 2.0
 #: 单个选项的点选重试次数（第一次没变成选中才重试一次）。
 QUIZ_CLICK_ATTEMPTS: Final = 2
-#: 关闭按钮的重试次数（第一次没关掉再点一次）。
-QUIZ_CLOSE_ATTEMPTS: Final = 2
+
 #: AI 随堂练习是否优先「关闭」（不影响成绩、最稳、不产生随机答案；可被 answer_quiz 参数覆盖）。
 QUIZ_PREFER_CLOSE_AI: Final = True
+
+# T21 关闭策略（真机 2026-12-16 10:09：点 .close-box 后 5s 弹层没消失，必须逐级升级）：
+
+#: 关闭策略的总轮数（一轮 = 四级策略各试一次；真机第一轮可能被内容未就绪拖住）。
+QUIZ_CLOSE_ROUNDS: Final = 2
+#: 单个关闭策略动作后确认弹层消失的上限（秒；比整轮 close_timeout 短）。
+QUIZ_CLOSE_STEP_TIMEOUT_S: Final = 2.0
+#: 关闭策略（顺序即优先级；全部用真实鼠标 / 真实按键，禁止 DOM 合成点击）。
+QUIZ_CLOSE_STRATEGIES: Final[tuple[str, ...]] = (
+    "close-box",
+    "close-icon",
+    "escape",
+    "mask",
+)
+#: 真机实测的关闭按钮（T21 按几何中心点它）。
+QUIZ_CLOSE_BOX_SELECTOR: Final = ".close-box"
+QUIZ_CLOSE_ICON_SELECTOR: Final = "svg.icon-close"
+#: 点容器外遮罩时的视口边距（像素）：贴边点，避开弹层矩形。
+QUIZ_MASK_CLICK_MARGIN_PX: Final = 2.0
+#: 读不到页面视口时的兜底尺寸（与 wisdom 的默认口径一致）。
+QUIZ_DEFAULT_VIEWPORT: Final[tuple[float, float]] = (1440.0, 900.0)
+
+# T21 内容就绪（题目异步加载）：
+
+#: 内容就绪判据（**容器内部**查询；任一 > 0 即就绪）。
+QUIZ_READY_SELECTORS: Final[tuple[str, ...]] = (".ques .item", ".options .option")
+#: 等内容就绪的上限（秒；真机题目异步加载。PlaybackConfig.quiz_ready_wait_s 可配）。
+QUIZ_READY_WAIT_S: Final = 8.0
 
 #: 采集产物：仓库根下的 _诊断 目录（与 tools/* 的 --out 默认值同源）。
 QUIZ_DUMP_DIRNAME: Final = "_诊断"
 REPO_ROOT: Final = Path(__file__).resolve().parents[2]
-#: 采集产物 schema（meta.json 的判别字段，方便以后脚本按版本解析）。
-QUIZ_SCHEMA: Final = "lumina.quiz/1"
+#: 采集产物 schema（meta.json 的判别字段，方便以后脚本按版本解析；/2 起带 content_ready）。
+QUIZ_SCHEMA: Final = "lumina.quiz/2"
 #: 快照 schema（探针返回值版本；改字段时一起改）。
 QUIZ_SNAPSHOT_SCHEMA: Final = "lumina.quiz-snapshot/2"
 #: 落盘 HTML 截断长度（真机整页 5.7MB，弹层片段一般几十 KB，留足余量）。
@@ -686,6 +745,15 @@ class QuizInfo:
     submit_rect: tuple[float, float, float, float] | None = None
     close_node: int | None = None
     close_rect: tuple[float, float, float, float] | None = None
+    #: T21 关闭按钮图标的几何（``svg.icon-close``，第二级关闭策略用）。
+    close_icon_rect: tuple[float, float, float, float] | None = None
+    #: 容器根的几何（点容器外遮罩时要避开它）。
+    container_rect: tuple[float, float, float, float] | None = None
+    #: T21 内容是否就绪（**容器内部** ``.ques .item`` / ``.options .option`` > 0）。
+    content_ready: bool = False
+    #: 容器内部计数（-1 = 读不到；严格限定容器，不是整页命中数）。
+    container_item_count: int = -1
+    container_option_count: int = -1
     container_selector: str = QUIZ_CONTAINER_SELECTOR
     container_class: str = ""
     container_html: str = ""
@@ -713,6 +781,8 @@ class QuizStatus(StrEnum):
     ANSWERED = "answered"
     #: AI 随堂练习已按策略关闭（不影响成绩，不是「作答」）。
     DISMISSED = "dismissed"
+    #: AI 随堂练习关闭全失败 → 重载课程页 + 重新激活课时续播，重载后弹层已消失（T21）。
+    RELOAD_RESUMED = "reload_resumed"
     #: 解析不到选项 / 策略不可用 / 结构不可信：直接交人工，不再尝试。
     NEED_HUMAN = "need_human"
     #: 真实鼠标点击的坐标被别的元素挡住（遮罩/浮层），点下去只会点到遮罩上。
@@ -740,13 +810,22 @@ class QuizResult:
 
     @property
     def ok(self) -> bool:
-        """是否已自动处理成功（作答成功或按策略关闭）。"""
-        return self.status in (QuizStatus.ANSWERED, QuizStatus.DISMISSED)
+        """是否已自动处理成功（作答成功 / 按策略关闭 / 重载续播）。"""
+        return self.status in (
+            QuizStatus.ANSWERED,
+            QuizStatus.DISMISSED,
+            QuizStatus.RELOAD_RESUMED,
+        )
 
     @property
     def dismissed(self) -> bool:
         """是否是「关闭 AI 随堂练习」这条成功路径。"""
         return self.status is QuizStatus.DISMISSED
+
+    @property
+    def reloaded(self) -> bool:
+        """是否是「关闭全失败 → 重载续播」这条兜底成功路径（T21）。"""
+        return self.status is QuizStatus.RELOAD_RESUMED
 
     @property
     def needs_human(self) -> bool:
@@ -1400,6 +1479,7 @@ def _parse_candidate(candidate: SnapshotCandidate) -> QuizInfo | None:
     root_node = tree.node(root)
     if root_node is None:
         return None
+    container_rect = root_node.rect
     container_text = tree.subtree_text(root)
     title = _first_text(tree, root, QUIZ_TITLE_SELECTORS)
     is_ai_practice, ai_title = _detect_ai_practice(title, container_text)
@@ -1413,6 +1493,9 @@ def _parse_candidate(candidate: SnapshotCandidate) -> QuizInfo | None:
     close_node = _pick_close(tree, root)
     submit_rect = tree.node(submit_node).rect if submit_node is not None else None
     close_rect = tree.node(close_node).rect if close_node is not None else None
+    # T21：第二级关闭策略要点 svg.icon-close，遮罩策略要避开容器矩形，几何都从快照里取。
+    icon_ids = tree.query_within(root, QUIZ_CLOSE_ICON_SELECTOR)
+    close_icon_rect = tree.node(icon_ids[0]).rect if icon_ids else None
     first = questions[0] if questions else None
     return QuizInfo(
         kind=_detect_kind(tree, questions, root),
@@ -1433,6 +1516,8 @@ def _parse_candidate(candidate: SnapshotCandidate) -> QuizInfo | None:
         submit_rect=submit_rect,
         close_node=close_node,
         close_rect=close_rect,
+        close_icon_rect=close_icon_rect,
+        container_rect=container_rect,
         container_selector=QUIZ_CONTAINER_SELECTOR,
         container_class=candidate.container_class,
         container_html=candidate.html,
@@ -1507,11 +1592,160 @@ class QuizPage(Protocol):
 # ---------------------------------------------------------------------------
 
 
-async def detect_quiz(page: QuizPage) -> QuizInfo | None:
+# ---------------------------------------------------------------------------
+# T21 内容就绪（题目异步加载）：容器内计数严格限定在容器内部
+#
+# 真机 2026-12-16 10:09：弹层刚出现时容器里的 .ques 是空的（内容异步加载），
+# 而 selector_hits 的 .options .option = 4 全在**容器外面**。所以：
+#   1. 计数/解析只用 container.locator(inner)（或等价的容器内后代选择器）；
+#   2. 命中容器后先等内容就绪（有上限），未就绪也返回（关闭不需要内容）。
+# ---------------------------------------------------------------------------
+
+
+def _quiz_container_selector(quiz: QuizInfo) -> str:
+    """定位「这道题的容器」的选择器：优先实测容器（平台原生 class），其次探针标记。"""
+    if quiz.matched_selector in QUIZ_AI_CONTAINER_SELECTORS:
+        return str(quiz.matched_selector)
+    return quiz.container_selector or QUIZ_CONTAINER_SELECTOR
+
+
+async def _scoped_count(page: QuizPage, container: str, inner: str) -> int | None:
+    """容器**内部**的元素个数（``container.locator(inner).count()``）；读不到返回 None。
+
+    为什么不用整页 ``page.locator(inner).count()``：真机 2026-12-16 10:09 的 dump 里
+    ``.options .option`` 整页 4 命中、容器内 0 命中（那 4 个在页面其它区域），
+    按整页计数会把别处的选项算到这道题上。
+    """
+    factory = getattr(page, "locator", None)
+    if factory is None:
+        return None
+    try:
+        root = factory(container)
+        scoped = getattr(root, "locator", None)
+        if scoped is not None:
+            return int(await _maybe_await(scoped(inner).count()))
+    except Exception as err:  # noqa: BLE001 - 链式 locator 不可用就退回组合选择器
+        LOGGER.debug("容器内计数（链式 locator）失败，退回组合选择器：%s", err)
+    try:
+        return int(await _maybe_await(factory(f"{container} {inner}").count()))
+    except Exception as err:  # noqa: BLE001 - 页面不支持 locator 时按「读不到」处理
+        LOGGER.debug("容器内计数失败（%s %s）：%s", container, inner, err)
+        return None
+
+
+async def container_content_counts(
+    page: QuizPage, quiz: QuizInfo
+) -> tuple[int, int] | None:
+    """容器内 ``(.ques .item, .options .option)`` 计数；两项都读不到返回 None。"""
+    container = _quiz_container_selector(quiz)
+    items = await _scoped_count(page, container, QUIZ_READY_SELECTORS[0])
+    options = await _scoped_count(page, container, QUIZ_READY_SELECTORS[1])
+    if items is None and options is None:
+        return None
+    return (max(0, items or 0), max(0, options or 0))
+
+
+def _counts_ready(counts: tuple[int, int] | None) -> bool:
+    """容器内有题或选项就算内容就绪。"""
+    return counts is not None and (counts[0] > 0 or counts[1] > 0)
+
+
+def _with_counts(quiz: QuizInfo, counts: tuple[int, int] | None) -> QuizInfo:
+    """把容器内计数与 content_ready 写进 QuizInfo（读不到时保守判「未就绪」）。"""
+    if counts is None:
+        return replace(quiz, content_ready=False)
+    return replace(
+        quiz,
+        content_ready=_counts_ready(counts),
+        container_item_count=counts[0],
+        container_option_count=counts[1],
+    )
+
+
+async def _wait_content_ready(
+    page: QuizPage,
+    quiz: QuizInfo,
+    *,
+    ready_wait_s: float,
+    poll_s: float,
+    clock: ClockFn,
+    sleep: SleepFn,
+) -> QuizInfo:
+    """等内容就绪（上限 ``ready_wait_s``，时钟/等待可注入）；未就绪也返回。
+
+    就绪后**重新探测一次**再返回：首次解析发生在内容加载前，``options`` 一定是空的，
+    不重新解析就等于把「异步加载」误判成「没有选项」。
+    """
+    counts = await container_content_counts(page, quiz)
+    waited = 0.0
+    if counts is None:
+        # 页面不支持容器内计数（没有 locator）：退回快照口径，别做无意义的空等
+        return _with_counts(quiz, (len(quiz.questions), len(quiz.options)))
+    if not _counts_ready(counts) and ready_wait_s > 0.0:
+        deadline = clock() + ready_wait_s
+        while True:
+            remaining = deadline - clock()
+            if remaining <= 0.0:
+                break
+            await sleep(min(poll_s if poll_s > 0.0 else remaining, remaining))
+            waited = max(0.0, ready_wait_s - max(0.0, deadline - clock()))
+            counts = await container_content_counts(page, quiz)
+            if _counts_ready(counts):
+                break
+    if _counts_ready(counts):
+        # 就绪后重读一次，保证两项计数来自同一时刻的 DOM（刚渲染完可能只读到一半）
+        normalized = await container_content_counts(page, quiz)
+        if normalized is not None:
+            counts = normalized
+    info = _with_counts(quiz, counts)
+    if info.content_ready and not info.options:
+        fresh = await detect_quiz(page)  # 内容就绪后重新解析（不能递归等，wait_ready 默认 False）
+        if fresh is not None:
+            info = _with_counts(fresh, counts)
+            LOGGER.info("弹题内容就绪后重新解析：%d 个选项", len(info.options))
+    if info.content_ready:
+        LOGGER.info(
+            "弹题内容已就绪（等了 %.1fs）：容器内题/选项=%d/%d，解析到 %d 个选项",
+            waited,
+            info.container_item_count,
+            info.container_option_count,
+            len(info.options),
+        )
+    else:
+        LOGGER.info(
+            "弹题内容 %.1fs 内没有就绪（容器内题/选项=%s），继续按关闭优先处理",
+            ready_wait_s,
+            counts,
+        )
+    return info
+
+
+async def detect_quiz(
+    page: QuizPage,
+    *,
+    wait_ready: bool = False,
+    ready_wait_s: float | None = None,
+    poll_s: float | None = None,
+    clock: ClockFn | None = None,
+    sleep: SleepFn | None = None,
+) -> QuizInfo | None:
     """探测课中弹题；没有弹题 / 页面不支持 / 探针抛错都返回 None。
 
     探针是「只读 + 打标记」：不会点击、不会提交，可以安全地在每个播放轮询周期调用。
     解析失败（页面还是老结构、DOM 被平台重绘）时返回 None，由播放层按普通干扰处理。
+
+    T21（真机 2026-12-16 10:09）：命中容器时题目内容可能还在异步加载（``.ques`` 是空的），
+    所以 ``wait_ready=True`` 时先等容器内内容就绪（``QUIZ_READY_SELECTORS`` > 0，上限
+    ``ready_wait_s`` 默认 :data:`QUIZ_READY_WAIT_S`），就绪后重新解析一次再返回；
+    没就绪也返回（关闭不需要内容）。默认 ``wait_ready=False``：只读轮询（wisdom 每个
+    周期都探一次）不能被内容等待拖慢。
+
+    Args:
+        page: 播放页（Playwright Page 或同构假对象）。
+        wait_ready: 是否等容器内内容就绪（只有「准备处理这道题」的调用方该传 True）。
+        ready_wait_s: 等内容就绪的上限（秒；None = QUIZ_READY_WAIT_S）。
+        poll_s: 就绪轮询间隔（秒；None = QUIZ_POLL_S）。
+        clock / sleep: 时钟与等待（测试注入虚拟时钟）。
     """
     evaluator = getattr(page, "evaluate", None)
     if evaluator is None:
@@ -1521,7 +1755,19 @@ async def detect_quiz(page: QuizPage) -> QuizInfo | None:
     except Exception as err:  # noqa: BLE001 - 探测失败按「没有弹题」降级，由停滞/干扰上限兜底
         LOGGER.debug("弹题探测失败（按无弹题继续）：%s", err)
         return None
-    return parse_quiz_snapshot(raw)
+    info = parse_quiz_snapshot(raw)
+    if info is None or not wait_ready:
+        return info
+    wait_s = QUIZ_READY_WAIT_S if ready_wait_s is None else max(0.0, float(ready_wait_s))
+    interval = QUIZ_POLL_S if poll_s is None else max(0.0, float(poll_s))
+    return await _wait_content_ready(
+        page,
+        info,
+        ready_wait_s=wait_s,
+        poll_s=interval,
+        clock=clock or _default_clock,
+        sleep=sleep or _default_sleep,
+    )
 
 # ---------------------------------------------------------------------------
 # 真实鼠标点击 + 命中测试（禁止 DOM 合成点击）
@@ -1567,27 +1813,24 @@ async def _hit_test(
     return raw if isinstance(raw, Mapping) else None
 
 
-async def _click_node(
+async def _click_point(
     page: QuizPage,
     *,
+    point: tuple[float, float],
     selector: str,
-    rect: tuple[float, float, float, float] | None,
     label: str,
     click_timeout_ms: int,
+    require_inside: bool = True,
 ) -> _ClickError | None:
-    """用真实鼠标点一个快照节点：先 ``elementFromPoint`` 命中测试，再 ``mouse.click(中心)``。
+    """真实鼠标点一个坐标；点前 ``elementFromPoint`` 命中测试（禁止 DOM 合成点击）。
 
     * 页面没有 ``mouse``（纯假对象）→ 直接失败：**不用 locator.click 兜底**，合成点击
       （``isTrusted=false``）在真机会被平台拦，静默降级只会重犯「点了没反应」的错；
-    * 命中测试发现点击点被别的元素挡住 → ``BLOCKED``（上层把原因写进 human.required）；
+    * ``require_inside=True``（点按钮/选项）：坐标必须落在目标元素（或子元素）里，
+      被遮罩挡住 → ``BLOCKED``（上层把原因写进 human.required）；
+    * ``require_inside=False``（点容器外遮罩）：坐标必须**不在**目标元素里；
     * 点击本身超时（页面卡死）→ ``FAILED``（有上限，绝不挂死）。
     """
-    if rect is None:
-        return _click_failed(f"{label}没有几何信息（rect=None），点不了")
-    x, y, width, height = rect
-    if width < 2.0 or height < 2.0:
-        return _click_failed(f"{label}尺寸 {width:g}x{height:g}，不可点（可能被隐藏/未渲染）")
-    point = (x + width / 2.0, y + height / 2.0)
     mouse = getattr(page, "mouse", None)
     if mouse is None:
         return _click_failed(
@@ -1597,12 +1840,18 @@ async def _click_node(
     if hit is not None:
         if hit.get("target") is False:
             return _click_failed(f"{label}已不在 DOM 上（弹层被平台重绘）：{selector}")
-        if not hit.get("inside"):
+        inside = bool(hit.get("inside"))
+        if require_inside and not inside:
             tag = str(hit.get("tag") or "?")
             cls = str(hit.get("cls") or "")
             return _click_blocked(
                 f"点{label}的坐标 ({point[0]:.0f}, {point[1]:.0f}) 被遮挡"
                 f"（最上层是 <{tag}> class={cls}），真实鼠标会点到遮罩上"
+            )
+        if not require_inside and inside:
+            return _click_blocked(
+                f"点{label}的坐标 ({point[0]:.0f}, {point[1]:.0f}) 落在弹层里"
+                "（会点到弹题本身），换一个点"
             )
     timeout_s = max(1, int(click_timeout_ms)) / 1000.0
     try:
@@ -1612,6 +1861,29 @@ async def _click_node(
     except Exception as err:  # noqa: BLE001 - 点不动是常见失败，按结论返回而不是抛出
         return _click_failed(f"真实鼠标点{label}失败：{type(err).__name__}: {err}")
     return None
+
+
+async def _click_node(
+    page: QuizPage,
+    *,
+    selector: str,
+    rect: tuple[float, float, float, float] | None,
+    label: str,
+    click_timeout_ms: int,
+) -> _ClickError | None:
+    """用真实鼠标点一个快照节点（坐标 = 矩形中心）；几何校验在这里，点击走 ``_click_point``。"""
+    if rect is None:
+        return _click_failed(f"{label}没有几何信息（rect=None），点不了")
+    x, y, width, height = rect
+    if width < 2.0 or height < 2.0:
+        return _click_failed(f"{label}尺寸 {width:g}x{height:g}，不可点（可能被隐藏/未渲染）")
+    return await _click_point(
+        page,
+        point=(x + width / 2.0, y + height / 2.0),
+        selector=selector,
+        label=label,
+        click_timeout_ms=click_timeout_ms,
+    )
 
 
 def _option_at(quiz: QuizInfo, index: int) -> QuizOption | None:
@@ -1757,6 +2029,180 @@ def _strategy_rejection(strategy: str | None) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+async def _locator_rect(
+    page: QuizPage, selector: str
+) -> tuple[float, float, float, float] | None:
+    """读元素**当前**几何（``locator.first.bounding_box()``）；读不到返回 None。
+
+    为什么不只用快照 rect：T21 的关闭策略要在点之前重新读一次（弹层可能被平台重绘，
+    快照里的节点标记/矩形会过期）。
+    """
+    factory = getattr(page, "locator", None)
+    if factory is None:
+        return None
+    try:
+        locator = factory(selector)
+        first = getattr(locator, "first", locator)
+        box = await _maybe_await(first.bounding_box())
+    except Exception as err:  # noqa: BLE001 - 几何读不到就退回快照 rect
+        LOGGER.debug("读 %s 的几何失败（退回快照 rect）：%s", selector, err)
+        return None
+    if not isinstance(box, Mapping):
+        return None
+    try:
+        return (float(box["x"]), float(box["y"]), float(box["width"]), float(box["height"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+async def _click_selector_center(
+    page: QuizPage,
+    *,
+    selector: str,
+    fallback_rect: tuple[float, float, float, float] | None,
+    label: str,
+    click_timeout_ms: int,
+) -> _ClickError | None:
+    """点元素几何中心：先读当前 bounding_box，读不到退回快照 rect（真实鼠标 + 命中测试）。"""
+    rect = await _locator_rect(page, selector)
+    if rect is None:
+        rect = fallback_rect
+    if rect is None:
+        return _click_failed(f"{label}没有几何信息（找不到 {selector}），点不了")
+    x, y, width, height = rect
+    if width < 2.0 or height < 2.0:
+        return _click_failed(f"{label}尺寸 {width:g}x{height:g}，不可点（可能被隐藏/未渲染）")
+    return await _click_point(
+        page,
+        point=(x + width / 2.0, y + height / 2.0),
+        selector=selector,
+        label=label,
+        click_timeout_ms=click_timeout_ms,
+    )
+
+
+async def _press_escape(page: QuizPage, *, click_timeout_ms: int) -> _ClickError | None:
+    """按 Escape 关弹层（真实按键事件；有上限，没有 keyboard 能力就明确失败）。"""
+    keyboard = getattr(page, "keyboard", None)
+    press = getattr(keyboard, "press", None)
+    if press is None:
+        return _click_failed("页面对象没有 keyboard 能力，按不了 Escape")
+    timeout_s = max(1, int(click_timeout_ms)) / 1000.0
+    try:
+        await asyncio.wait_for(_maybe_await(press("Escape")), timeout=timeout_s)
+    except TimeoutError:
+        return _click_failed(f"按 Escape 超时（{click_timeout_ms}ms）")
+    except Exception as err:  # noqa: BLE001 - 按键失败也是常见结论
+        return _click_failed(f"按 Escape 失败：{type(err).__name__}: {err}")
+    return None
+
+
+def _viewport_size(page: object) -> tuple[float, float]:
+    """读视口尺寸（读不到用 QUIZ_DEFAULT_VIEWPORT）。"""
+    raw = getattr(page, "viewport_size", None)
+    if isinstance(raw, Mapping):
+        try:
+            width, height = float(raw["width"]), float(raw["height"])
+        except (KeyError, TypeError, ValueError):
+            pass
+        else:
+            if width >= 2.0 and height >= 2.0:
+                return width, height
+    return QUIZ_DEFAULT_VIEWPORT
+
+
+def _point_in_rect(
+    point: tuple[float, float],
+    rect: tuple[float, float, float, float],
+    *,
+    padding: float = 0.0,
+) -> bool:
+    """点是否落在矩形里（可加 padding 把边界也算进去）。"""
+    x, y, width, height = rect
+    return (
+        x - padding <= point[0] <= x + width + padding
+        and y - padding <= point[1] <= y + height + padding
+    )
+
+
+def _mask_click_point(
+    viewport: tuple[float, float],
+    container: tuple[float, float, float, float] | None,
+) -> tuple[float, float]:
+    """挑一个「在容器矩形外面、又贴着视口边缘」的点（点遮罩用）。"""
+    width, height = viewport
+    margin = QUIZ_MASK_CLICK_MARGIN_PX
+    candidates = (
+        (margin, margin),
+        (max(margin, width - margin), margin),
+        (margin, max(margin, height - margin)),
+        (max(margin, width - margin), max(margin, height - margin)),
+        (width / 2.0, margin),
+        (margin, height / 2.0),
+    )
+    for point in candidates:
+        if container is None or not _point_in_rect(
+            point, container, padding=QUIZ_MASK_CLICK_MARGIN_PX
+        ):
+            return point
+    # 容器铺满视口（某些平台弹层是全屏遮罩）：退到角上，命中测试会判「落在弹层里」
+    return (margin, margin)
+
+
+async def _click_mask(
+    page: QuizPage, quiz: QuizInfo, *, click_timeout_ms: int
+) -> _ClickError | None:
+    """点容器外遮罩（视口边缘、避开容器矩形）：有些平台的弹层只监听遮罩关闭。"""
+    container_selector = _quiz_container_selector(quiz)
+    rect = quiz.container_rect
+    if rect is None:
+        rect = await _locator_rect(page, container_selector)
+    point = _mask_click_point(_viewport_size(page), rect)
+    return await _click_point(
+        page,
+        point=point,
+        selector=container_selector,
+        label="容器外遮罩",
+        click_timeout_ms=click_timeout_ms,
+        require_inside=False,
+    )
+
+
+async def _run_close_strategy(
+    page: QuizPage,
+    quiz: QuizInfo,
+    strategy: str,
+    *,
+    click_timeout_ms: int,
+) -> tuple[_ClickError | None, str]:
+    """执行一条关闭策略；返回 ``(失败, 人话标签)``（失败为 None = 动作已发出）。"""
+    if strategy == "close-box":
+        label = "点「.close-box」关闭按钮"
+        failure = await _click_selector_center(
+            page,
+            selector=QUIZ_CLOSE_BOX_SELECTOR,
+            fallback_rect=quiz.close_rect,
+            label=label,
+            click_timeout_ms=click_timeout_ms,
+        )
+        return failure, label
+    if strategy == "close-icon":
+        label = "点「svg.icon-close」图标"
+        failure = await _click_selector_center(
+            page,
+            selector=QUIZ_CLOSE_ICON_SELECTOR,
+            fallback_rect=quiz.close_icon_rect,
+            label=label,
+            click_timeout_ms=click_timeout_ms,
+        )
+        return failure, label
+    if strategy == "escape":
+        label = "按 Escape"
+        return await _press_escape(page, click_timeout_ms=click_timeout_ms), label
+    label = "点容器外遮罩"
+    return await _click_mask(page, quiz, click_timeout_ms=click_timeout_ms), label
+
+
 async def _try_dismiss(
     page: QuizPage,
     quiz: QuizInfo,
@@ -1770,42 +2216,52 @@ async def _try_dismiss(
     """AI 随堂练习优先关闭；返回 ``(成功结论, 失败原因)``。
 
     关闭是本类弹层的最优解：平台明说「不影响课程成绩」，关闭不会产生随机答案，
-    也不会因为「答错」留记录。关不掉才退到作答（由调用方接着做）。
+    也不会因为「答错」留记录。关不掉才退到作答 / 重载续播（由调用方接着做）。
+
+    策略顺序（T21，每步最多 ``QUIZ_CLOSE_STEP_TIMEOUT_S`` 确认消失，整轮最多
+    ``QUIZ_CLOSE_ROUNDS`` 轮）：
+
+    1. 点 ``.close-box`` 几何中心（真实鼠标 + 命中测试）；
+    2. 点 ``svg.icon-close`` 中心；
+    3. 按 ``Escape``；
+    4. 点容器外遮罩（视口边缘坐标，避开容器矩形）。
+
+    真机（2026-12-16 10:09）点 ``.close-box`` 后 5s 弹层没消失，所以必须逐级升级 +
+    重试整轮，不能像 T18 那样只点一次就当作失败。
     """
-    if quiz.close_node is None or quiz.candidate_index is None:
-        return None, "识别为 AI 随堂练习，但没有找到关闭按钮（.close-box svg.icon-close）"
-    note = ""
-    for _attempt in range(1, QUIZ_CLOSE_ATTEMPTS + 1):
-        failure = await _click_node(
-            page,
-            selector=node_selector(quiz.candidate_index, quiz.close_node),
-            rect=quiz.close_rect,
-            label="关闭按钮",
-            click_timeout_ms=click_timeout_ms,
-        )
-        if failure is not None:
-            note = failure.reason
-            if failure.kind is _ClickErrorKind.FAILED:
-                break
-            await sleep(poll_s)
-            continue
-        if await _wait_quiz_gone(
-            page, quiz, timeout_s=close_timeout_s, poll_s=poll_s, clock=clock, sleep=sleep
-        ):
-            title = quiz.ai_title or "AI 随堂练习"
-            return (
-                QuizResult(
-                    status=QuizStatus.DISMISSED,
-                    reason=(
-                        f"AI 随堂练习（{title}）不影响课程成绩：已用真实鼠标点关闭按钮，"
-                        f"弹层在 {close_timeout_s:g}s 内消失（未作答）"
-                    ),
-                    quiz=quiz,
-                ),
-                "",
+    title = quiz.ai_title or "AI 随堂练习"
+    step_timeout = min(close_timeout_s, QUIZ_CLOSE_STEP_TIMEOUT_S)
+    notes: list[str] = []
+    if not quiz.has_close:
+        notes.append("没有找到关闭按钮（.close-box / svg.icon-close）")
+    for round_index in range(1, QUIZ_CLOSE_ROUNDS + 1):
+        for strategy in QUIZ_CLOSE_STRATEGIES:
+            failure, label = await _run_close_strategy(
+                page, quiz, strategy, click_timeout_ms=click_timeout_ms
             )
-        note = f"点关闭后 {close_timeout_s:g}s 内弹层没有消失"
-    return None, note or "关闭失败（原因未知）"
+            if failure is not None:
+                notes.append(f"第 {round_index} 轮{label}失败：{failure.reason}")
+                LOGGER.info(
+                    "关闭策略失败（第 %d 轮）：%s —— %s",
+                    round_index,
+                    label,
+                    failure.reason,
+                )
+                continue
+            if await _wait_quiz_gone(
+                page, quiz, timeout_s=step_timeout, poll_s=poll_s, clock=clock, sleep=sleep
+            ):
+                reason = (
+                    f"AI 随堂练习（{title}）不影响课程成绩：已用真实鼠标{label}，"
+                    f"弹层在 {step_timeout:g}s 内消失（未作答）"
+                )
+                LOGGER.info("AI 随堂练习已关闭（第 %d 轮 %s）", round_index, strategy)
+                return QuizResult(status=QuizStatus.DISMISSED, reason=reason, quiz=quiz), ""
+            notes.append(f"第 {round_index} 轮{label}后 {step_timeout:g}s 内弹层没消失")
+            LOGGER.info("关闭策略无效（第 %d 轮）：%s 后弹层仍在", round_index, label)
+    # 失败原因要能一眼看出根因（没有关闭按钮 / 被遮挡），所以保留第一条 + 最近几条
+    summary = notes if len(notes) <= 8 else [notes[0], *notes[-7:]]
+    return None, "；".join(summary) or "关闭失败（原因未知）"
 
 
 async def _answer_with_rule(
@@ -1978,12 +2434,84 @@ async def _answer_with_rule(
     )
 
 
+async def _reload_resume_after_close_failure(
+    page: QuizPage,
+    quiz: QuizInfo,
+    *,
+    close_note: str,
+    reload_resume: ReloadResumeFn | None,
+    dismiss_timeout_s: float,
+    poll_s: float,
+    clock: ClockFn,
+    sleep: SleepFn,
+) -> QuizResult | None:
+    """T21 关闭全失败兜底：重载课程页 + 重新激活当前课时（每课时最多一次）。
+
+    返回：
+
+    * ``RELOAD_RESUMED``：重载 + 重新激活成功且弹层已消失 → 续播；
+    * ``NEED_HUMAN``：重载成功但弹层仍在（不再盲目作答，直接转人工）；
+    * ``None``：没有重载能力 / 重载或激活失败 → 调用方保持 T18 的「改为作答」
+      （AI 练习作答不影响成绩，比无谓转人工更好）。
+    """
+    if reload_resume is None:
+        return None
+    title = quiz.ai_title or "AI 随堂练习"
+    LOGGER.warning("AI 随堂练习关闭策略全部失败（%s）：重载课程页并重新激活当前课时续播", close_note)
+    try:
+        reloaded = bool(await reload_resume())
+    except Exception as err:  # noqa: BLE001 - 重载失败不能炸掉播放循环
+        LOGGER.warning("重载续播抛出异常（退回作答）：%s", err)
+        return None
+    if not reloaded:
+        LOGGER.warning("重载续播不可用或失败（页面不支持 reload / 重新激活没成功），退回作答")
+        return None
+    gone = await _wait_quiz_gone(
+        page,
+        quiz,
+        timeout_s=dismiss_timeout_s,
+        poll_s=poll_s,
+        clock=clock,
+        sleep=sleep,
+    )
+    if gone:
+        return QuizResult(
+            status=QuizStatus.RELOAD_RESUMED,
+            reason=(
+                f"AI 随堂练习（{title}）关闭策略全部失败（{close_note}）；"
+                "已重载课程页并重新激活当前课时续播，重载后弹层已消失"
+                "（进度在服务端，不影响成绩）"
+            ),
+            quiz=quiz,
+        )
+    remaining = await detect_quiz(page)
+    if remaining is None:
+        # 标记容器查不到但探针也读不到：按「已消失」处理（页面刚重载，DOM 正在重建）
+        return QuizResult(
+            status=QuizStatus.RELOAD_RESUMED,
+            reason=(
+                f"AI 随堂练习（{title}）关闭策略全部失败（{close_note}）；"
+                "已重载课程页并重新激活当前课时续播，重载后探针读不到弹层"
+            ),
+            quiz=quiz,
+        )
+    return QuizResult(
+        status=QuizStatus.NEED_HUMAN,
+        reason=(
+            f"AI 随堂练习（{title}）关闭策略全部失败（{close_note}），"
+            "重载课程页并重新激活后弹层仍然在（每课时只重载一次，避免死循环），转人工"
+        ),
+        quiz=remaining,
+    )
+
+
 async def _handle(
     page: QuizPage,
     quiz: QuizInfo,
     *,
     strategy: str | None,
     prefer_close: bool,
+    reload_resume: ReloadResumeFn | None,
     dismiss_timeout_s: float,
     close_timeout_s: float,
     poll_s: float,
@@ -1991,7 +2519,7 @@ async def _handle(
     clock: ClockFn,
     sleep: SleepFn,
 ) -> QuizResult:
-    """按策略处理一次弹题：关闭优先（仅 AI 练习）→ 规则作答。"""
+    """按策略处理一次弹题：关闭优先（仅 AI 练习）→ 重载续播兜底 → 规则作答。"""
     rejection = _strategy_rejection(strategy)
     if rejection is not None:
         return QuizResult(status=QuizStatus.NEED_HUMAN, reason=rejection, quiz=quiz)
@@ -2008,7 +2536,27 @@ async def _handle(
         )
         if dismissed is not None:
             return dismissed
-        LOGGER.info("AI 随堂练习优先关闭失败（%s），改走真实鼠标作答 + 提交", close_note)
+        reloaded_result = await _reload_resume_after_close_failure(
+            page,
+            quiz,
+            close_note=close_note,
+            reload_resume=reload_resume,
+            dismiss_timeout_s=dismiss_timeout_s,
+            poll_s=poll_s,
+            clock=clock,
+            sleep=sleep,
+        )
+        if reloaded_result is not None:
+            return reloaded_result
+        LOGGER.info("AI 随堂练习关闭失败（%s），改走真实鼠标作答 + 提交", close_note)
+        if not quiz.has_options:
+            # 关闭这几轮可能要十几秒：内容可能已经异步加载完，作答前重新解析一次
+            refreshed = await detect_quiz(page)
+            if refreshed is not None and refreshed.has_options:
+                LOGGER.info(
+                    "关闭尝试期间弹题内容已就绪：重新解析到 %d 个选项", len(refreshed.options)
+                )
+                quiz = refreshed
     result = await _answer_with_rule(
         page,
         quiz,
@@ -2021,7 +2569,7 @@ async def _handle(
     if close_note:
         result = replace(
             result,
-            reason=f"AI 随堂练习优先关闭失败（{close_note}），改走作答：{result.reason}",
+            reason=f"AI 随堂练习关闭失败（{close_note}），改走作答：{result.reason}",
         )
     return result
 
@@ -2032,6 +2580,7 @@ async def answer_quiz(
     *,
     strategy: str | None = "rule",
     prefer_close_ai: bool | None = None,
+    reload_resume: ReloadResumeFn | None = None,
     dump_dir: str | Path | None = None,
     dismiss_timeout_s: float | None = None,
     close_timeout_s: float | None = None,
@@ -2045,9 +2594,11 @@ async def answer_quiz(
     策略（顺序即优先级）：
 
     1. **AI 随堂练习**（容器/标题命中）且 ``prefer_close_ai``（默认取
-       :data:`QUIZ_PREFER_CLOSE_AI`=True）→ 真实鼠标点关闭按钮；关掉即 DISMISSED；
-    2. 关闭失败 → 退到规则作答（下面这条）；
-    3. 普通弹题 → 直接规则作答：
+       :data:`QUIZ_PREFER_CLOSE_AI`=True）→ 按 T21 四级关闭策略逐级尝试（``.close-box`` →
+       ``svg.icon-close`` → ``Escape`` → 容器外遮罩；每步 2s、最多 2 轮）；关掉即 DISMISSED；
+    2. 关闭全失败且给了 ``reload_resume`` → 重载课程页 + 重新激活当前课时续播，
+       重载后弹层消失即 RELOAD_RESUMED；重载后弹层仍在 → NEED_HUMAN；
+    3. 没有重载能力 / 重载失败 → 退到规则作答（下面这条）；普通弹题 → 直接规则作答：
 
        * 单选 / 未知题型：每题点第一个可见选项；
        * 多选：每题全选；
@@ -2065,6 +2616,8 @@ async def answer_quiz(
         quiz: :func:`detect_quiz` 得到的弹题快照。
         strategy: ``"rule"``（默认）/ ``"ai"``（未接入，转人工）/ ``None``（不自动处理，转人工）。
         prefer_close_ai: AI 随堂练习是否优先关闭（None = 用模块默认 True）。
+        reload_resume: 关闭全失败时的「重载课程页 + 重新激活当前课时」回调（T21）。
+            ``None`` = 没有重载能力（退到作答）。由播放层用适配器接线，quiz 不认识具体平台。
         dump_dir: 失败时落 DOM 的目录（None = 不落）。
         dismiss_timeout_s: 等弹层消失的上限（秒，默认 QUIZ_DISMISS_TIMEOUT_S）。
         close_timeout_s: 点关闭后等弹层消失的上限（秒，默认 QUIZ_CLOSE_TIMEOUT_S）。
@@ -2090,6 +2643,7 @@ async def answer_quiz(
             quiz,
             strategy=strategy,
             prefer_close=prefer_close,
+            reload_resume=reload_resume,
             dismiss_timeout_s=timeout_s,
             close_timeout_s=close_timeout,
             poll_s=interval,
@@ -2232,6 +2786,14 @@ async def capture_quiz(
 
     hits, hit_warnings = await count_quiz_selector_hits(page)
     warnings.extend(hit_warnings)
+    # T21：内容就绪 + 容器内计数（严格限定容器；整页命中数看 selector_hits，别混用）
+    counts = await container_content_counts(page, quiz) if quiz is not None else None
+    content_ready = _counts_ready(counts) or bool(quiz is not None and quiz.content_ready)
+    if quiz is not None and not content_ready:
+        warnings.append(
+            "内容未就绪（容器内 .ques .item / .options .option 都是 0）："
+            "题目内容是异步加载的，下次先等 quiz_ready_wait_s 再解析"
+        )
     meta: dict[str, Any] = {
         "schema": QUIZ_SCHEMA,
         "captured_at": datetime.now(UTC).isoformat(),
@@ -2257,6 +2819,16 @@ async def capture_quiz(
         "submit_text": quiz.submit_text if quiz is not None else None,
         "has_close": quiz.has_close if quiz is not None else None,
         "container_class": quiz.container_class if quiz is not None else None,
+        "content_ready": content_ready if quiz is not None else None,
+        "container_counts": (
+            {
+                "items": counts[0] if counts is not None else None,
+                "options": counts[1] if counts is not None else None,
+            }
+            if quiz is not None
+            else None
+        ),
+        "ready_wait_s": QUIZ_READY_WAIT_S,
         "selector_hits": hits,
         "files": {
             "html": html_path.name,

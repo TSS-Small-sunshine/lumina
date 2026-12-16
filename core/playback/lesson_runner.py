@@ -59,6 +59,18 @@ lesson.failed / overlay.detected / human.required），不新增 kind、不改�
 首次命中还会把弹层 DOM 落盘到 ``<quiz_dump_root>/quiz-<时间戳>/``（默认仓库下 ``_诊断``）：
 这是「真机上一次都没采过弹题 DOM」的补丁——下次再遇到弹题，把那个目录发回来就能定选择器。
 
+## 弹题内容异步加载 + 关闭失败重载续播（T21，真机 2026-12-16 10:09）
+
+真机：弹层出现瞬间容器里的 ``.ques`` 是空的（题目内容异步加载），T18 抢跑解析必然 0 选项，
+「点关闭后 5s 没消失」也很可能是内容没就绪；整轮最后卡在人工等待 300s（白跑 11 分钟）。
+
+1. 探测改用 ``detect_quiz(page, wait_ready=True)``：先等容器内 ``.ques .item`` /
+   ``.options .option`` > 0（上限 ``quiz_ready_wait_s``，默认 8s），就绪后重新解析；
+2. 关闭按 T21 四级策略升级（见 :mod:`core.playback.quiz`）；
+3. 关闭全失败且是 AI 随堂练习 → **重载课程页 + 重新激活当前课时**续播（页面 ``reload``
+   用鸭子类型取；激活走 ``adapter.activate`` + ``is_active``，每课时最多一次），
+   重载后弹层仍在才转人工——不再白等 300s。
+
 ## 倍速与平台进度对齐（T19，真机 2026-12-16 09:00 实测）
 
 真机结论：``rate=1.80`` 全程生效、没被平台重置，但**平台进度按墙钟记**——视频 t=372s
@@ -156,7 +168,13 @@ from core.events import (
     OverlayKind,
 )
 from core.platform.base import CourseAdapter, Lesson, Overlay, PlatformProgress
-from core.playback.quiz import answer_quiz, capture_quiz, detect_quiz, new_quiz_dump_dir
+from core.playback.quiz import (
+    QuizStatus,
+    answer_quiz,
+    capture_quiz,
+    detect_quiz,
+    new_quiz_dump_dir,
+)
 from core.playback.state_machine import LessonState, can_transition, require_transition
 from core.playback.video_control import (
     RATE_TOLERANCE,
@@ -283,6 +301,9 @@ class PlaybackConfig:
         quiz_dump_root: 弹题 DOM 采集的根目录（T17；默认 None = 仓库下 ``_诊断``）。
             本课第一次遇到弹题时会把弹层 outerHTML/截图/候选选择器命中数写到
             ``<root>/quiz-<时间戳>/``，供之后定选择器；不写就不写，绝不影响播放。
+        quiz_ready_wait_s: 弹题内容异步加载的等待上限（秒，T21，默认 8.0）：真机弹层出现
+            瞬间 ``.ques`` 是空的，先等容器内 ``.ques .item`` / ``.options .option`` > 0
+            再解析（就绪后重新解析一次）；0 = 不等待（关闭不需要内容，仍会尝试关闭）。
         overlay_human_poll_s: 激活被验证层阻断后「遮挡是否消失」的轮询间隔（T20，默认
             2.0s）：间隔太短会一直抢 CDP，太长用户处理完也要干等。
         activate_retries: 遮挡消失后重试 activate 的最多次数（T20，默认 3）：
@@ -325,6 +346,7 @@ class PlaybackConfig:
     catch_up_rate: float = 1.0
     quiz_auto_answer: bool = True
     quiz_dump_root: Path | None = None
+    quiz_ready_wait_s: float = 8.0
     overlay_human_poll_s: float = 2.0
     activate_retries: int = 3
     activate_retry_interval_s: float = 1.0
@@ -369,6 +391,7 @@ class PlaybackConfig:
             "end_tolerance_s",
             "motion_epsilon_s",
             "catch_up_low",
+            "quiz_ready_wait_s",
         ):
             value = float(getattr(self, name))
             if value < 0.0:
@@ -451,6 +474,8 @@ class _LessonRun:
     catch_up_switches: int = 0
     #: T20 本课是否已经落过遮挡证据（首次阻断才采集，后续轮次只截图，避免刷目录）。
     overlay_dumped: bool = False
+    #: T21 本课是否已经用「重载课程页 + 重新激活」兜过弹题关闭失败（每课时最多一次）。
+    quiz_reloaded: bool = False
 
     def advance(self, target: LessonState) -> None:
         """阶段迁移：按 state-machine.md 的迁移表走，非法迁移直接抛 ``InvalidTransition``。"""
@@ -990,32 +1015,98 @@ async def _bring_page_to_front(page: object) -> None:
         LOGGER.debug("窗口前置失败（忽略）：%r", err)
 
 
+async def _reload_and_reactivate(
+    page: VideoPage,
+    adapter: CourseAdapter,
+    lesson: Lesson,
+    config: PlaybackConfig,
+) -> bool:
+    """T21：重载课程页 + 重新激活当前课时（``True`` = 两步都成功）。
+
+    用**鸭子类型**取页面能力（``getattr(page, "reload", None)``）而不是硬编码 wisdom：
+    任何提供 ``reload`` 的浏览器页都能用；激活仍走适配器（``activate`` + ``is_active``），
+    进度在服务端，所以重载不等于丢进度。每一步都有上限/兜底，失败返回 False（由上层转人工）。
+    """
+    reload = getattr(page, "reload", None)
+    if reload is None:
+        LOGGER.info("播放页不支持 reload（不是浏览器页？），跳过重载续播")
+        return False
+    try:
+        reloaded = reload()
+        if inspect.isawaitable(reloaded):
+            await reloaded
+    except Exception as err:  # noqa: BLE001 - 重载失败按「不可用」处理
+        LOGGER.warning("重载课程页失败：%s", err)
+        return False
+    try:
+        await adapter.activate(page, lesson)
+    except Exception as err:  # noqa: BLE001 - 激活失败同样按「不可用」处理
+        LOGGER.warning("重载后重新激活课时失败（%s）：%s", lesson.title, err)
+        return False
+    try:
+        activated = await _wait_activated(page, adapter, lesson, config)
+    except Exception as err:  # noqa: BLE001 - 等 active 失败不抛给播放循环
+        LOGGER.warning("重载后等课时 active 失败（%s）：%s", lesson.title, err)
+        return False
+    if not activated:
+        LOGGER.warning(
+            "重载后 %gs 内课时没有变成 active（%s）",
+            config.activation_timeout_s,
+            lesson.title,
+        )
+        return False
+    LOGGER.warning("已重载课程页并重新激活当前课时（%s），续播以服务端进度为准", lesson.title)
+    return True
+
+
 async def _answer_quiz_once(
     page: VideoPage,
+    adapter: CourseAdapter,
+    lesson: Lesson,
     config: PlaybackConfig,
+    run: _LessonRun,
     sink: EventSink,
     *,
     dump_dir: Path | None,
 ) -> bool:
-    """T17：探测 + 规则作答一次课中弹题；True = 已答掉，False = 需要人工。
+    """T17/T21：探测（等内容就绪）+ 关闭优先/规则作答 + 关闭失败重载续播；True = 处理掉了。
 
-    只在干扰层被识别成 QUIZ 时调用；所有等待由 core.playback.quiz.answer_quiz
-    自己的上限（等弹层消失 10s / 单次点击 3s）兜住，这里不再加一层无界等待。
+    只在干扰层被识别成 QUIZ 时调用；所有等待由 core.playback.quiz.answer_quiz 自己的
+    上限（关闭每步 2s / 等弹层消失 10s / 单次点击 3s）兜住，这里不再加一层无界等待。
 
     Args:
         page: 播放页（同时满足 VideoPage 与 quiz.QuizPage 的投影）。
-        config: 播放参数（只用 now() 记耗时；作答参数由 quiz 模块常量控制）。
-        sink: 事件出口（发 overlay.detected，action=rule_answer / rule_answer_failed）。
+        adapter: 课型适配器（重载续播用它重新激活课时）。
+        lesson: 当前课时。
+        config: 播放参数（内容等待上限 / 时钟 / 等待函数）。
+        run: 本课内部进度（记录「重载续播已用过一次」）。
+        sink: 事件出口（发 overlay.detected：rule_answer / quiz_reload_resume / rule_answer_failed）。
         dump_dir: 本课首次命中时的采集目录（None = 不再采集，避免刷出一堆目录）。
 
     Returns:
-        ``True`` = 弹题已被规则作答且弹层已消失；``False`` = 需要人工。
+        ``True`` = 弹题已被关闭 / 作答 / 重载续播处理掉；``False`` = 需要人工。
     """
     started = config.now()
-    quiz = await detect_quiz(page)  # type: ignore[arg-type]
+    quiz = await detect_quiz(
+        page,  # type: ignore[arg-type]
+        wait_ready=True,
+        ready_wait_s=config.quiz_ready_wait_s,
+        poll_s=config.poll_s,
+        clock=config.now,
+        sleep=config.wait,
+    )
     if quiz is None:
         LOGGER.info("干扰层被标记为 quiz，但弹层结构解析不到（探针 0 命中）：直接交人工")
         return False
+    LOGGER.info(
+        "弹题命中：容器 %s（%s），content_ready=%s，容器内题/选项=%s/%s，解析到 %d 个选项",
+        quiz.matched_selector or quiz.container_selector,
+        quiz.evidence or "unknown",
+        quiz.content_ready,
+        quiz.container_item_count,
+        quiz.container_option_count,
+        len(quiz.options),
+    )
     if dump_dir is not None:
         try:
             dump = await capture_quiz(page, dump_dir)
@@ -1025,20 +1116,40 @@ async def _answer_quiz_once(
             LOGGER.info(
                 "弹题首次命中：DOM 已落盘到 %s（把该目录发回即可定选择器）", dump.out_dir
             )
-    result = await answer_quiz(page, quiz, strategy="rule")
+
+    async def reload_resume() -> bool:
+        """T21：关闭全失败时重载课程页 + 重新激活当前课时（每课时最多一次）。"""
+        if run.quiz_reloaded:
+            LOGGER.info("本课时已经重载续播过一次，不再重载（避免死循环）：%s", lesson.title)
+            return False
+        run.quiz_reloaded = True
+        return await _reload_and_reactivate(page, adapter, lesson, config)
+
+    result = await answer_quiz(
+        page,
+        quiz,
+        strategy="rule",
+        reload_resume=reload_resume,
+        clock=config.now,  # 注入时钟/等待：测试是虚拟时钟，生产是单调时钟 + asyncio.sleep
+        sleep=config.wait,
+    )
     elapsed = max(0.0, config.now() - started)
+    if result.status is QuizStatus.RELOAD_RESUMED:
+        action = "quiz_reload_resume"
+    else:
+        action = "rule_answer" if result.ok else "rule_answer_failed"
     sink.emit(
         OverlayDetected(
             overlay_kind=OverlayKind.QUIZ,
-            action="rule_answer" if result.ok else "rule_answer_failed",
+            action=action,
             detail=f"{result.reason}（用时 {elapsed:.1f}s，解析到 {len(quiz.options)} 个选项）",
             blocking=True,
         )
     )
     if result.ok:
-        LOGGER.info("课中弹题已自动作答（%.1fs）：%s", elapsed, result.reason)
+        LOGGER.info("课中弹题已自动处理（%.1fs，%s）：%s", elapsed, result.status.value, result.reason)
         return True
-    LOGGER.warning("课中弹题自动作答失败（转人工）：%s", result.reason)
+    LOGGER.warning("课中弹题自动处理失败（转人工）：%s", result.reason)
     await _bring_page_to_front(page)
     return False
 
@@ -1652,7 +1763,9 @@ async def _play_loop(
                     if not quiz_dumped:
                         quiz_dumped = True
                         dump_dir = new_quiz_dump_dir(config.quiz_dump_root)
-                    if await _answer_quiz_once(page, config, sink, dump_dir=dump_dir):
+                    if await _answer_quiz_once(
+                        page, adapter, lesson, config, run, sink, dump_dir=dump_dir
+                    ):
                         overlay_deadline = None
                         overlay_episode = ()
                         waited = max(0.0, config.now() - now)

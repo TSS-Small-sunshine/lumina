@@ -49,11 +49,16 @@ from core.playback.quiz import (
     QUIZ_AI_CONTAINER_SELECTORS,
     QUIZ_BODY_TEXT_JS,
     QUIZ_CANDIDATE_SELECTORS,
+    QUIZ_CLOSE_ROUNDS,
+    QUIZ_CLOSE_STEP_TIMEOUT_S,
+    QUIZ_CLOSE_STRATEGIES,
     QUIZ_CONTAINER_SELECTOR,
     QUIZ_HIT_TEST_JS,
     QUIZ_MEASURED_CONTAINER_SELECTOR,
     QUIZ_PROBE_JS,
     QUIZ_PROBE_SPEC,
+    QUIZ_READY_SELECTORS,
+    QUIZ_READY_WAIT_S,
     QUIZ_TOPIC_TITLE_SELECTOR,
     QuizInfo,
     QuizKind,
@@ -62,6 +67,7 @@ from core.playback.quiz import (
     SnapshotNode,
     answer_quiz,
     capture_quiz,
+    container_content_counts,
     detect_quiz,
     new_quiz_dump_dir,
     node_selector,
@@ -77,6 +83,17 @@ FIXTURE_DIR = Path(__file__).parent / "fixtures"
 #: 真机 fixture（AI 随堂练习；来源 _诊断/quiz-20261216-090147/quiz.html，去掉 T17 探针标记）。
 FIXTURE_PATH = FIXTURE_DIR / "quiz_20261216_ai_practice.html"
 AI_PRACTICE_HTML = FIXTURE_PATH.read_text(encoding="utf-8").strip()
+
+#: T21 真机 fixture：2026-12-16 10:09 的弹层（``.ques`` 是空的，内容还在异步加载）。
+#: 来源 ``_诊断/quiz-20261216-100935/quiz.html``（原样，未改一个字符）。
+EMPTY_CONTENT_PATH = FIXTURE_DIR / "quiz_20261216_ai_practice_empty.html"
+AI_EMPTY_CONTENT_HTML = EMPTY_CONTENT_PATH.read_text(encoding="utf-8").strip()
+
+#: T21 真机「整页」片段：空内容的 AI 练习容器 + **容器外** 4 个 ``.options .option``
+#: （对应 meta.json 里 ``selector_hits['.options .option'] = 4`` 但容器内 0 个）。
+#: 容器部分与 10:09 dump 一致；容器外那 4 个选项是按 selector_hits 事实补的（dump 只抓了容器片段）。
+PAGE_WITH_OUTSIDE_OPTIONS_PATH = FIXTURE_DIR / "quiz_20261216_ai_practice_page.html"
+AI_PAGE_WITH_OUTSIDE_OPTIONS = PAGE_WITH_OUTSIDE_OPTIONS_PATH.read_text(encoding="utf-8").strip()
 
 #: 普通单选题（非 AI 练习；容器 .quiz-panel 只能靠放宽关键字命中，正好覆盖老结构路径）。
 SINGLE_CHOICE_HTML = (
@@ -236,28 +253,61 @@ class FakeMouse:
         self.page.on_click(float(x), float(y))
 
 
+class FakeKeyboard:
+    """假键盘：press(key) 记录按键并派发到假页（T21 的 Escape 关闭策略用）。"""
+
+    def __init__(self, page: FakeQuizPage) -> None:
+        self.page = page
+
+    async def press(self, key: str) -> None:
+        self.page.on_key(str(key))
+
+
 class FakeLocator:
-    """够用的 Playwright Locator 投影（count / nth / is_visible / bounding_box / click）。
+    """够用的 Playwright Locator 投影（count / nth / is_visible / bounding_box / locator / click）。
 
     ``click`` 故意抛 AssertionError：本项目**禁止** DOM 合成点击（真机会被平台拦），
     生产代码只能走 ``page.mouse.click(坐标)``；测试里任何一次合成点击都会立刻炸出来。
+
+    ``locator(inner)`` 是 T21 的关键：它把作用域**限定在当前元素内部**
+    （等价 Playwright 的链式定位），用来证明「容器内 0 选项、容器外 4 个」时不会被误判。
     """
 
-    def __init__(self, page: FakeQuizPage, selector: str, index: int = 0) -> None:
+    def __init__(
+        self,
+        page: FakeQuizPage,
+        selector: str,
+        index: int = 0,
+        scope: str | None = None,
+    ) -> None:
         self.page = page
         self.selector = selector
         self.index = index
+        self.scope = scope
 
     @property
     def first(self) -> FakeLocator:
-        return FakeLocator(self.page, self.selector, 0)
+        return FakeLocator(self.page, self.selector, 0, self.scope)
 
     def nth(self, index: int) -> FakeLocator:
-        return FakeLocator(self.page, self.selector, index)
+        return FakeLocator(self.page, self.selector, index, self.scope)
+
+    def locator(self, selector: str) -> FakeLocator:
+        """链式定位：只在当前 locator 的元素内部匹配（严格限定作用域）。"""
+        scope = f"{self.scope} {self.selector}" if self.scope else self.selector
+        return FakeLocator(self.page, selector, 0, scope)
 
     def nodes(self) -> list[FakeNode]:
-        """当前 selector 命中的节点（顺序 = 文档先序）。"""
-        return self.page.query_nodes(self.selector)
+        """当前 selector 命中的节点（顺序 = 文档先序；有 scope 时只在作用域内部）。"""
+        nodes = self.page.query_nodes(self.selector)
+        if self.scope is None:
+            return nodes
+        scopes = self.page.query_nodes(self.scope)
+        return [
+            node
+            for node in nodes
+            if any(self.page.contains(scope, node) for scope in scopes)
+        ]
 
     async def count(self) -> int:
         return len(self.nodes())
@@ -303,6 +353,12 @@ class FakeQuizPage:
         selectable: bool = True,
         dismiss_on_submit: bool = True,
         close_works: bool = True,
+        close_modes: frozenset[str] | None = None,
+        mask_closes: bool = False,
+        escape_closes: bool = False,
+        ready_html: str | None = None,
+        content_ready_after: int = 1,
+        reload_clears: bool = True,
         close_error: Exception | None = None,
         submit_error: Exception | None = None,
         click_error: Exception | None = None,
@@ -318,6 +374,16 @@ class FakeQuizPage:
         self.selectable = selectable
         self.dismiss_on_submit = dismiss_on_submit
         self.close_works = close_works
+        #: 哪种关闭方式真的能关掉弹层（None = 用 close_works；元素 = {"close-box", "icon"}）。
+        self.close_modes = close_modes
+        self.mask_closes = mask_closes
+        self.escape_closes = escape_closes
+        #: 内容异步加载：第 N 次查容器内计数后才把 ready_html 渲染出来。
+        self.ready_html = ready_html
+        self.content_ready_after = content_ready_after
+        self.content_polls = 0
+        self.content_revealed = ready_html is None
+        self.reload_clears = reload_clears
         self.close_error = close_error
         self.submit_error = submit_error
         self.click_error = click_error
@@ -329,9 +395,16 @@ class FakeQuizPage:
         self.url = url
         self.viewport_size = {"width": 1440, "height": 900}
         self.mouse = FakeMouse(self)
+        self.keyboard = FakeKeyboard(self)
         self.option_clicks: list[int] = []
         self.submit_clicks = 0
         self.close_clicks = 0
+        #: 关闭点击的来源（close-box / icon），按点击顺序（T21 策略顺序断言用）。
+        self.close_sources: list[str] = []
+        self.mask_clicks = 0
+        self.mask_points: list[tuple[float, float]] = []
+        self.key_presses: list[str] = []
+        self.reload_calls = 0
         self.synthetic_clicks = 0
         self.clicks: list[tuple[float, float]] = []
         self.clicked_roles: list[str] = []
@@ -444,6 +517,8 @@ class FakeQuizPage:
         """整页上跑选择器（假 locator 用；复用生产 query 层保证与解析一致）。"""
         if not self.present:
             return []
+        if selector in QUIZ_READY_SELECTORS:
+            self._advance_content()
         if selector == QUIZ_CONTAINER_SELECTOR:
             return [self._container] if self._container is not None else []
         if selector.startswith("[data-lumina-quiz-node="):
@@ -451,6 +526,19 @@ class FakeQuizPage:
             return [node] if node is not None else []
         body, mapping = self.snapshot_of(self.root)
         return [mapping[node_id] for node_id in query_snapshot(body, selector)]
+
+    def _advance_content(self) -> None:
+        """模拟「题目内容异步加载」：第 N 次查容器内计数后才把内容渲染出来（T21）。"""
+        if self.ready_html is None or self.content_revealed:
+            return
+        self.content_polls += 1
+        if self.content_polls < self.content_ready_after:
+            return
+        self.root = build_dom(self.ready_html)
+        self.content_revealed = True
+        self._layout()
+        self._marks = {}
+        self._container = None
 
     # ---- 探针 ----------------------------------------------------------
     def looks_quizish(self, node: FakeNode) -> bool:
@@ -558,6 +646,10 @@ class FakeQuizPage:
         if self.covered:
             return {"target": True, "inside": False, "tag": "div", "cls": "el-overlay-dialog"}
         target = self._marks.get(selector)
+        if target is None and self.present:
+            # 平台选择器（.close-box / svg.icon-close / 容器 class）也要能命中（T21 关闭策略用）
+            matches = self.query_nodes(selector)
+            target = matches[0] if matches else None
         if target is None or not self.present:
             return {"target": False, "inside": False, "tag": None, "cls": ""}
         hit = self.node_at(x, y)
@@ -603,16 +695,31 @@ class FakeQuizPage:
         """真实鼠标点击的派发（记录坐标 + 改 DOM 模型状态）。"""
         self.clicks.append((x, y))
         node = self.node_at(x, y)
-        if node is None or not self.present:
+        if node is None:
+            # 点到节点外面 = 点容器外遮罩（T21 第四级关闭策略）
+            self.clicked_roles.append("mask")
+            self.mask_clicks += 1
+            self.mask_points.append((x, y))
+            if self.present and self.mask_closes:
+                self.present = False
+            return
+        if not self.present:
             self.clicked_roles.append("")
             return
         role, element = self.classify(node)
         self.clicked_roles.append(role)
         if role == "close":
+            source = self.close_source_of(node)
             self.close_clicks += 1
+            self.close_sources.append(source)
             if self.close_error is not None:
                 raise self.close_error
-            if self.close_works:
+            allowed = (
+                self.close_works
+                if self.close_modes is None
+                else source in self.close_modes
+            )
+            if allowed:
                 self.present = False
             return
         if role == "submit":
@@ -629,6 +736,31 @@ class FakeQuizPage:
             if not self.selectable:
                 return
             self.select_option(element)
+
+    @staticmethod
+    def close_source_of(node: FakeNode) -> str:
+        """这次关闭点击落在哪种关闭入口上（close-box / icon / other）。"""
+        chain = (node, *node.ancestors())
+        for current in chain:
+            if current.tag in ("svg", "use"):
+                return "icon"
+            if "close-box" in current.cls:
+                return "close-box"
+        return "other"
+
+    def on_key(self, key: str) -> None:
+        """真实按键的派发（Escape 关闭策略）。"""
+        self.key_presses.append(key)
+        if key == "Escape" and self.present and self.escape_closes:
+            self.present = False
+
+    async def reload(self) -> None:
+        """模拟「重载课程页」（T21 关闭失败兜底）：真机 reload 会整页重建 DOM。"""
+        self.reload_calls += 1
+        if self.reload_clears:
+            self.present = False
+            self._container = None
+            self._marks = {}
 
     # ---- Playwright Page 投影 ------------------------------------------
     def locator(self, selector: str) -> FakeLocator:
@@ -696,6 +828,13 @@ AI_EMPTY_HTML = (
     '<p class="tips"><span>「AI 随堂练习的表现不会影响您的课程成绩」</span></p>'
     '</div></div>'
     '<div class="question-body"></div></div>'
+)
+
+#: 非 AI 练习、结构解析不到选项（容器在、提交在、选项 0）：验证「解析不到 → 转人工」
+UNPARSEABLE_QUIZ_HTML = (
+    '<div class="quiz-panel"><div class="ques"></div>'
+    '<div class="submit-footer"><div class="submit-btn">'
+    '<span class="submits">提交作答</span></div></div></div>'
 )
 
 #: 没有提交按钮的普通弹题（考「没有提交入口」降级）。
@@ -885,15 +1024,24 @@ async def test_ai_practice_closes_instead_of_answering() -> None:
     assert_no_synthetic_clicks(page)
 
 
-async def test_ai_practice_close_failure_falls_back_to_answering() -> None:
-    """关闭失败（点了没反应）→ 退到真实鼠标作答 + 提交，reason 里说明先关后答。"""
+async def test_ai_practice_close_failure_without_reload_falls_back_to_answering() -> None:
+    """关闭全失败且没有重载能力 → 退到真实鼠标作答 + 提交，reason 里说明先关后答。
+
+    T21：关闭策略是四级 × 两轮（.close-box → svg.icon-close → Escape → 遮罩）；
+    真机重载能力由播放层提供，这里单测不给 reload_resume，验证「没有重载能力」时
+    仍保持 T18 的作答兜底（AI 练习作答不影响成绩，比无谓转人工好）。
+    """
     page = FakeQuizPage(AI_PRACTICE_HTML, close_works=False)
     quiz = await quiz_of(page)
 
     result = await answer_quiz(page, quiz, **FAST)
 
     assert result.status is QuizStatus.ANSWERED
-    assert page.close_clicks == 2  # 第一次 + 重试一次（QUIZ_CLOSE_ATTEMPTS）
+    # 四级 × 两轮：只有前两级是「点关闭按钮」，所以关闭点击 = 2 策略 × 2 轮
+    assert page.close_clicks == 2 * QUIZ_CLOSE_ROUNDS
+    assert page.close_sources == ["close-box", "icon"] * QUIZ_CLOSE_ROUNDS
+    assert page.key_presses == ["Escape"] * QUIZ_CLOSE_ROUNDS  # 第三级按键
+    assert page.mask_clicks == QUIZ_CLOSE_ROUNDS  # 第四级点容器外遮罩
     assert page.option_clicks == [0]  # 判断题选「对」
     assert page.submit_clicks == 1
     assert page.present is False
@@ -927,7 +1075,7 @@ async def test_ai_practice_without_close_button_answers_directly() -> None:
     result = await answer_quiz(page, quiz, **FAST)
 
     assert result.status is QuizStatus.ANSWERED
-    assert page.close_clicks == 0
+    assert page.close_clicks == 0  # 没有 .close-box / svg，关闭按钮一次都没点
     assert page.option_clicks == [0]
     assert page.submit_clicks == 1
     assert "没有找到关闭按钮" in result.reason
@@ -998,6 +1146,247 @@ async def test_multi_question_selects_one_per_question_then_submits_once() -> No
     assert page.option_clicks == [0, 2]
     assert page.submit_clicks == 1
     assert_no_synthetic_clicks(page)
+
+# =============================================================================
+# 3b. T21：异步内容就绪 / 四级关闭策略 / 关闭失败重载续播 / 严格容器作用域
+# =============================================================================
+
+
+def test_t21_empty_content_fixture_is_new_machine_evidence() -> None:
+    """10:09 真机 fixture：容器在、.ques 是空的、关闭按钮和提交按钮都在（内容异步加载）。"""
+    assert EMPTY_CONTENT_PATH.is_file()
+    assert 'class="ai-test-question-wrapper"' in AI_EMPTY_CONTENT_HTML
+    assert 'class="ques"></div>' in AI_EMPTY_CONTENT_HTML
+    assert 'class="close-box"' in AI_EMPTY_CONTENT_HTML
+    assert "icon-close" in AI_EMPTY_CONTENT_HTML
+    assert "提交作答" in AI_EMPTY_CONTENT_HTML
+    # 容器里没有任何选项（内容还没加载）
+    assert "class=\"option\"" not in AI_EMPTY_CONTENT_HTML
+    assert "class=\"item\"" not in AI_EMPTY_CONTENT_HTML
+
+
+async def test_parse_is_strictly_scoped_inside_container() -> None:
+    """容器内 0 选项、容器外 4 个 → 仍判无选项（解析/计数严格限定容器内部）。"""
+    page = FakeQuizPage(AI_PAGE_WITH_OUTSIDE_OPTIONS)
+    quiz = await detect_quiz(page)
+    assert quiz is not None
+    assert quiz.is_ai_practice is True
+    # 容器内没有题也没有选项：整页那 4 个 .options .option 全在容器外面
+    assert quiz.questions == ()
+    assert quiz.options == ()
+    # 容器内计数 = 0（不是整页的 4）
+    assert await container_content_counts(page, quiz) == (0, 0)
+    # 链式 locator 的作用域就是容器内部（T21 的解析口径）
+    assert await page.locator(".ai-test-question-wrapper").locator(".options .option").count() == 0
+    assert await page.locator(".options .option").count() == 4  # 整页确实是 4 个
+    hits, _ = await quiz_module.count_quiz_selector_hits(page, (".options .option",))
+    assert hits[".options .option"] == 4
+
+
+async def test_detect_waits_for_async_content_then_parses() -> None:
+    """未就绪 → 等待（虚拟时钟）→ 就绪后重新解析出 1 题 2 选项。"""
+    clock = FakeClock()
+    page = FakeQuizPage(
+        AI_EMPTY_CONTENT_HTML,
+        ready_html=AI_PRACTICE_HTML,
+        content_ready_after=4,  # 第 4 次容器内计数查询后才把内容渲染出来
+    )
+    quiz = await detect_quiz(
+        page,
+        wait_ready=True,
+        ready_wait_s=QUIZ_READY_WAIT_S,
+        poll_s=0.5,
+        clock=clock.now,
+        sleep=clock.sleep,
+    )
+
+    assert quiz is not None
+    assert quiz.content_ready is True
+    assert quiz.container_item_count == 1
+    assert quiz.container_option_count == 2
+    assert quiz.kind is QuizKind.JUDGE
+    assert len(quiz.questions) == 1 and len(quiz.options) == 2
+    assert clock.now() > 0.0  # 真的等过（不是抢跑）
+    assert page.content_polls >= page.content_ready_after
+
+
+async def test_detect_reports_content_not_ready_but_close_still_works() -> None:
+    """内容一直不就绪也允许继续：content_ready=False，但关闭不需要内容（点 .close-box）。"""
+    clock = FakeClock()
+    page = FakeQuizPage(AI_EMPTY_CONTENT_HTML)
+    quiz = await detect_quiz(
+        page,
+        wait_ready=True,
+        ready_wait_s=0.2,
+        poll_s=0.05,
+        clock=clock.now,
+        sleep=clock.sleep,
+    )
+    assert quiz is not None
+    assert quiz.content_ready is False
+    assert quiz.container_item_count == 0 and quiz.container_option_count == 0
+    assert quiz.options == ()
+    assert clock.now() >= 0.2  # 等满上限才放弃
+
+    result = await answer_quiz(page, quiz, **FAST)
+    assert result.status is QuizStatus.DISMISSED
+    assert page.close_sources == ["close-box"]
+    assert_no_synthetic_clicks(page)
+
+
+async def test_close_strategy_close_box_center() -> None:
+    """策略 a：点 .close-box 的几何中心（真实鼠标坐标 + 命中测试）。"""
+    page = FakeQuizPage(AI_PRACTICE_HTML)
+    quiz = await quiz_of(page)
+    box = page.query_nodes(".close-box")[0].rect
+
+    result = await answer_quiz(page, quiz, **FAST)
+
+    assert result.status is QuizStatus.DISMISSED
+    assert page.close_sources == ["close-box"]
+    click_x, click_y = page.clicks[0]
+    assert box[0] <= click_x <= box[0] + box[2]
+    assert box[1] <= click_y <= box[1] + box[3]
+    assert_no_synthetic_clicks(page)
+
+
+async def test_close_strategy_icon_when_close_box_ignored() -> None:
+    """策略 b：.close-box 点了没反应 → 点 svg.icon-close 中心。"""
+    page = FakeQuizPage(AI_PRACTICE_HTML, close_modes=frozenset({"icon"}))
+    quiz = await quiz_of(page)
+
+    result = await answer_quiz(page, quiz, **FAST)
+
+    assert result.status is QuizStatus.DISMISSED
+    assert page.close_sources == ["close-box", "icon"]
+    assert page.key_presses == []  # 没用到 Escape（第二级就成功了）
+    assert_no_synthetic_clicks(page)
+
+
+async def test_close_strategy_escape_when_clicks_ignored() -> None:
+    """策略 c：两级点击都无效 → 按 Escape（真实按键）。"""
+    page = FakeQuizPage(
+        AI_PRACTICE_HTML, close_modes=frozenset(), escape_closes=True
+    )
+    quiz = await quiz_of(page)
+
+    result = await answer_quiz(page, quiz, **FAST)
+
+    assert result.status is QuizStatus.DISMISSED
+    assert page.close_sources == ["close-box", "icon"]
+    assert page.key_presses == ["Escape"]
+    assert page.mask_clicks == 0  # 没走到第四级
+    assert_no_synthetic_clicks(page)
+
+
+async def test_close_strategy_mask_when_all_else_ignored() -> None:
+    """策略 d：点击无效且 Escape 无效 → 点容器外遮罩（视口边缘、避开容器矩形）。"""
+    page = FakeQuizPage(
+        AI_PRACTICE_HTML, close_modes=frozenset(), mask_closes=True
+    )
+    quiz = await quiz_of(page)
+    container = quiz.container_rect
+    assert container is not None
+
+    result = await answer_quiz(page, quiz, **FAST)
+
+    assert result.status is QuizStatus.DISMISSED
+    assert page.close_sources == ["close-box", "icon"]
+    assert page.key_presses == ["Escape"]
+    assert page.mask_clicks == 1
+    point = page.mask_points[0]
+    x, y, width, height = container
+    assert not (x <= point[0] <= x + width and y <= point[1] <= y + height)
+    assert_no_synthetic_clicks(page)
+
+
+async def test_close_all_failed_reloads_and_reactivates() -> None:
+    """四级 × 两轮全失败 + AI 练习 → 重载课程页 + 重新激活续播（每课时一次）。"""
+    page = FakeQuizPage(AI_PRACTICE_HTML, close_modes=frozenset())
+    quiz = await quiz_of(page)
+    calls: list[str] = []
+
+    async def reload_resume() -> bool:
+        calls.append("reload")
+        await page.reload()
+        calls.append("activate")
+        return True
+
+    result = await answer_quiz(page, quiz, reload_resume=reload_resume, **FAST)
+
+    assert result.status is QuizStatus.RELOAD_RESUMED
+    assert result.ok is True and result.reloaded is True
+    assert calls == ["reload", "activate"]
+    assert page.reload_calls == 1
+    # 关闭是四级 × 两轮，才轮到重载
+    assert page.close_sources == ["close-box", "icon"] * QUIZ_CLOSE_ROUNDS
+    assert page.key_presses == ["Escape"] * QUIZ_CLOSE_ROUNDS
+    assert page.mask_clicks == QUIZ_CLOSE_ROUNDS
+    # 重载成功后不再盲目作答/提交
+    assert page.option_clicks == [] and page.submit_clicks == 0
+    assert "重载" in result.reason
+    assert_no_synthetic_clicks(page)
+
+
+async def test_close_all_failed_reload_still_present_goes_human() -> None:
+    """重载后弹层仍在 → 转人工（不再盲目作答，也不再重载第二次）。"""
+    page = FakeQuizPage(
+        AI_PRACTICE_HTML, close_modes=frozenset(), reload_clears=False
+    )
+    quiz = await quiz_of(page)
+    reloads: list[int] = []
+
+    async def reload_resume() -> bool:
+        reloads.append(1)
+        await page.reload()
+        return True
+
+    result = await answer_quiz(page, quiz, reload_resume=reload_resume, **FAST)
+
+    assert result.status is QuizStatus.NEED_HUMAN
+    assert result.needs_human is True
+    assert len(reloads) == 1 and page.reload_calls == 1
+    assert "重载" in result.reason and "转人工" in result.reason
+    assert page.option_clicks == [] and page.submit_clicks == 0
+
+
+async def test_reload_failure_falls_back_to_answering() -> None:
+    """重载能力返回 False（页面不支持 / 激活没成功）→ 保持 T18 的作答兜底。"""
+    page = FakeQuizPage(AI_PRACTICE_HTML, close_modes=frozenset())
+    quiz = await quiz_of(page)
+
+    async def reload_resume() -> bool:
+        return False
+
+    result = await answer_quiz(page, quiz, reload_resume=reload_resume, **FAST)
+
+    assert result.status is QuizStatus.ANSWERED
+    assert page.option_clicks == [0]
+    assert_no_synthetic_clicks(page)
+
+
+async def test_capture_quiz_records_content_not_ready(tmp_path) -> None:
+    """dump 的 meta 要能一眼看出「内容没就绪」：content_ready=false + 容器内 0/0。"""
+    page = FakeQuizPage(AI_EMPTY_CONTENT_HTML)
+    dump = await capture_quiz(page, tmp_path / "quiz-empty")
+
+    meta = json.loads(dump.meta_path.read_text(encoding="utf-8"))
+    assert meta["schema"] == "lumina.quiz/2"
+    assert meta["is_ai_practice"] is True
+    assert meta["content_ready"] is False
+    assert meta["container_counts"] == {"items": 0, "options": 0}
+    assert any("异步" in warning for warning in meta["warnings"])
+    assert meta["options"] == []
+
+
+def test_t21_strategy_and_timeout_constants_are_finite() -> None:
+    """关闭策略顺序与上限是生产默认值（不是 0 / 不是 None，顺序固定）。"""
+    assert QUIZ_CLOSE_STRATEGIES == ("close-box", "close-icon", "escape", "mask")
+    assert QUIZ_CLOSE_STEP_TIMEOUT_S == 2.0
+    assert QUIZ_CLOSE_ROUNDS == 2
+    assert QUIZ_READY_SELECTORS == (".ques .item", ".options .option")
+    assert QUIZ_READY_WAIT_S == 8.0
+    assert PlaybackConfig().quiz_ready_wait_s == 8.0
 
 # =============================================================================
 # 4. 点击失败路径：命中被遮挡 / 点完没选中 / 没有提交入口 / 弹层不消失
@@ -1145,8 +1534,12 @@ async def test_capture_quiz_writes_expected_files(tmp_path) -> None:
     assert dump.meta_path.is_file()
 
     meta = json.loads(dump.meta_path.read_text(encoding="utf-8"))
-    assert meta["schema"] == "lumina.quiz/1"
+    assert meta["schema"] == "lumina.quiz/2"
     assert meta["note"] == "T18 真机 fixture"
+    # T21：内容就绪 + 容器内计数（严格限定容器，不是整页命中数）
+    assert meta["content_ready"] is True
+    assert meta["container_counts"] == {"items": 1, "options": 2}
+    assert meta["ready_wait_s"] == QUIZ_READY_WAIT_S
     assert meta["kind"] == "judge"
     assert meta["is_ai_practice"] is True
     assert meta["ai_title"] == "AI随堂练习"
@@ -1405,11 +1798,13 @@ class QuizAdapter:
     def __init__(self, page: QuizVideoPage) -> None:
         self.page = page
         self.overlay_calls = 0
+        self.activate_calls = 0
 
     async def catalog(self, page: Any) -> Any:
         raise NotImplementedError("播放接线单测不需要目录采集")
 
     async def activate(self, page: Any, lesson: Any) -> None:
+        self.activate_calls += 1
         return None
 
     async def is_active(self, page: Any, lesson: Any) -> bool:
@@ -1444,6 +1839,7 @@ def make_config(clock: FakeClock, **overrides: Any) -> PlaybackConfig:
         "overlay_wait_s": 0.3,
         "activation_timeout_s": 0.2,
         "video_ready_timeout_s": 0.1,
+        "quiz_ready_wait_s": 0.1,  # T21：虚拟时钟下别真等 8s
         "clock": clock.now,
         "sleep": clock.sleep,
     }
@@ -1504,11 +1900,11 @@ async def test_lesson_runner_closes_ai_practice_then_keeps_playing(tmp_path) -> 
 
 
 async def test_lesson_runner_hands_unparseable_quiz_to_human(tmp_path) -> None:
-    """解析不到选项：发 human.required + 窗口前置，超时 → INTERRUPTED_OVERLAY（有界）。"""
+    """解析不到选项（非 AI 练习）：发 human.required + 窗口前置，超时 → INTERRUPTED_OVERLAY。"""
     clock = FakeClock()
     video = FakeVideo(duration=10.0)
     clock.on_tick(video.tick)
-    page = QuizVideoPage(video, html_text=AI_EMPTY_HTML)
+    page = QuizVideoPage(video, html_text=UNPARSEABLE_QUIZ_HTML)
     adapter = QuizAdapter(page)
     sink = MemorySink()
     config = make_config(clock, quiz_dump_root=tmp_path)
@@ -1528,6 +1924,53 @@ async def test_lesson_runner_hands_unparseable_quiz_to_human(tmp_path) -> None:
     assert page.option_clicks == []
     assert list(tmp_path.glob("quiz-*"))  # 仍然 dump 了一份（定选择器要它）
 
+
+async def test_lesson_runner_reloads_and_reactivates_on_close_failure(tmp_path) -> None:
+    """T21：AI 练习关闭全失败 → 重载课程页 + 重新激活当前课时 → 继续播到 100%。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+    page = QuizVideoPage(
+        video, html_text=AI_PRACTICE_HTML, close_modes=frozenset()
+    )
+    adapter = QuizAdapter(page)
+    sink = MemorySink()
+    config = make_config(clock, quiz_dump_root=tmp_path)
+
+    outcome = await learn_lesson(page, adapter, LESSON, config, sink)
+
+    assert outcome.status is LessonStatus.COMPLETED
+    assert page.reload_calls == 1  # 每课时最多重载一次
+    assert adapter.activate_calls >= 2  # 首次激活 + 重载后重新激活
+    assert page.option_clicks == [] and page.submit_clicks == 0  # 关闭失败不盲目作答
+    assert "human.required" not in sink.kinds()  # 不再白等 300s 人工
+    reload_events = [
+        event
+        for event in sink.events
+        if isinstance(event, OverlayDetected) and event.action == "quiz_reload_resume"
+    ]
+    assert len(reload_events) == 1
+    assert "重载" in (reload_events[0].detail or "")
+    assert_no_synthetic_clicks(page)
+
+
+async def test_lesson_runner_reloads_at_most_once_then_human(tmp_path) -> None:
+    """重载后弹层仍在 → 转人工；本课不会重载第二次（防死循环）。"""
+    clock = FakeClock()
+    video = FakeVideo(duration=10.0)
+    clock.on_tick(video.tick)
+    page = QuizVideoPage(
+        video, html_text=AI_PRACTICE_HTML, close_modes=frozenset(), reload_clears=False
+    )
+    adapter = QuizAdapter(page)
+    sink = MemorySink()
+    config = make_config(clock, quiz_dump_root=tmp_path)
+
+    outcome = await learn_lesson(page, adapter, LESSON, config, sink)
+
+    assert outcome.status is LessonStatus.INTERRUPTED_OVERLAY
+    assert page.reload_calls == 1  # 只重载一次
+    assert "human.required" in sink.kinds()
 
 async def test_lesson_runner_can_disable_quiz_auto_answer(tmp_path) -> None:
     """quiz_auto_answer=False：一点不点，直接走原有人工等待（回归保护）。"""
@@ -1587,6 +2030,24 @@ async def test_quiz_scenarios_wall_clock_under_two_seconds() -> None:
     happy = FakeQuizPage(SINGLE_CHOICE_HTML)
     statuses.append((await answer_quiz(happy, await quiz_of(happy), **FAST)).status)
 
+    # T21 最坏情况：四级 × 两轮关闭全失败 + 重载续播
+    reload_page = FakeQuizPage(AI_PRACTICE_HTML, close_modes=frozenset())
+
+    async def _reload_resume() -> bool:
+        await reload_page.reload()
+        return True
+
+    statuses.append(
+        (
+            await answer_quiz(
+                reload_page,
+                await quiz_of(reload_page),
+                reload_resume=_reload_resume,
+                **FAST,
+            )
+        ).status
+    )
+
     elapsed = time.perf_counter() - started
     assert statuses == [
         QuizStatus.DISMISSED,
@@ -1594,6 +2055,7 @@ async def test_quiz_scenarios_wall_clock_under_two_seconds() -> None:
         QuizStatus.CLICK_FAILED,
         QuizStatus.NOT_DISMISSED,
         QuizStatus.ANSWERED,
+        QuizStatus.RELOAD_RESUMED,
     ]
     assert elapsed < 2.0
     # 生产默认值必须是「有上限的有限值」（不是 None / 不是 0）

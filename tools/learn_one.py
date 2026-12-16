@@ -109,7 +109,9 @@ EXIT_LEARN_FAILED: Final = 5
 #: 人工登录等待上限（秒），与 core.auth.DEFAULT_LOGIN_TIMEOUT_S 对齐。
 DEFAULT_LOGIN_TIMEOUT_S: Final = 300.0
 #: 默认倍速（需求 C1：≤1.8；再大会被 PlaybackConfig 夹回去）。
-DEFAULT_RATE: Final = 1.8
+#: 2026-12-16 真机结论：平台进度按**墙钟**计，1.8 下 lag 很快到 20% 触发降速、回退次数更多，
+#: 总墙钟并不会比 1.5 快；默认改 1.5（`--rate` 可覆盖，自适应对齐仍会按 lag 降到 1.0）。
+DEFAULT_RATE: Final = 1.5
 #: dry-run 轮询 is_active 的上限（秒）。
 DRY_RUN_WAIT_S: Final = 15.0
 #: dry-run 轮询间隔（秒）。
@@ -303,7 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--rate",
         type=float,
         default=DEFAULT_RATE,
-        help="倍速（默认 1.8；交给 PlaybackConfig 夹进 0.5~1.8）",
+        help="倍速（默认 1.5；交给 PlaybackConfig 夹进 0.5~1.8；平台按墙钟计时，调高不会更省时间）",
     )
     parser.add_argument("--no-mute", action="store_true", help="不静音（默认静音播放）")
     parser.add_argument(
