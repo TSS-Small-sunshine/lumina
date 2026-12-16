@@ -105,7 +105,9 @@ EXIT_CONSECUTIVE_FAILURES: Final = 5
 #: 人工登录等待上限（秒），与 core.auth.DEFAULT_LOGIN_TIMEOUT_S 对齐。
 DEFAULT_LOGIN_TIMEOUT_S: Final = 300.0
 #: 默认倍速（需求 C1：≤1.8；再大会被 PlaybackConfig 夹回去）。
-DEFAULT_RATE: Final = 1.8
+#: 默认倍速：与 ``tools/learn_one.py`` 的 DEFAULT_RATE 保持一致（2026-12-16 起 1.5）。
+#: 平台进度按墙钟计，1.8 不会更省时间，反而更容易把回退预算打爆。
+DEFAULT_RATE: Final = 1.5
 #: 默认输出根目录（相对仓库根；``_诊断/`` 属于项目容器层，不进仓库）。
 DEFAULT_OUT_ROOT: Final = _REPO_ROOT / '_诊断'
 #: 事件文件名（与 UI / 诊断包同一份 JSONL 契约）。
