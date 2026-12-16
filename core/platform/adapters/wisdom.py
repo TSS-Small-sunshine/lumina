@@ -34,11 +34,18 @@ M1 范围：只做目录采集 + 定位/激活 + 进度读取；不做播放控�
 所有等待都有上限（需求 D3），超时/被阻断都抛异常不静默吞掉（base.CourseAdapter 约定）。
 
 选择器来源：每条常量后面的注释写明 fixture 行号与字符偏移（行内片段可 grep 校验）。
+
+T17 补充（课中弹题，2026-12-16）：spec 里唯一的弹题选择器 QUIZ_TOPIC_TITLE_SELECTOR
+（overlays.yaml QUESTION_STUDYWISDOM 的 .topic-title）在真机 0 命中，本适配器不再只靠它：
+WisdomAdapter.overlays 在「已知选择器都没命中 QUIZ」时，改用
+core.playback.quiz.detect_quiz 的多候选探针兜底（候选表集中在 quiz 模块，
+全部标注「待真机验证」）。真正的作答/采集由 core.playback.lesson_runner 接线。
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -57,6 +64,7 @@ from core.platform.base import (
     PlatformProgress,
     ProgressSource,
 )
+from core.playback.quiz import QUIZ_TOPIC_TITLE_SELECTOR, QuizInfo, detect_quiz
 
 __all__ = [
     "ACTIVATE_POLL_MS",
@@ -113,6 +121,8 @@ __all__ = [
     "resolve_platform_progress",
     "split_class_tokens",
 ]
+
+LOGGER = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # 选择器常量（wisdom 实测版）
@@ -631,9 +641,11 @@ class CatalogPage(PageLike, Protocol):
 #: 用 ``count>0`` 会每门课都误报「有弹窗」（spec 里 LEGACY_STUDYTIME_POPUP 的同类坑）。
 _OVERLAY_RULES: Final = (
     (
-        ".topic-title",
+        # spec 的弹题选择器（真机 0 命中，2026-12-16）；命中不了时由 overlays() 里的
+        # detect_quiz 多候选探针兜底，所以这里保留它只当「快路径 + 老结构回滚」用。
+        QUIZ_TOPIC_TITLE_SELECTOR,
         OverlayKind.QUIZ,
-        "新版课中弹题（overlays.yaml QUESTION_STUDYWISDOM）",
+        "新版课中弹题（overlays.yaml QUESTION_STUDYWISDOM，真机 0 命中待复核）",
         True,
     ),
     (
@@ -1110,6 +1122,27 @@ class WisdomAdapter(BaseCourseAdapter):
             source=ProgressSource.DOM,
         )
 
+    async def _quiz_overlay(self, page: CatalogPage) -> Overlay | None:
+        """用 quiz 探针补一条弹题干扰层（spec 的 .topic-title 真机 0 命中时的兜底）。
+
+        探针（:func:`core.playback.quiz.detect_quiz`）是只读 + 打标记，不点不提交，
+        可以安全地在每个轮询周期调用；页面不支持 / 探测失败时返回 None（按「没弹题」继续，
+        由播放层的停滞与干扰上限兜底，绝不在这里抛异常）。
+        """
+        try:
+            info: QuizInfo | None = await detect_quiz(page)  # type: ignore[arg-type]
+        except Exception as err:  # noqa: BLE001 - 弹题探测失败不能挡住目录/激活链路
+            LOGGER.debug("quiz 探针失败（按无弹题继续）：%s", err)
+            return None
+        if info is None:
+            return None
+        matched = info.matched_selector or info.container_selector
+        detail = (
+            f"课中弹题（{info.evidence or 'unknown'} 命中 {matched}；"
+            f"题型 {info.kind.value}，选项 {len(info.options)} 个）"
+        )
+        return Overlay(kind=OverlayKind.QUIZ, handle=matched, detail=detail, blocking=True)
+
     async def overlays(self, page: CatalogPage) -> tuple[Overlay, ...]:
         """按**可见性 + 视口内**枚举已知干扰层（常驻隐藏 / 离屏预加载的不算）。
 
@@ -1134,4 +1167,10 @@ class WisdomAdapter(BaseCourseAdapter):
                     Overlay(kind=kind, handle=selector, detail=detail, blocking=blocking)
                 )
                 break
+        # spec 的 .topic-title 真机 0 命中（2026-12-16）：已知选择器都没抓到 QUIZ 时，
+        # 用 quiz 模块的多候选探针再兜一次；已知规则已经抓到就不重复报（避免同一弹题两条）。
+        if not any(overlay.kind is OverlayKind.QUIZ for overlay in found):
+            quiz_overlay = await self._quiz_overlay(page)
+            if quiz_overlay is not None:
+                found.append(quiz_overlay)
         return tuple(found)

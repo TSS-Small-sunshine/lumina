@@ -17,13 +17,17 @@ from core.playback.video_control import (
     JS_PLAY,
     JS_READ_STATE,
     JS_SEEK,
+    RATE_TOLERANCE,
+    RateApplyResult,
     VideoState,
     apply_playback_settings,
     clamp_rate,
     play_video,
+    rates_match,
     read_video_state,
     seek_target_for_progress,
     seek_to,
+    set_rate,
     video_state_from_raw,
 )
 
@@ -136,3 +140,96 @@ async def test_io_layer_reports_missing_video_element() -> None:
     assert await apply_playback_settings(page) is False
     assert await play_video(page) is False
     assert await seek_to(page, 1.0) is False
+
+
+# =============================================================================
+# 读回真实状态 + set_rate 的读回确认（T16：真机反馈「1.8 这个倍速档有问题」）
+# =============================================================================
+
+
+class _MutablePage:
+    """假 page：``APPLY_SETTINGS`` 真的写回状态，用来验证「下发后读回确认」。
+
+    ``accept_rate=False`` 模拟平台拒绝该倍速档（把 rate 夹回 1.0）——这正是
+    「1.8 看起来设置了、实际没生效」的真机形态。
+    """
+
+    def __init__(self, state: dict[str, object], *, accept_rate: bool = True) -> None:
+        self.state = dict(state)
+        self.accept_rate = accept_rate
+        self.applied: list[list[Any]] = []
+
+    async def evaluate(self, expression: str, arg: Any = None) -> Any:
+        if expression is JS_READ_STATE:
+            return dict(self.state)
+        if expression is JS_APPLY_SETTINGS:
+            muted, rate = arg
+            self.applied.append([muted, rate])
+            self.state['muted'] = bool(muted)
+            self.state['playbackRate'] = float(rate) if self.accept_rate else 1.0
+            return True
+        if expression is JS_PLAY:
+            return True
+        raise AssertionError(f"未知 JS 脚本：{expression[:60]}")
+
+
+def test_video_state_exposes_video_width_and_playing_flags() -> None:
+    """``videoWidth`` 用来判断「是不是真的在播」：暂停/没画面都不算。"""
+    playing = video_state_from_raw(
+        {"currentTime": 3.0, "duration": 10.0, "paused": False, "videoWidth": 1280}
+    )
+    assert playing is not None
+    assert (playing.is_playing, playing.is_really_playing) == (True, True)
+    no_picture = video_state_from_raw(
+        {"currentTime": 3.0, "duration": 10.0, "paused": False, "videoWidth": 0}
+    )
+    assert no_picture is not None
+    assert no_picture.is_playing is True and no_picture.is_really_playing is False
+    paused = video_state_from_raw(
+        {"currentTime": 3.0, "duration": 10.0, "paused": True, "videoWidth": 1280}
+    )
+    assert paused is not None
+    assert (paused.is_playing, paused.is_really_playing) == (False, False)
+
+
+def test_rates_match_uses_documented_tolerance() -> None:
+    """容差 ±0.05：1.76 视为已生效，1.70 视为被平台改过；读不到一律不算生效。"""
+    assert RATE_TOLERANCE == pytest.approx(0.05)
+    assert rates_match(1.8, 1.8) is True
+    assert rates_match(1.76, 1.8) is True
+    assert rates_match(1.74, 1.8) is False
+    assert rates_match(1.0, 1.8) is False
+    assert rates_match(None, 1.8) is False
+    assert rates_match(float('nan'), 1.8) is False
+
+
+async def test_set_rate_confirms_readback_and_keeps_current_mute() -> None:
+    """``set_rate`` 下发后读回确认：muted 保持原值，读回 1.8 → applied=True。"""
+    page = _MutablePage(
+        {"currentTime": 3.0, "duration": 10.0, "paused": False, "muted": True, "playbackRate": 1.0}
+    )
+    result = await set_rate(page, 1.8)
+    assert isinstance(result, RateApplyResult)
+    assert (result.requested, result.observed, result.found) == (pytest.approx(1.8), pytest.approx(1.8), True)
+    assert result.applied is True
+    # 只改倍速时用「当前 muted」重下发，不覆盖静音状态
+    assert page.applied == [[True, pytest.approx(1.8)]]
+
+
+async def test_set_rate_reports_when_platform_resets_the_rate() -> None:
+    """平台把 1.8 夹回 1.0：``applied=False``，日志/诊断据此发现「1.8 没生效」。"""
+    page = _MutablePage(
+        {"duration": 10.0, "paused": False, "playbackRate": 1.0},
+        accept_rate=False,
+    )
+    result = await set_rate(page, 9.0)  # 超界先夹到 1.8 再下发
+    assert result.requested == pytest.approx(DEFAULT_MAX_RATE)
+    assert result.observed == pytest.approx(1.0)
+    assert result.found is True
+    assert result.applied is False
+
+
+async def test_set_rate_reports_missing_video_element() -> None:
+    page = _RecordingPage(None)
+    result = await set_rate(page, 1.8)
+    assert (result.found, result.observed, result.applied) == (False, None, False)

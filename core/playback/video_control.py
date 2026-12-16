@@ -13,6 +13,11 @@
 ``.el-progress[role=progressbar][aria-valuenow]``（0~100）——两者不是一回事，
 所以本模块只读 ``<video>``，平台进度由适配器负责。
 
+倍速存在「下发 ≠ 生效」的真机问题（2026-12-16 反馈：``--rate 1.8`` 可能被平台重置或
+夹回自己的档位）：:class:`VideoState` 因此把 ``playbackRate`` 与 ``videoWidth`` 一起读回，
+:func:`set_rate` 下发后**再读一次**确认（容差 :data:`RATE_TOLERANCE` = ±0.05）——
+**读回值才是判定依据**，下发成功只代表脚本跑过去了。
+
 JS 片段一律用模块常量暴露：假 page 按常量分发，测试因此能证明「跑的是同一段脚本」，
 而不是另写一套假实现。
 """
@@ -30,14 +35,18 @@ __all__ = [
     "JS_PLAY",
     "JS_READ_STATE",
     "JS_SEEK",
+    "RATE_TOLERANCE",
+    "RateApplyResult",
     "VideoPage",
     "VideoState",
     "apply_playback_settings",
     "clamp_rate",
     "play_video",
+    "rates_match",
     "read_video_state",
     "seek_target_for_progress",
     "seek_to",
+    "set_rate",
     "video_state_from_raw",
 ]
 
@@ -47,6 +56,10 @@ DEFAULT_MAX_RATE: Final = 1.8
 
 #: 倍速读到非法值时的兜底：正常速度（**不要**放大，慢放比快放安全）。
 DEFAULT_RATE: Final = 1.0
+
+#: 倍速「读回确认」的容差（需求 C1 的验证口径）：读回值与目标差 ≤ 该值才算真的生效。
+#: 平台/播放器会把倍速夹到自己的档位（video.js 常见 0.25 步进），所以不能要求完全相等。
+RATE_TOLERANCE: Final = 0.05
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +79,7 @@ JS_READ_STATE: Final = """
     muted: Boolean(v.muted),
     playbackRate: Number.isFinite(v.playbackRate) ? v.playbackRate : null,
     readyState: Number.isFinite(v.readyState) ? v.readyState : 0,
+    videoWidth: Number.isFinite(v.videoWidth) ? v.videoWidth : 0,
   };
 }
 """
@@ -129,8 +143,9 @@ class VideoState:
         paused: 是否暂停。
         ended: 是否已播放到末尾。
         muted: 是否静音（读不到时为 ``False``，不影响判定）。
-        playback_rate: 实际生效倍速；读不到为 ``None``。
+        playback_rate: 实际生效倍速（**读回值**，不是下发目标）；读不到为 ``None``。
         ready_state: ``HTMLMediaElement.readyState``（0~4）。
+        video_width: ``videoWidth``（像素）；``0`` = 还没出画面（判断是否真的在播）。
     """
 
     current_time: float = 0.0
@@ -140,11 +155,22 @@ class VideoState:
     muted: bool = False
     playback_rate: float | None = None
     ready_state: int = 0
+    video_width: int = 0
 
     @property
     def is_ready(self) -> bool:
         """``duration`` 有效 = 元数据到手（上游 F3「30s 拿不到 duration」的反面）。"""
         return self.duration > 0.0 and math.isfinite(self.duration)
+
+    @property
+    def is_playing(self) -> bool:
+        """是否处于「在播」状态（未暂停、未播完）——不依赖 ``currentTime`` 是否在动。"""
+        return not self.paused and not self.ended
+
+    @property
+    def is_really_playing(self) -> bool:
+        """是否真的在出画面：在播 **且** ``videoWidth`` > 0（排除「没挂到视频源」）。"""
+        return self.is_playing and self.video_width > 0
 
     @property
     def position_ratio(self) -> float | None:
@@ -167,6 +193,28 @@ class VideoState:
         if self.current_time < self.duration - max(0.0, tolerance_s):
             return False
         return self.paused
+
+
+@dataclass(frozen=True, slots=True)
+class RateApplyResult:
+    """一次 :func:`set_rate` 的结果（读回确认后的数据，日志里能带上「实际生效值」）。
+
+    Attributes:
+        requested: 夹紧之后真正下发的目标倍速。
+        observed: 下发后读回的倍速；页面没有 ``<video>`` 或读不到时为 ``None``。
+        found: 页面上是否找到了 ``<video>``。
+        tolerance: 判定「已生效」的容差（默认 :data:`RATE_TOLERANCE`）。
+    """
+
+    requested: float
+    observed: float | None = None
+    found: bool = False
+    tolerance: float = RATE_TOLERANCE
+
+    @property
+    def applied(self) -> bool:
+        """读回值是否在容差内：``False`` = 平台没接受该倍速（被重置 / 被夹档 / 被限制）。"""
+        return self.found and rates_match(self.observed, self.requested, tolerance=self.tolerance)
 
 
 def _as_float(raw: object, default: float = 0.0) -> float:
@@ -198,6 +246,7 @@ def video_state_from_raw(raw: object) -> VideoState | None:
         muted=_as_bool(raw.get("muted")),
         playback_rate=rate if rate >= 0.0 else None,
         ready_state=int(_as_float(raw.get("readyState"))),
+        video_width=int(_as_float(raw.get("videoWidth"))),
     )
 
 
@@ -205,6 +254,21 @@ def clamp_rate(rate: object, *, minimum: float = DEFAULT_MIN_RATE, maximum: floa
     """把倍速夹进 ``[0.5, 1.8]``（需求 C1）；非法值退回 1.0。"""
     value = _as_float(rate, default=DEFAULT_RATE)
     return min(max(value, minimum), maximum)
+
+
+def rates_match(
+    observed: float | None,
+    target: float,
+    *,
+    tolerance: float = RATE_TOLERANCE,
+) -> bool:
+    """读回倍速是否可视为「已生效」：``|observed - target| <= tolerance``。
+
+    读不到（``None``）/ NaN 一律 ``False``：无法证明生效就当没生效，由调用方决定是否重下发。
+    """
+    if observed is None or not math.isfinite(observed):
+        return False
+    return abs(observed - target) <= max(0.0, tolerance)
 
 
 def seek_target_for_progress(percent: float, duration: float, margin_s: float = 0.0) -> float:
@@ -248,3 +312,33 @@ async def play_video(page: VideoPage) -> bool:
 async def seek_to(page: VideoPage, seconds: float) -> bool:
     """跳到 ``seconds``（非负）；返回是否找到了 ``<video>``。"""
     return await page.evaluate(JS_SEEK, [max(0.0, _as_float(seconds))]) is True
+
+
+async def set_rate(
+    page: VideoPage,
+    rate: float,
+    *,
+    tolerance: float = RATE_TOLERANCE,
+) -> RateApplyResult:
+    """只改倍速，并**读回确认**（容差 ±``tolerance``，需求 C1）。
+
+    真机反馈「1.8 这个倍速档有问题」的可能形态都在这里暴露：平台把 rate 重置回 1.0、
+    把 1.8 夹到自己的档位、或者设置了但被下一个 ``loadedmetadata`` 覆盖——
+    调用方只能靠 :attr:`RateApplyResult.observed` / :attr:`RateApplyResult.applied` 判断。
+
+    实现上用 ``JS_READ_STATE`` + ``JS_APPLY_SETTINGS``（后者同时设置 muted，所以用**当前**
+    muted 重下发），不新增页面脚本：所有假 page 只需认识这两个已有常量即可测试。
+    """
+    target = clamp_rate(rate)
+    state = await read_video_state(page)
+    if state is None:
+        return RateApplyResult(requested=target, observed=None, found=False, tolerance=tolerance)
+    await apply_playback_settings(page, muted=state.muted, rate=target)
+    after = await read_video_state(page)
+    observed = after.playback_rate if after is not None else None
+    return RateApplyResult(
+        requested=target,
+        observed=observed,
+        found=True,
+        tolerance=tolerance,
+    )

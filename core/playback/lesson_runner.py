@@ -30,6 +30,35 @@
 事件契约：只发 :mod:`core.events` 里**已有**的事件（lesson.start / lesson.retry / lesson.done /
 lesson.failed / overlay.detected / human.required），不新增 kind、不改字段。
 
+## 倍速自愈 / 诊断 / 人工等待（T16，真机反馈 2026-12-16）
+
+真机反馈三连之一：``--rate 1.8`` 报「1.8 这个倍速档有问题」——而旧实现只在进课时
+``apply_playback_settings`` 下发一次、**之后不再校验**，所以「下发成功」被当成了
+「真的按 1.8 在播」。另一条：课中弹题人工答完后没有自检播放状态，视频还暂停着，
+最后被判停滞。本模块的修法（全部有节流、有上限）：
+
+* **读回真实状态**：每 poll 都拿 ``playbackRate / paused / currentTime / duration``
+  （见 :mod:`core.playback.video_control`）；倍速读回值与目标差 > :data:`RATE_TOLERANCE`
+  （0.05）→ 视为「被平台重置」，重新下发；非预期 ``paused=True`` → 重新 play +
+  恢复静音/倍速。动作按 ``rate_check_interval_s``（默认 2s）节流，暂停恢复次数复用
+  ``recover_attempts``，日志里带「目标 vs 读回」。
+* **诊断行**：默认每 ``diagnostic_interval_s``（5s）一条，格式固定为
+  ``rate=1.80 paused=False t=123.4/1188.0 platform=68.0%``——下次真机跑就能一眼看出
+  1.8 到底有没有生效（这是本任务唯一能闭环「1.8 不生效」的证据）。
+* **人工等待与停滞解耦**：``should_stop`` 未置位时检测到 overlay（弹题/验证）→ 记
+  「人工等待开始」并暂停停滞计时；overlay 消失后**重新 play + 恢复静音/倍速**并读回
+  确认；等待时长从 ``elapsed_s`` 里剔除（``human_wait_excludes_stall``，默认 True）。
+
+## 课中弹题（T17）
+
+干扰层里 ``OverlayKind.QUIZ`` 的那一条不再直接交人工：先调 :mod:`core.playback.quiz`
+做「探测 → 规则作答 → 校验 selected → 提交 → 确认弹层消失」，成功就恢复播放继续本课；
+失败 / 解析不到选项 / 提交后弹层不消失 → 记一条 ``overlay.detected``（action=rule_answer_failed）
++ 窗口前置 + 发 ``human.required``，再走原有的有界人工等待（超时 INTERRUPTED_OVERLAY）。
+
+首次命中还会把弹层 DOM 落盘到 ``<quiz_dump_root>/quiz-<时间戳>/``（默认仓库下 ``_诊断``）：
+这是「真机上一次都没采过弹题 DOM」的补丁——下次再遇到弹题，把那个目录发回来就能定选择器。
+
 ## 控制注入：课时内即时生效（需求 B9）
 
 M2 的 ``Runner.pause/stop`` 与时长上限原本只能在课时边界生效（最长延迟 = 当前课时剩余
@@ -62,11 +91,13 @@ M2 的 ``Runner.pause/stop`` 与时长上限原本只能在课时边界生效（
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from pathlib import Path
 from typing import Final
 
 from core.events import (
@@ -78,18 +109,23 @@ from core.events import (
     LessonRetry,
     LessonStart,
     OverlayDetected,
+    OverlayKind,
 )
 from core.platform.base import CourseAdapter, Lesson, Overlay, PlatformProgress
+from core.playback.quiz import answer_quiz, capture_quiz, detect_quiz, new_quiz_dump_dir
 from core.playback.state_machine import LessonState, can_transition, require_transition
 from core.playback.video_control import (
+    RATE_TOLERANCE,
     VideoPage,
     VideoState,
     apply_playback_settings,
     clamp_rate,
     play_video,
+    rates_match,
     read_video_state,
     seek_target_for_progress,
     seek_to,
+    set_rate,
 )
 
 __all__ = [
@@ -97,6 +133,7 @@ __all__ = [
     "LessonOutcome",
     "LessonStatus",
     "PlaybackConfig",
+    "format_diagnostic",
     "learn_lesson",
 ]
 
@@ -177,6 +214,17 @@ class PlaybackConfig:
         duration_epsilon_s: ``duration`` 变化超过该值即视为切课/换源。
         motion_epsilon_s: ``currentTime`` 判「有推进」的最小步长。
         overlay_episode_limit: 单课干扰「出现-消失」次数的上限（防抖动型死循环）。
+        rate_check_interval_s: 倍速/暂停自愈的检查节流间隔（秒，T16）：读回 rate 漂移或
+            非预期暂停时重新下发，最快每个间隔一次，避免和平台「每轮改回去」对打。
+        diagnostic_interval_s: 播放诊断行的打印间隔（秒，T16），默认每 5s 一行：
+            ``rate=1.80 paused=False t=123.4/1188.0 platform=68.0%``。
+        human_wait_excludes_stall: 人工等待（弹题/验证）时长是否从 ``elapsed_s`` 中剔除
+            （T16，默认 True）；停滞计时在人工等待期间本来就暂停。
+        quiz_auto_answer: 检测到课中弹题时是否先尝试规则作答（T17，默认 True）：
+            成功 → 恢复播放继续本课；失败/解析不到 → 发 ``human.required`` 交人工。
+        quiz_dump_root: 弹题 DOM 采集的根目录（T17；默认 None = 仓库下 ``_诊断``）。
+            本课第一次遇到弹题时会把弹层 outerHTML/截图/候选选择器命中数写到
+            ``<root>/quiz-<时间戳>/``，供之后定选择器；不写就不写，绝不影响播放。
         clock: 时间源（默认 ``time.monotonic``，测试注入虚拟时钟）。
         sleep: 等待函数（默认 ``asyncio.sleep``，测试注入快进实现）。
         should_stop: 控制注入（B9）：每个 poll 周期查一次，返回 ``True`` 表示上层要求
@@ -201,6 +249,11 @@ class PlaybackConfig:
     duration_epsilon_s: float = 1.0
     motion_epsilon_s: float = 0.05
     overlay_episode_limit: int = 20
+    rate_check_interval_s: float = 2.0
+    diagnostic_interval_s: float = 5.0
+    human_wait_excludes_stall: bool = True
+    quiz_auto_answer: bool = True
+    quiz_dump_root: Path | None = None
     clock: ClockFn = _default_clock
     sleep: SleepFn = _default_sleep
     should_stop: Callable[[], bool] | None = None
@@ -216,6 +269,8 @@ class PlaybackConfig:
             "activation_timeout_s",
             "video_ready_timeout_s",
             "duration_epsilon_s",
+            "rate_check_interval_s",
+            "diagnostic_interval_s",
         ):
             value = float(getattr(self, name))
             if value <= 0.0:
@@ -255,6 +310,7 @@ class LessonOutcome:
         elapsed_s: 本课实际耗时（秒，用注入时钟算，测试里是虚拟时间）。
         retries: 实际回退重播次数（≤ ``retry_budget``）。
         duration_s: 最后一次读到的视频时长（秒）。
+        human_wait_s: 人工等待累计（秒，T16）；``elapsed_s`` 已按配置剔除它。
     """
 
     status: LessonStatus
@@ -263,6 +319,7 @@ class LessonOutcome:
     elapsed_s: float = 0.0
     retries: int = 0
     duration_s: float = 0.0
+    human_wait_s: float = 0.0
 
     @property
     def ok(self) -> bool:
@@ -287,6 +344,12 @@ class _LessonRun:
     retries: int = 0
     last_progress: float | None = None
     duration_s: float = 0.0
+    #: 人工等待累计（秒，T16）：只在 overlay 消失时记账，用于 elapsed 剔除与日志。
+    human_wait_s: float = 0.0
+    #: 倍速被重置后重新下发的次数（T16：日志/诊断用，不参与判定）。
+    rate_fixes: int = 0
+    #: 连续「非预期暂停」恢复次数；恢复成功后清零，上限复用 recover_attempts。
+    resume_attempts: int = 0
 
     def advance(self, target: LessonState) -> None:
         """阶段迁移：按 state-machine.md 的迁移表走，非法迁移直接抛 ``InvalidTransition``。"""
@@ -470,9 +533,21 @@ async def _wait_video_ready(page: VideoPage, config: PlaybackConfig) -> VideoSta
 
 
 async def _start_playback(page: VideoPage, config: PlaybackConfig) -> None:
-    """静音 + 倍速 + play（一次下发；失败往上抛，由 :func:`learn_lesson` 兜底）。"""
+    """静音 + 倍速 + play（一次下发；失败往上抛，由 :func:`learn_lesson` 兜底）。
+
+    下发后立刻读回一次并记日志（T16）：真机「1.8 被平台重置」从这一行就能看出端倪，
+    后续每 ``rate_check_interval_s`` 的自愈负责把它纠回来。
+    """
     await apply_playback_settings(page, muted=config.mute, rate=config.rate)
     await play_video(page)
+    state = await read_video_state(page)
+    if state is not None:
+        LOGGER.info(
+            "初始播放已下发：目标 rate=%.2f，读回 rate=%s，paused=%s",
+            config.rate,
+            "?" if state.playback_rate is None else f"{state.playback_rate:.2f}",
+            state.paused,
+        )
 
 
 async def _recover_playback(
@@ -494,6 +569,229 @@ async def _recover_playback(
         if state is not None and state.current_time > position + config.motion_epsilon_s:
             return state.current_time
     return None
+
+
+# ---------------------------------------------------------------------------
+# 倍速自愈 / 诊断 / 人工等待（T16）
+# ---------------------------------------------------------------------------
+
+
+def format_diagnostic(video: VideoState | None, percent: float | None) -> str:
+    """把一次读到的播放器状态压成一行诊断（真机日志直接可读）。
+
+    形如 ``rate=1.80 paused=False t=123.4/1188.0 platform=68.0%``：``rate`` 是**读回值**
+    （不是下发的目标值），这是判断「1.8 到底有没有生效」的唯一凭据。
+    """
+    if video is None:
+        return f"rate=? paused=? t=?/? platform={_format_percent(percent)}"
+    rate = "?" if video.playback_rate is None else f"{video.playback_rate:.2f}"
+    return (
+        f"rate={rate} paused={video.paused} "
+        f"t={video.current_time:.1f}/{video.duration:.1f} "
+        f"platform={_format_percent(percent)}"
+    )
+
+
+def _format_percent(percent: float | None) -> str:
+    """平台进度 → ``68.0%``；读不到用 ``?``（不要拿 0 冒充）。"""
+    return "?" if percent is None else f"{percent:.1f}%"
+
+
+def _rate_is_off(video: VideoState, config: PlaybackConfig) -> bool:
+    """读回倍速与目标差 > :data:`RATE_TOLERANCE`；读不到时返回 ``False``（无法判断就不瞎改）。"""
+    observed = video.playback_rate
+    if observed is None:
+        return False
+    return abs(observed - config.rate) > RATE_TOLERANCE
+
+
+def _paused_unexpectedly(video: VideoState, config: PlaybackConfig) -> bool:
+    """非预期暂停：不是播到末尾（``ended`` / 末尾容差内），也不是人工等待或控制中止。"""
+    if not video.paused:
+        return False
+    return not video.ended and not video.is_at_end(config.end_tolerance_s)
+
+
+async def _reapply_playback_settings(
+    page: VideoPage,
+    config: PlaybackConfig,
+    *,
+    rate_only: bool,
+) -> float | None:
+    """重新下发（``rate_only`` = 只改倍速、保留当前 muted），返回读回倍速。"""
+    if rate_only:
+        return (await set_rate(page, config.rate)).observed
+    await apply_playback_settings(page, muted=config.mute, rate=config.rate)
+    state = await read_video_state(page)
+    return state.playback_rate if state is not None else None
+
+
+async def _self_heal(
+    page: VideoPage,
+    config: PlaybackConfig,
+    video: VideoState | None,
+    run: _LessonRun,
+) -> VideoState | None:
+    """倍速漂移 / 非预期暂停的自愈：重下发并读回确认，返回恢复后的读数（没动返回 ``None``）。
+
+    调用方按 ``rate_check_interval_s`` 节流；暂停恢复次数复用 ``recover_attempts``，
+    避免「平台一直暂停」时每轮空转 ``play()``（真正卡死仍由停滞判定收尾）。
+    """
+    if video is None or not video.is_ready:
+        return None
+    rate_off = _rate_is_off(video, config)
+    paused = _paused_unexpectedly(video, config)
+    if not rate_off and not paused:
+        run.resume_attempts = 0
+        return None
+    if paused and run.resume_attempts >= config.recover_attempts:
+        if run.resume_attempts == config.recover_attempts:
+            LOGGER.warning(
+                "视频被暂停，play 恢复 %d 次仍无效（可能被遮挡或平台限制），交给停滞判定",
+                config.recover_attempts,
+            )
+            run.resume_attempts += 1
+        return None
+    if paused:
+        run.resume_attempts += 1
+    observed = await _reapply_playback_settings(page, config, rate_only=not paused)
+    if paused:
+        await play_video(page)
+    if rate_off:
+        run.rate_fixes += 1
+    after = await read_video_state(page)
+    LOGGER.info(
+        "播放自愈：%s（目标 rate=%.2f，重下发后读回 rate=%s，paused=%s）",
+        "视频被暂停 → 重新 play + 恢复静音/倍速" if paused else "倍速被平台重置 → 重新下发",
+        config.rate,
+        "?" if observed is None else f"{observed:.2f}",
+        "?" if after is None else after.paused,
+    )
+    if rate_off and after is not None and not rates_match(after.playback_rate, config.rate):
+        LOGGER.warning(
+            "倍速重下发后仍未生效（读回 %s，目标 %.2f）：平台可能限制了这个倍速档，"
+            "继续按 %ss 节流重试；这是判断「1.8 被平台拒绝」的直接证据",
+            "?" if after.playback_rate is None else f"{after.playback_rate:.2f}",
+            config.rate,
+            f"{config.rate_check_interval_s:g}",
+        )
+    return after
+
+
+async def _restore_after_human_wait(
+    page: VideoPage,
+    config: PlaybackConfig,
+    run: _LessonRun,
+    waited_s: float,
+) -> VideoState | None:
+    """人工等待结束：重新 play + 恢复静音/倍速并读回确认（T16 的正题）。
+
+    顺序很重要：先下发静音/倍速、再 ``play()``（平台可能在起播后重置 rate），最后再读一次；
+    读回不在容差内只记 warning（下一轮自愈会继续尝试），不影响课时结论。
+    """
+    waited = max(0.0, waited_s)
+    # 无论是否从 elapsed 剔除都记账：这是诊断「人工介入占了多少」的唯一数据源
+    run.human_wait_s += waited
+    await apply_playback_settings(page, muted=config.mute, rate=config.rate)
+    state = await read_video_state(page)
+    if state is not None and not state.is_at_end(config.end_tolerance_s):
+        await play_video(page)
+    after = await read_video_state(page)
+    observed = "?" if after is None or after.playback_rate is None else f"{after.playback_rate:.2f}"
+    paused_text = "?" if after is None else after.paused
+    position_text = "?" if after is None else f"{after.current_time:.1f}"
+    duration_text = "?" if after is None else f"{after.duration:.1f}"
+    LOGGER.info(
+        "人工等待 %.1fs 结束：重新下发静音/倍速 + play（读回 rate=%s，paused=%s，t=%s/%s）",
+        waited,
+        observed,
+        paused_text,
+        position_text,
+        duration_text,
+    )
+    if after is not None and not rates_match(after.playback_rate, config.rate):
+        LOGGER.warning(
+            "人工等待后倍速仍未生效（读回 %s，目标 %.2f）：平台可能限制了该倍速档，下轮自愈会再试",
+            observed,
+            config.rate,
+        )
+    return after
+
+
+# ---------------------------------------------------------------------------
+# T17 课中弹题：规则作答 + DOM 采集（失败/解析不到就交人工）
+# ---------------------------------------------------------------------------
+
+
+def _has_quiz(overlays: tuple[Overlay, ...]) -> bool:
+    """干扰层里是否有课中弹题（只有 QUIZ 才尝试自动作答，验证码/弹窗仍走原路径）。"""
+    return any(overlay.kind is OverlayKind.QUIZ for overlay in overlays)
+
+
+async def _bring_page_to_front(page: object) -> None:
+    """把浏览器窗口/标签前置（要人工处理弹题时先让用户看到现场）；失败只记 debug。"""
+    method = getattr(page, "bring_to_front", None)
+    if method is None:
+        return
+    try:
+        result = method()
+        if inspect.isawaitable(result):
+            await result
+    except Exception as err:  # noqa: BLE001 - 前置失败不能影响播放
+        LOGGER.debug("窗口前置失败（忽略）：%r", err)
+
+
+async def _answer_quiz_once(
+    page: VideoPage,
+    config: PlaybackConfig,
+    sink: EventSink,
+    *,
+    dump_dir: Path | None,
+) -> bool:
+    """T17：探测 + 规则作答一次课中弹题；True = 已答掉，False = 需要人工。
+
+    只在干扰层被识别成 QUIZ 时调用；所有等待由 core.playback.quiz.answer_quiz
+    自己的上限（等弹层消失 10s / 单次点击 3s）兜住，这里不再加一层无界等待。
+
+    Args:
+        page: 播放页（同时满足 VideoPage 与 quiz.QuizPage 的投影）。
+        config: 播放参数（只用 now() 记耗时；作答参数由 quiz 模块常量控制）。
+        sink: 事件出口（发 overlay.detected，action=rule_answer / rule_answer_failed）。
+        dump_dir: 本课首次命中时的采集目录（None = 不再采集，避免刷出一堆目录）。
+
+    Returns:
+        ``True`` = 弹题已被规则作答且弹层已消失；``False`` = 需要人工。
+    """
+    started = config.now()
+    quiz = await detect_quiz(page)  # type: ignore[arg-type]
+    if quiz is None:
+        LOGGER.info("干扰层被标记为 quiz，但弹层结构解析不到（探针 0 命中）：直接交人工")
+        return False
+    if dump_dir is not None:
+        try:
+            dump = await capture_quiz(page, dump_dir)
+        except Exception as err:  # noqa: BLE001 - 采集失败不影响作答
+            LOGGER.warning("弹题 DOM 采集失败（继续作答）：%s", err)
+        else:
+            LOGGER.info(
+                "弹题首次命中：DOM 已落盘到 %s（把该目录发回即可定选择器）", dump.out_dir
+            )
+    result = await answer_quiz(page, quiz, strategy="rule")
+    elapsed = max(0.0, config.now() - started)
+    sink.emit(
+        OverlayDetected(
+            overlay_kind=OverlayKind.QUIZ,
+            action="rule_answer" if result.ok else "rule_answer_failed",
+            detail=f"{result.reason}（用时 {elapsed:.1f}s，解析到 {len(quiz.options)} 个选项）",
+            blocking=True,
+        )
+    )
+    if result.ok:
+        LOGGER.info("课中弹题已自动作答（%.1fs）：%s", elapsed, result.reason)
+        return True
+    LOGGER.warning("课中弹题自动作答失败（转人工）：%s", result.reason)
+    await _bring_page_to_front(page)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -612,6 +910,12 @@ async def _play_loop(
     overlay_deadline: float | None = None
     overlay_episode: tuple[Overlay, ...] = ()
     overlay_episodes = 0
+    # T16：人工等待起点（None = 不在人工等待）、诊断/自愈的节流时间戳
+    human_wait_started: float | None = None
+    last_diagnostic_at: float | None = None
+    last_heal_at = config.now()
+    # T17：本课第一次遇到弹题时采集一次 DOM（之后不再采，避免刷出几十个目录）
+    quiz_dumped = False
 
     while True:
         # 控制注入（B9）：每个 poll 周期先查停止/暂停/时长上限，命中即优雅收尾。
@@ -635,6 +939,7 @@ async def _play_loop(
             stall_position = video.current_time
             stall_progress = run.last_progress
             stall_at = config.now()
+            last_heal_at = config.now()
 
         overlays = await _read_overlays(adapter, page)
         if overlays:
@@ -648,7 +953,40 @@ async def _play_loop(
                     )
                 overlay_deadline = now + config.overlay_wait_s
                 overlay_episode = overlays
+                human_wait_started = now
+                LOGGER.info(
+                    "人工等待开始（停滞计时暂停，上限 %gs）：%s",
+                    config.overlay_wait_s,
+                    "、".join(sorted({overlay.kind.value for overlay in overlays})),
+                )
                 run.advance(LessonState.VERIFYING)
+                # T17 课中弹题：先自动规则作答；成功就不进人工等待，恢复播放继续本课。
+                # 放在这里（human.required 之前）是为了「答得掉就不打扰人」；答不掉再走
+                # 下面原有的人工等待路径（human_wait_started 已置位，语义与验证码一致）。
+                if config.quiz_auto_answer and _has_quiz(overlays):
+                    dump_dir = None
+                    if not quiz_dumped:
+                        quiz_dumped = True
+                        dump_dir = new_quiz_dump_dir(config.quiz_dump_root)
+                    if await _answer_quiz_once(page, config, sink, dump_dir=dump_dir):
+                        overlay_deadline = None
+                        overlay_episode = ()
+                        waited = max(0.0, config.now() - now)
+                        human_wait_started = None
+                        _emit_overlay_resolved(
+                            sink, tuple(o for o in overlays if o.kind is OverlayKind.QUIZ)
+                        )
+                        run.advance(LessonState.PLAYING)
+                        current = await _restore_after_human_wait(page, config, run, waited)
+                        if current is None:
+                            current = await read_video_state(page)
+                        video = current or video
+                        stall_position = video.current_time
+                        stall_progress = run.last_progress
+                        stall_at = config.now()
+                        last_heal_at = config.now()
+                        run.resume_attempts = 0
+                        continue
                 _emit_overlay(sink, overlays, config)
             if config.now() >= overlay_deadline:
                 # 超时前最后复读一次：干扰期间平台可能已经把进度补到 100
@@ -667,22 +1005,39 @@ async def _play_loop(
             continue
 
         if overlay_deadline is not None:
-            # 干扰消失：恢复播放；人工等待时间不计入停滞（需求 C6 与 D3 的联动）
+            # 干扰消失：重新 play + 恢复静音/倍速，人工等待时长不计入停滞（C6 与 D3 联动）
             overlay_deadline = None
+            waited = 0.0 if human_wait_started is None else max(0.0, now - human_wait_started)
+            human_wait_started = None
             _emit_overlay_resolved(sink, overlay_episode)
             overlay_episode = ()
             run.advance(LessonState.PLAYING)
-            current = await read_video_state(page)
-            if current is not None and not current.is_at_end(config.end_tolerance_s):
-                await play_video(page)
-            stall_position = current.current_time if current is not None else stall_position
+            current = await _restore_after_human_wait(page, config, run, waited)
+            if current is None:
+                current = await read_video_state(page)
+            video = current or video
+            stall_position = video.current_time
             stall_progress = run.last_progress
             stall_at = config.now()
+            last_heal_at = config.now()
+            run.resume_attempts = 0
 
         progress = await _read_progress(adapter, page, lesson)
         percent = progress.lesson_percent if progress is not None else None
         if percent is not None:
             run.last_progress = percent
+
+        # T16 诊断行（节流，默认每 diagnostic_interval_s 一条）：真机判断 1.8 是否真的生效
+        if last_diagnostic_at is None or now - last_diagnostic_at >= config.diagnostic_interval_s:
+            LOGGER.info("%s", format_diagnostic(video, percent))
+            last_diagnostic_at = now
+
+        # T16 倍速/暂停自愈（节流，默认每 rate_check_interval_s 检查一次）
+        if now - last_heal_at >= config.rate_check_interval_s:
+            healed = await _self_heal(page, config, video, run)
+            if healed is not None:
+                video = healed
+            last_heal_at = now
 
         # 完成判定：平台进度 ≥100 是唯一硬条件（C8）
         if percent is not None and percent >= 100.0:
@@ -833,11 +1188,16 @@ async def learn_lesson(
     2. 等 ``<video>`` 就绪（``duration`` > 0，≤ ``video_ready_timeout_s``）；
     3. 静音 + 倍速 + play；
     4. 轮询（``poll_s``）：读 currentTime/duration 与平台进度；``duration`` 变了就复位基准；
+       同时读回真实 ``playbackRate`` / ``paused``（T16）：倍速漂移或非预期暂停就重下发并
+       读回确认（``rate_check_interval_s`` 节流），并每 ``diagnostic_interval_s`` 打一行诊断；
     5. 平台 ≥100 → COMPLETED；视频到末尾再复读 ``confirm_s`` 秒仍不足 → 有界回退重播（C5）
        或 FAILED_PROGRESS；
     6. 停滞（``stall_s`` 内 currentTime 与平台进度都不动）→ ``play()`` 最多 2 次 → FAILED_STALL；
-    7. 干扰（验证码/弹窗）→ ``overlay.detected`` + ``human.required``，限时等消失，
-       超时 → INTERRUPTED_OVERLAY。
+    7. 干扰（验证码/弹窗/弹题）→ ``overlay.detected`` + ``human.required``，限时等消失；
+       人工等待期间暂停停滞计时，消失后重新 play + 恢复静音/倍速，等待时长从 elapsed 剔除
+       （T16），超时 → INTERRUPTED_OVERLAY。其中**课中弹题**（T17）先按规则自动作答
+       （``quiz_auto_answer``，默认开）：成功则恢复播放继续本课，失败/解析不到才发
+       ``human.required`` 交人工（并把窗口前置）。
 
     Args:
         page: 播放页（Playwright ``Page`` 或同构假对象）。
@@ -868,6 +1228,17 @@ async def learn_lesson(
         # 不抛给上层：单课失败不能毁整轮（需求 E6），但要留可读原因
         LOGGER.warning("播放课时出现未分类异常（%s）：%s", lesson.title, err)
         outcome = _failure(run, LessonStatus.FAILED_PLAYER, f"播放过程中出现异常：{err!r}")
-    outcome = replace(outcome, elapsed_s=max(0.0, config.now() - started_at))
+    if run.rate_fixes:
+        LOGGER.info(
+            "本课倍速被平台重置并自愈 %d 次（目标 rate=%.2f）：%s",
+            run.rate_fixes,
+            config.rate,
+            lesson.title,
+        )
+    elapsed = max(0.0, config.now() - started_at)
+    if config.human_wait_excludes_stall:
+        # T16：人工等待（弹题/验证）不算课时的有效播放时长（停滞计时期间已暂停）
+        elapsed = max(0.0, elapsed - run.human_wait_s)
+    outcome = replace(outcome, elapsed_s=elapsed, human_wait_s=run.human_wait_s)
     _emit_terminal(sink, lesson, outcome)
     return outcome
