@@ -12,12 +12,16 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import pytest
 
 from core.platform.adapters import wisdom as wisdom_module
 from core.platform.adapters.wisdom import (
+    CATALOG_EXPAND_JS,
+    CATALOG_JS,
+    CATALOG_ROOT,
     CURRENT_IDS_JS,
     HIT_TEST_JS,
     POPUP_CLOSE_SELECTOR,
@@ -107,9 +111,26 @@ class FakeLocator:
         selector = self.selector
         if self.node is not None:
             return [self.node]
+        if selector == CATALOG_ROOT:
+            return [page.catalog_root] if page.catalog_root is not None else []
+        if selector.startswith("[data-lumina-catalog-toggle"):
+            return [page] * page.expand_toggles
+        if page.hidden_until_catalog:
+            # T23：重载/重绘后目录还没落定 —— 节点「暂时不在 DOM 上」
+            return []
         if selector.startswith("#"):
             lesson = page.lessons.get(selector[1:])
             return [lesson] if lesson is not None else []
+        if selector.startswith(wisdom_module.LESSON_SELECTOR + ":has("):
+            # T23 第二级回退：按 sort_no 定位（.child-info.hasvideo:has(> .child-sort > span:text-is('4.1'))）
+            matched = re.search(r"text-is\('([^']+)'\)", selector)
+            if matched is None:
+                return []
+            return [
+                lesson
+                for lesson in page.lessons.values()
+                if lesson.sort_no == matched.group(1)
+            ]
         if selector == POPUP_CLOSE_SELECTOR:
             return [popup for popup in page.popups if not popup.closed]
         if selector == ".topic-title":
@@ -199,10 +220,22 @@ class FakePage:
         *,
         current: tuple[str, ...] = (),
         url: str = COURSE_URL,
+        hidden_until_catalog: bool = False,
+        expand_toggles: int = 0,
+        catalog_error: Exception | None = None,
+        catalog_rows: list[dict[str, object]] | None = None,
     ) -> None:
         self.url = url
         self.viewport_size = {"width": 1440, "height": 900}
         self.lessons = {lesson.lesson_id: lesson for lesson in lessons}
+        #: T23：True = 目录节点「暂时不在 DOM 上」（模拟 reload / 重绘后还没落定）；
+        #: 重新采一次目录（CATALOG_JS）后置 False，节点重新可定位。
+        self.hidden_until_catalog = hidden_until_catalog
+        #: 折叠目录里的折叠头数量（CATALOG_EXPAND_JS 返回 {toggles}）。
+        self.expand_toggles = expand_toggles
+        self.catalog_error = catalog_error
+        self.catalog_rows = catalog_rows
+        self.catalog_root: object | None = object()
         self.current = set(current)
         self.mouse = _Mouse(self)
         self.clicks: list[tuple[str, str, bool]] = []
@@ -268,10 +301,23 @@ class FakePage:
 
     # ---- Playwright Page 投影 ------------------------------------------
     def locator(self, selector: str) -> FakeLocator:
+        if selector == CATALOG_ROOT:
+            return FakeLocator(self, selector)
+        if self.hidden_until_catalog and not selector.startswith(
+            "[data-lumina-catalog-toggle"
+        ):
+            # T23：目录还没落定 → 课时节点「暂时不在 DOM 上」（连 #id / sort_no 都查不到）
+            return FakeLocator(self, selector)
         if selector.startswith("#"):
             lesson = self.lessons.get(selector[1:])
             if lesson is not None:
                 return FakeLocator(self, selector, node=lesson)
+        if selector.startswith(wisdom_module.LESSON_SELECTOR + ":has("):
+            matched = re.search(r"text-is\('([^']+)'\)", selector)
+            if matched is not None:
+                for lesson in self.lessons.values():
+                    if lesson.sort_no == matched.group(1):
+                        return FakeLocator(self, selector, node=lesson)
         return FakeLocator(self, selector)
 
     async def evaluate(self, expression: str, arg: object = None) -> object:
@@ -291,7 +337,35 @@ class FakePage:
                     "node_id": None,
                 }
             return {"self": True, "tag": "SPAN", "cls": "child-name", "node_id": lesson_id}
+        if expression == CATALOG_EXPAND_JS:
+            return {"toggles": self.expand_toggles}
+        if expression == CATALOG_JS:
+            if self.catalog_error is not None:
+                raise self.catalog_error
+            # 重新采目录 = 「页面落定」：节点重新出现在 DOM 里（T23 回退链第三级）
+            self.hidden_until_catalog = False
+            if self.catalog_rows is not None:
+                return {"course_title": None, "rows": self.catalog_rows}
+            return {"course_title": None, "rows": self._catalog_rows()}
         raise AssertionError(f"FakePage 不认识这个 evaluate：{expression[:40]}")
+
+    def _catalog_rows(self) -> list[dict[str, object]]:
+        """假目录行（与 CATALOG_JS 同 schema；只造课时层，够 build_catalog 用）。"""
+        return [
+            {
+                "level": 3,
+                "nested": True,
+                "title": lesson.title,
+                "sort_no": lesson.sort_no,
+                "duration_raw": "00:10:00",
+                "progress_raw": None,
+                "complete": False,
+                "current": lesson.current,
+                "lesson_id": lesson.lesson_id,
+                "has_video": True,
+            }
+            for lesson in self.lessons.values()
+        ]
 
     # ---- 断言辅助 ------------------------------------------------------
     @property
@@ -341,6 +415,9 @@ def _fast_polling(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(wisdom_module, "STRATEGY_OBSERVE_MS", 60)
     monkeypatch.setattr(wisdom_module, "ACTIVATE_POLL_MS", 10)
     monkeypatch.setattr(wisdom_module, "CLICK_TIMEOUT_MS", 500)
+    # T23：重采目录后的等待也压到毫秒级（生产 2s / 100ms 是有上限的真值）
+    monkeypatch.setattr(wisdom_module, "LOCATE_REFRESH_WAIT_MS", 120)
+    monkeypatch.setattr(wisdom_module, "LOCATE_REFRESH_POLL_MS", 10)
 
 
 def test_is_active_uses_target_identity_not_any_current() -> None:
@@ -436,12 +513,79 @@ def test_activate_reports_blocking_quiz_immediately() -> None:
 
 
 def test_activate_without_lesson_raises_not_found() -> None:
-    """目录里没有目标课时 → WisdomLessonNotFoundError（不是超时）。"""
+    """目录里没有目标课时（重采目录也没有）→ WisdomLessonNotFoundError（不是超时）。"""
     page = FakePage([FakeLesson("part1", "9.9", "不存在")], current=("part1",))
     adapter = WisdomAdapter()
 
-    with pytest.raises(WisdomLessonNotFoundError, match="找不到课时"):
+    with pytest.raises(WisdomLessonNotFoundError, match="找不到课时") as excinfo:
         _run(adapter.activate(page, _target_lesson(), timeout_ms=500))
+    # T23：失败原因里要能看出「已经重采过目录」——否则真机又得猜一遍
+    assert "重采目录" in str(excinfo.value)
+    assert "sort_no=1.2" in str(excinfo.value)
+
+
+def test_activate_falls_back_to_sort_no_when_lesson_id_is_stale() -> None:
+    """一级回退：``#lesson_id`` 命中 0（reload 后 id 变了）→ 按 sort_no 定位成功。"""
+    page, _ = _make_page(current="part1001764449")
+    adapter = WisdomAdapter()
+    # 平台给的 id 与页面上的 id 不一致（真机 reload 后就会这样），sort_no 仍稳定
+    stale = _target_lesson(lesson_id="part9999999999", sort_no="1.2")
+
+    outcome = _run(adapter.activate(page, stale))
+
+    assert outcome is ActivateOutcome.ACTIVATED
+    assert page.current == {"part1002167790"}
+    assert page.mouse_clicks == [("part1002167790", "node", False)]
+    assert page.dom_clicks == []
+
+
+def test_activate_recollects_catalog_then_locates() -> None:
+    """三级回退：id/sort_no/序号全不命中（目录还没落定）→ 重采目录后再定位成功。"""
+    page, target = _make_page(current="part1001764449")
+    page.hidden_until_catalog = True  # 模拟 reload 后 DOM 还没渲染出课时节点
+    adapter = WisdomAdapter()
+
+    outcome = _run(adapter.activate(page, target))
+
+    assert outcome is ActivateOutcome.ACTIVATED
+    assert page.current == {"part1002167790"}
+    # 重采过目录（last_catalog 有内容 = 第三级回退真的跑了）
+    assert adapter.last_catalog is not None
+    assert [lesson.lesson_id for lesson in adapter.last_catalog.lessons] == [
+        "part1001764449",
+        "part1002167790",
+    ]
+    assert page.dom_clicks == []
+
+
+def test_activate_expands_collapsed_catalog_before_relocating() -> None:
+    """重采目录前先展开折叠/滚动到列表（T23）：折叠头用真实鼠标点开，不是 DOM 合成点击。"""
+    page, target = _make_page(current="part1001764449")
+    page.hidden_until_catalog = True
+    page.expand_toggles = 2
+    adapter = WisdomAdapter()
+
+    outcome = _run(adapter.activate(page, target))
+
+    assert outcome is ActivateOutcome.ACTIVATED
+    assert CATALOG_ROOT in page.scrolled  # 先把目录滚到视口
+    assert len(page.clicks) >= 2  # 两个折叠头各点了一次（真实鼠标坐标）
+    assert page.dom_clicks == []
+
+
+def test_activate_recollect_catalog_failure_raises_clear_error() -> None:
+    """重采目录也失败（页面抛错）→ 仍然抛 WisdomLessonNotFoundError，并写明重采失败。"""
+    page, target = _make_page(current="part1001764449")
+    page.hidden_until_catalog = True
+    page.catalog_error = RuntimeError("目录容器还没渲染")
+    adapter = WisdomAdapter()
+
+    with pytest.raises(WisdomLessonNotFoundError, match="找不到课时") as excinfo:
+        _run(adapter.activate(page, target, timeout_ms=500))
+
+    message = str(excinfo.value)
+    assert "重采目录" in message
+    assert "refresh-catalog" in message
 
 
 def test_activate_rejects_non_positive_timeout() -> None:

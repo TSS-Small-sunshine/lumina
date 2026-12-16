@@ -334,7 +334,11 @@ class PlaybackConfig:
             ``<root>/quiz-<时间戳>/``，供之后定选择器；不写就不写，绝不影响播放。
         quiz_ready_wait_s: 弹题内容异步加载的等待上限（秒，T21，默认 8.0）：真机弹层出现
             瞬间 ``.ques`` 是空的，先等容器内 ``.ques .item`` / ``.options .option`` > 0
-            再解析（就绪后重新解析一次）；0 = 不等待（关闭不需要内容，仍会尝试关闭）。
+            再解析（就绪后重新解析一次）；0 = 不等待。
+        quiz_prefer_close_non_ai: 非 AI 普通弹题是否**先尝试关闭**（T23，默认 False）：
+            默认两种弹题都直接作答（需求基线 D08「弹题自动作答默认开启」；真机实测关闭入口
+            全部无效）；置 True 时普通弹题先走 T21 四级关闭策略，关不掉再重载续播/作答。
+            AI 随堂练习永远不关闭，这个开关对它无效。
         overlay_human_poll_s: 激活被验证层阻断后「遮挡是否消失」的轮询间隔（T20，默认
             2.0s）：间隔太短会一直抢 CDP，太长用户处理完也要干等。
         activate_retries: 遮挡消失后重试 activate 的最多次数（T20，默认 3）：
@@ -380,6 +384,7 @@ class PlaybackConfig:
     quiz_auto_answer: bool = True
     quiz_dump_root: Path | None = None
     quiz_ready_wait_s: float = 8.0
+    quiz_prefer_close_non_ai: bool = False
     overlay_human_poll_s: float = 2.0
     activate_retries: int = 3
     activate_retry_interval_s: float = 1.0
@@ -953,6 +958,39 @@ async def _self_heal(
     return after
 
 
+async def _read_video_state_safe(page: VideoPage) -> VideoState | None:
+    """读播放器状态：``<video>`` 不在 / evaluate 抛错都返回 ``None``（不抛给播放循环）。
+
+    T23：真机 2026-12-16 12:10 人工等待结束后读状态返回 None，旧代码直接
+    ``video.current_time`` → AttributeError → 整节课判 ``playback_error``。读状态这种事
+    本来就可能失败（弹层重绘/换源/页面跳转），失败要变成结论而不是异常。
+    """
+    try:
+        return await read_video_state(page)
+    except Exception as err:  # noqa: BLE001 - 读状态失败按「不可读」处理，由调用方决定重试/失败
+        # debug 级别：播放循环每 poll 都会读一次，页面坏掉时 warning 会刷屏；
+        # 真正的「一直读不到」由恢复路径的 warning + FAILED_PLAYER 结论兜底。
+        LOGGER.debug("读视频状态失败（按不可读处理）：%s", err)
+        return None
+
+
+async def _read_video_state_retry(
+    page: VideoPage,
+    config: PlaybackConfig,
+    *,
+    attempts: int = 2,
+) -> VideoState | None:
+    """读视频状态，失败重试一次（中间等 ``poll_s``）；仍读不到返回 ``None``（T23）。"""
+    total = max(1, int(attempts))
+    for index in range(total):
+        state = await _read_video_state_safe(page)
+        if state is not None:
+            return state
+        if index + 1 < total:
+            await config.wait(config.poll_s)
+    return None
+
+
 async def _restore_after_human_wait(
     page: VideoPage,
     config: PlaybackConfig,
@@ -963,29 +1001,47 @@ async def _restore_after_human_wait(
 
     顺序很重要：先下发静音/倍速、再 ``play()``（平台可能在起播后重置 rate），最后再读一次；
     读回不在容差内只记 warning（下一轮自愈会继续尝试），不影响课时结论。
+
+    T23 容错：每一步都可能读不到（弹层重绘 / 换源 / 页面跳转），读不到只记「?」并返回
+    ``None``，**绝不**在这里解引用；到底要不要判失败由调用方（播放循环）用
+    :func:`_read_video_state_retry` 再确认一次后决定。
     """
     waited = max(0.0, waited_s)
     # 无论是否从 elapsed 剔除都记账：这是诊断「人工介入占了多少」的唯一数据源
     run.human_wait_s += waited
     target = _target_rate(config, run)
-    await apply_playback_settings(page, muted=config.mute, rate=target)
-    state = await read_video_state(page)
+    try:
+        await apply_playback_settings(page, muted=config.mute, rate=target)
+    except Exception as err:  # noqa: BLE001 - 下发失败也要继续尝试恢复播放
+        LOGGER.warning("人工等待后重新下发静音/倍速失败（继续恢复播放）：%s", err)
+    state = await _read_video_state_retry(page, config)
     if state is not None and not state.is_at_end(config.end_tolerance_s):
-        await play_video(page)
-    after = await read_video_state(page)
+        try:
+            await play_video(page)
+        except Exception as err:  # noqa: BLE001 - play 失败不炸；下一轮自愈/停滞判定兜底
+            LOGGER.warning("人工等待后重新 play 失败（交给下一轮自愈）：%s", err)
+    after = await _read_video_state_retry(page, config)
     observed = "?" if after is None or after.playback_rate is None else f"{after.playback_rate:.2f}"
     paused_text = "?" if after is None else after.paused
     position_text = "?" if after is None else f"{after.current_time:.1f}"
     duration_text = "?" if after is None else f"{after.duration:.1f}"
+    ready_text = "?" if after is None else after.ready_state
     LOGGER.info(
-        "人工等待 %.1fs 结束：重新下发静音/倍速 + play（读回 rate=%s，paused=%s，t=%s/%s）",
+        "人工等待 %.1fs 结束：重新下发静音/倍速 + play（读回 rate=%s，paused=%s，t=%s/%s，"
+        "readyState=%s）",
         waited,
         observed,
         paused_text,
         position_text,
         duration_text,
+        ready_text,
     )
-    if after is not None and not rates_match(after.playback_rate, target):
+    if after is None:
+        LOGGER.warning(
+            "人工等待结束后视频状态不可读（<video> 不在页面上或读状态失败）：先交给播放循环重试一次"
+        )
+        return None
+    if not rates_match(after.playback_rate, target):
         LOGGER.warning(
             "人工等待后倍速仍未生效（读回 %s，目标 %.2f）：平台可能限制了该倍速档，下轮自愈会再试",
             observed,
@@ -1180,10 +1236,13 @@ async def _answer_quiz_once(
     *,
     dump_dir: Path | None,
 ) -> bool:
-    """T17/T21：探测（等内容就绪）+ 关闭优先/规则作答 + 关闭失败重载续播；True = 处理掉了。
+    """T17/T21/T23：探测（等内容就绪）+ 规则作答（默认不关闭）+ 可选关闭/重载续播；True = 处理掉了。
 
     只在干扰层被识别成 QUIZ 时调用；所有等待由 core.playback.quiz.answer_quiz 自己的
     上限（关闭每步 2s / 等弹层消失 10s / 单次点击 3s）兜住，这里不再加一层无界等待。
+
+    T23（真机 2026-12-16 12:10）：AI 随堂练习的 4 种关闭策略全无效且会触发平台重绘，
+    所以默认**两种弹题都直接作答**；普通弹题想先关可置 ``config.quiz_prefer_close_non_ai``。
 
     Args:
         page: 播放页（同时满足 VideoPage 与 quiz.QuizPage 的投影）。
@@ -1240,6 +1299,7 @@ async def _answer_quiz_once(
         page,
         quiz,
         strategy="rule",
+        prefer_close_non_ai=config.quiz_prefer_close_non_ai,
         reload_resume=reload_resume,
         clock=config.now,  # 注入时钟/等待：测试是虚拟时钟，生产是单调时钟 + asyncio.sleep
         sleep=config.wait,
@@ -1825,7 +1885,9 @@ async def _play_loop(
         if _stop_requested(config):
             return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
         now = config.now()
-        video = await read_video_state(page)
+        # T23：读状态本身可能失败（<video> 被换掉 / evaluate 抛错）→ 按 None 处理，
+        # 循环里所有 video 使用点都有 None 保护；恢复路径另有 FAILED_PLAYER 明确结论。
+        video = await _read_video_state_safe(page)
         if (
             video is not None
             and video.is_ready
@@ -1841,7 +1903,7 @@ async def _play_loop(
                 run.desired_rate = None
                 run.catching_up = False
             await _start_playback(page, config, _target_rate(config, run))
-            video = await read_video_state(page) or video
+            video = await _read_video_state_safe(page) or video
             stall_position = video.current_time
             stall_progress = run.last_progress
             stall_at = config.now()
@@ -1887,8 +1949,15 @@ async def _play_loop(
                         run.advance(LessonState.PLAYING)
                         current = await _restore_after_human_wait(page, config, run, waited)
                         if current is None:
-                            current = await read_video_state(page)
-                        video = current or video
+                            current = await _read_video_state_retry(page, config, attempts=2)
+                        if current is None:
+                            return _failure(
+                                run,
+                                LessonStatus.FAILED_PLAYER,
+                                "人工等待结束后视频状态不可读（<video> 不在页面上或读状态失败，"
+                                "重试一次仍读不到），停止本课以免误判",
+                            )
+                        video = current
                         stall_position = video.current_time
                         stall_progress = run.last_progress
                         stall_at = config.now()
@@ -1922,8 +1991,15 @@ async def _play_loop(
             run.advance(LessonState.PLAYING)
             current = await _restore_after_human_wait(page, config, run, waited)
             if current is None:
-                current = await read_video_state(page)
-            video = current or video
+                current = await _read_video_state_retry(page, config, attempts=2)
+            if current is None:
+                return _failure(
+                    run,
+                    LessonStatus.FAILED_PLAYER,
+                    "人工等待结束后视频状态不可读（<video> 不在页面上或读状态失败，"
+                    "重试一次仍读不到），停止本课以免误判",
+                )
+            video = current
             stall_position = video.current_time
             stall_progress = run.last_progress
             stall_at = config.now()

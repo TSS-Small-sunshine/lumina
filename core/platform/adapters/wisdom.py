@@ -44,8 +44,8 @@ T18 补充（课中弹题 / AI 随堂练习，2026-12-16 真机 quiz-20261216-09
    配方换成实测容器 :data:`core.playback.quiz.QUIZ_MEASURED_CONTAINER_SELECTOR`（旧 ``.topic-title``
    仍保留为老结构快路径），两者都没命中时再用 :func:`core.playback.quiz.detect_quiz`
    的候选快照兜底（未知弹层）。
-   真正是「关闭还是作答」由 core.playback.quiz.answer_quiz 决定（AI 练习优先关闭）；
-   本适配器只负责「看见它、报出来、阻塞播放」。
+   真正是「关闭还是作答」由 core.playback.quiz.answer_quiz 决定（T23：两种弹题都默认直接
+   作答，AI 练习永不关闭）；本适配器只负责「看见它、报出来、阻塞播放」。
 
 T20（激活被验证层阻断，真机 2026-12-16 09:37）：
 
@@ -61,6 +61,16 @@ T20（激活被验证层阻断，真机 2026-12-16 09:37）：
    rect 宽高 > 0、与视口相交、自身/祖先 display/visibility/opacity 可见、
    祖先没有离屏 ``transform`` / 视口外 ``fixed``。判定在 Python 侧是为了能单测
    （假页喂离屏 rect → 不阻断；喂视口内 rect → 阻断）。
+
+T23（课时定位回退链，真机 2026-12-16 12:10 ``_诊断/run-20261216-120300``）：
+
+11. 关闭弹题失败 → 播放层 reload 课程页 → ``activate`` 报「wisdom 目录里找不到课时：
+    '裸模能力'（lesson_id=part1002167794 sort_no=4.1 index=6）」。reload 把目录 DOM 换了一茬，
+    旧快照里的 id/序号全对不上。现在 ``activate`` 走**定位回退链**：
+    ``#lesson_id`` → ``:has(> sort_no)`` → **重采目录**（先滚动/展开折叠目录，再 ``CATALOG_JS``
+    采一遍，按 id → sort_no → 序号+标题 找回同一个课时）→ 仍失败才抛
+    :class:`WisdomLessonNotFoundError`，日志里写明用了哪一级回退。重采后给 DOM 一点落定时间
+    （``LOCATE_REFRESH_WAIT_MS``，有上限）。
 """
 
 from __future__ import annotations
@@ -110,9 +120,18 @@ __all__ = [
     "OverlayCandidate",
     "OverlayProbe",
     "OverlayStyle",
+    "CATALOG_EXPAND_JS",
+    "CATALOG_TOGGLE_ATTRIBUTE",
     "CATALOG_JS",
     "CLICK_TIMEOUT_MS",
     "CURRENT_IDS_JS",
+    "LOCATE_BY_ID",
+    "LOCATE_BY_INDEX",
+    "LOCATE_BY_REFRESH",
+    "LOCATE_BY_SORT",
+    "LOCATE_EXPAND_LIMIT",
+    "LOCATE_REFRESH_POLL_MS",
+    "LOCATE_REFRESH_WAIT_MS",
     "HIT_TEST_JS",
     "POPUP_CLOSE_ATTEMPTS",
     "POPUP_CLOSE_SELECTOR",
@@ -271,6 +290,24 @@ POPUP_CLOSE_SELECTOR: Final = ".ss2077-custom-modal .ss2077-custom-title .icon"
 POPUP_CLOSE_ATTEMPTS: Final = 4
 #: 点掉一个弹窗后的等待（秒）：等遮罩动画/状态落下去再点下一个。
 POPUP_CLOSE_SETTLE_S: Final = 0.25
+
+# T23 课时定位回退链（真机 2026-12-16 12:10：reload 后 activate 报「目录里找不到课时」，
+# 原因是重载把目录 DOM 换了一茬，旧 lesson_id/sort_no/序号都对不上）：
+#   id（#part...）→ sort_no（:has(> .child-sort > span:text-is('4.1'))）→ 重采目录后再定位。
+
+#: 定位级别名（日志/异常里明确写出用了哪一级回退）。
+LOCATE_BY_ID: Final = "id"
+LOCATE_BY_SORT: Final = "sort_no"
+LOCATE_BY_INDEX: Final = "index"
+LOCATE_BY_REFRESH: Final = "refresh-catalog"
+#: 重采目录后等课时节点重新渲染的上限（毫秒，T23）：重载/展开后 DOM 落定需要一点时间。
+LOCATE_REFRESH_WAIT_MS: Final = 2_000
+#: 重采目录后重新定位的轮询间隔（毫秒）。
+LOCATE_REFRESH_POLL_MS: Final = 100
+#: 展开折叠目录时一次最多点几个折叠头（有上限，防误点/防抖）。
+LOCATE_EXPAND_LIMIT: Final = 8
+#: 折叠头标记属性（CATALOG_EXPAND_JS 打，Python 用 locator 点它）。
+CATALOG_TOGGLE_ATTRIBUTE: Final = "data-lumina-catalog-toggle"
 
 #: wisdom 课程页/播放页的域名（激活后用它判断「页面是不是被跳走了」）。
 #: 注意 www.zhihuishu.com 是门户首页，**故意不算**课程域：点课时后跳到那里就是被踢了。
@@ -506,6 +543,29 @@ CURRENT_IDS_JS: Final = r"""
 })
 """
 
+#: 展开折叠目录（T23）：把「章/节被收起」的可折叠头打上标记，Python 侧再用真实鼠标点开。
+#: 折叠态在真机还没采到证据（2026-12-16 的目录是 52 条全展开），所以这里只认**明确的
+#: 折叠标记**（``aria-expanded="false"`` 或 collapsed/closed 之类 class token），猜错了
+#: 也不会把已展开的目录收起来——宁可少展开，也不乱点。
+CATALOG_EXPAND_JS: Final = r"""
+() => {
+  const root = document.querySelector('.catalogue') || document.body;
+  const COLLAPSED = new Set(['closed', 'collapsed', 'is-collapsed', 'folded', 'is-folded']);
+  const toggles = [];
+  for (const el of Array.from(root.querySelectorAll('.item, .child, .item-main, .child-info'))) {
+    const cls = Array.from(el.classList || []);
+    const collapsed = el.getAttribute('aria-expanded') === 'false'
+      || cls.some((token) => COLLAPSED.has(token));
+    if (!collapsed) continue;
+    if (toggles.some((other) => other.contains(el))) continue;
+    toggles.push(el);
+    el.setAttribute('data-lumina-catalog-toggle', '1');
+    if (toggles.length >= 8) break;
+  }
+  return {toggles: toggles.length};
+}
+"""
+
 #: 点击点命中测试：返回该点最上层元素是否落在目标课时节点里。
 #: ``self === false`` 说明有遮罩/弹窗盖住了点击点（真机「学前必读」遮罩就靠它发现）。
 HIT_TEST_JS: Final = r"""
@@ -683,6 +743,29 @@ def build_catalog(
         course_title=course_title,
         course_id=course_id,
     )
+
+
+def find_lesson_in_catalog(
+    catalog: WisdomCatalog, lesson: Lesson
+) -> Lesson | None:
+    """按身份在**重采后的**目录里找同一个课时：id → sort_no → 序号+标题（T23）。
+
+    reload / 展开折叠后平台可能换掉 ``lesson_id``，但 sort_no（4.1 / 4.2）通常稳定；
+    序号兜底还要标题一致，避免把同序号位置的另一节课当成目标。
+    """
+    if lesson.lesson_id:
+        for candidate in catalog.lessons:
+            if candidate.lesson_id == lesson.lesson_id:
+                return candidate
+    if lesson.sort_no:
+        for candidate in catalog.lessons:
+            if candidate.sort_no == lesson.sort_no:
+                return candidate
+    if 0 <= lesson.index < len(catalog.lessons):
+        by_index = catalog.lessons[lesson.index]
+        if normalize_text(by_index.title) == normalize_text(lesson.title):
+            return by_index
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1402,26 +1485,159 @@ class WisdomAdapter(BaseCourseAdapter):
             course_id=detail.course_id,
         )
 
-    async def _locate(self, page: CatalogPage, lesson: Lesson) -> Any | None:
-        """定位课时节点：``#lesson_id`` → ``:has(sort_no)`` → 第 ``index`` 个课时。"""
+    async def _locate_tiers(
+        self, page: CatalogPage, lesson: Lesson, *, allow_index: bool = True
+    ) -> tuple[Any | None, str | None]:
+        """按 id → sort_no → 序号 定位课时节点；返回 ``(locator, 命中级别)``。
+
+        ``allow_index=False`` 时不用序号兜底（T23：目录可能已经变了，按序号点会点错课；
+        只有重采目录、确认身份之后才允许序号兜底）。
+        """
         if lesson.lesson_id and _ID_SAFE_RE.match(lesson.lesson_id):
             locator = page.locator(f"#{lesson.lesson_id}")
             if await locator.count() > 0:
-                return locator.first
+                return locator.first, LOCATE_BY_ID
         if lesson.sort_no and _SORT_NO_RE.match(lesson.sort_no):
             locator = page.locator(
                 f"{LESSON_SELECTOR}:has(> {SORT_SELECTOR}:text-is('{lesson.sort_no}'))"
             )
             if await locator.count() > 0:
-                return locator.first
+                return locator.first, LOCATE_BY_SORT
+        if not allow_index:
+            return None, None
         locator = page.locator(LESSON_SELECTOR)
-        if lesson.index < await locator.count():
-            return locator.nth(lesson.index)
-        return None
+        count = await locator.count()
+        if 0 <= lesson.index < count:
+            return locator.nth(lesson.index), LOCATE_BY_INDEX
+        return None, None
+
+    async def _locate(self, page: CatalogPage, lesson: Lesson) -> Any | None:
+        """定位课时节点：``#lesson_id`` → ``:has(sort_no)`` → 第 ``index`` 个课时（不重采目录）。"""
+        locator, _ = await self._locate_tiers(page, lesson)
+        return locator
+
+    async def _prepare_catalog_for_locate(self, page: CatalogPage) -> None:
+        """把目录滚到视口并展开折叠的章/节（T23，尽力而为，失败只记 debug）。
+
+        reload / SPA 重渲染后目录可能收起或滚出视口，节点不在 DOM 里就永远定位不到；
+        这里先滚动 ``.catalogue``，再用 :data:`CATALOG_EXPAND_JS` 找出**明确折叠**的章/节头，
+        逐个用真实鼠标点开（点不开就跳过，绝不影响后面的重采/报错）。
+        """
+        try:
+            root = page.locator(CATALOG_ROOT)
+            if await root.count() > 0:
+                scroller = getattr(root.first, "scroll_into_view_if_needed", None)
+                if scroller is not None:
+                    await scroller(timeout=CLICK_TIMEOUT_MS)
+        except Exception as err:  # noqa: BLE001 - 滚动失败不影响后续定位
+            LOGGER.debug("滚动目录到视口失败（继续定位）：%s", err)
+        try:
+            raw = await page.evaluate(CATALOG_EXPAND_JS)
+        except Exception as err:  # noqa: BLE001 - 探针不可用就当全展开
+            LOGGER.debug("探测折叠目录失败（按全展开继续）：%s", err)
+            return
+        if not isinstance(raw, Mapping):
+            return
+        toggles = raw.get("toggles")
+        if not isinstance(toggles, int) or isinstance(toggles, bool) or toggles <= 0:
+            return
+        LOGGER.info("目录里有 %d 个折叠节点，先展开再定位课时", toggles)
+        locator = page.locator(f"[{CATALOG_TOGGLE_ATTRIBUTE}='1']")
+        try:
+            count = int(await locator.count())
+        except Exception:  # noqa: BLE001 - 读不到折叠头就不展开
+            return
+        for index in range(min(count, LOCATE_EXPAND_LIMIT)):
+            try:
+                await self._click_locator(page, locator.nth(index), timeout_ms=CLICK_TIMEOUT_MS)
+            except Exception as err:  # noqa: BLE001 - 单个折叠头点不开就继续下一个
+                LOGGER.debug("展开第 %d 个折叠节点失败（继续）：%s", index, err)
+                continue
+            await asyncio.sleep(POPUP_CLOSE_SETTLE_S)
+
+    async def _locate_with_fallback(
+        self, page: CatalogPage, lesson: Lesson
+    ) -> tuple[Any | None, Lesson, str]:
+        """激活前定位：id → sort_no → 序号；都失败就**重采目录（先展开/滚动）**再定位（T23）。
+
+        T23 真机 2026-12-16 12:10：关闭失败 → reload 课程页 → ``activate`` 直接报
+        「wisdom 目录里找不到课时」（lesson_id=part1002167794 sort_no=4.1）。reload 把目录
+        DOM 换了一茬，旧快照里的 id/序号全对不上；所以这里失败后重新采一遍目录，按 id →
+        sort_no → 序号+标题 找回同一个课时，并给 DOM 一点落定时间（有上限）再定位。
+
+        Returns:
+            ``(locator, 最新身份的课时, 回退级别)``；locator 为 None 表示重采后仍定位不到。
+        """
+        # 第一级/第二级：id → sort_no。有身份信息时**先不按序号兜底**——目录若已变
+        # （reload/重绘），第 N 个课时可能是别的课，按序号点就会串课；只有在课时本来
+        # 就没有 id/sort_no（老 checkpoint）时才直接用序号，避免白跑一次重采。
+        index_only = not (lesson.lesson_id or lesson.sort_no)
+        locator, tier = await self._locate_tiers(page, lesson, allow_index=index_only)
+        if locator is not None:
+            if tier is not None and tier != LOCATE_BY_ID:
+                LOGGER.info("课时定位使用回退级别 %s：%s", tier, lesson.title)
+            return locator, lesson, tier or LOCATE_BY_ID
+        LOGGER.info(
+            "课时定位失败（id/sort_no 都没命中，lesson_id=%s sort_no=%s index=%s）：%s；"
+            "重采目录（必要时先展开折叠/滚动到列表）后再定位",
+            lesson.lesson_id,
+            lesson.sort_no,
+            lesson.index,
+            lesson.title,
+        )
+        await self._prepare_catalog_for_locate(page)
+        refreshed = lesson
+        catalog_note = "重采目录失败"
+        try:
+            detail = await self.catalog_detail(page)
+        except Exception as err:  # noqa: BLE001 - 重采失败也要继续等 DOM / 最后报明确异常
+            LOGGER.warning("重采目录失败（继续按原课时信息定位）：%s", err)
+        else:
+            matched = find_lesson_in_catalog(detail, lesson)
+            if matched is None:
+                catalog_note = f"重采目录 {len(detail.lessons)} 个课时仍没有目标"
+                LOGGER.warning("%s：%s", catalog_note, lesson.title)
+            else:
+                refreshed = matched
+                catalog_note = f"重采目录 {len(detail.lessons)} 个课时并更新身份"
+                LOGGER.info(
+                    "重采目录后更新课时身份：lesson_id=%s sort_no=%s index=%s"
+                    "（原 lesson_id=%s sort_no=%s index=%s）",
+                    matched.lesson_id,
+                    matched.sort_no,
+                    matched.index,
+                    lesson.lesson_id,
+                    lesson.sort_no,
+                    lesson.index,
+                )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + LOCATE_REFRESH_WAIT_MS / 1000.0
+        while True:
+            # 重采目录后身份已刷新，允许序号兜底（此时序号对应的是最新目录）
+            locator, tier = await self._locate_tiers(page, refreshed, allow_index=True)
+            if locator is not None:
+                LOGGER.info(
+                    "重采目录后定位成功（%s 级回退，%s）：%s",
+                    tier,
+                    catalog_note,
+                    refreshed.title,
+                )
+                return locator, refreshed, f"{LOCATE_BY_REFRESH}/{tier or 'unknown'}"
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
+                LOGGER.warning(
+                    "重采目录 %gms 内仍未定位到课时（%s）：%s",
+                    LOCATE_REFRESH_WAIT_MS,
+                    catalog_note,
+                    refreshed.title,
+                )
+                return None, refreshed, f"{LOCATE_BY_REFRESH}/miss"
+            await asyncio.sleep(min(LOCATE_REFRESH_POLL_MS / 1000.0, max(remaining, 0.0)))
 
     async def locate_lesson(self, page: CatalogPage, lesson: Lesson) -> Any | None:
-        """公开的课时节点定位（诊断脚本复用，避免再抄一份选择器逻辑）。"""
-        return await self._locate(page, lesson)
+        """公开的课时节点定位（诊断脚本复用）；含 T23 的「重采目录后再定位」回退。"""
+        locator, _, _ = await self._locate_with_fallback(page, lesson)
+        return locator
 
     async def activate(
         self,
@@ -1444,6 +1660,10 @@ class WisdomAdapter(BaseCourseAdapter):
 
         策略顺序（总预算 ``timeout_ms`` 共享）：滚动+点节点中心 → 点标题 → 双击节点 → 点编号。
 
+        T23：定位走回退链 ``id → sort_no → 序号 → 重采目录（先展开折叠/滚动到列表）``；
+        重载课程页后旧 ``lesson_id`` / 序号可能全变，这一步能把课时找回来（真机 12:10 的
+        「reload 后 activate 报目录里找不到课时」就是缺这条回退）。
+
         Returns:
             :class:`ActivateOutcome`：``ALREADY_ACTIVE``（进函数时目标就是 current，**没有点击**）
             或 ``ACTIVATED``（点击后 current 移到目标）。
@@ -1455,12 +1675,17 @@ class WisdomAdapter(BaseCourseAdapter):
         """
         if timeout_ms <= 0:
             raise ValueError(f"timeout_ms 必须为正数：{timeout_ms}")
-        locator = await self._locate(page, lesson)
+        # T23：定位回退链 id → sort_no → 序号 → 重采目录（reload/重绘后旧身份会失效）。
+        locator, effective_lesson, locate_tier = await self._locate_with_fallback(page, lesson)
         if locator is None:
             raise WisdomLessonNotFoundError(
                 f"wisdom 目录里找不到课时：{lesson.title!r}"
-                f"（lesson_id={lesson.lesson_id} sort_no={lesson.sort_no} index={lesson.index}）"
+                f"（lesson_id={lesson.lesson_id} sort_no={lesson.sort_no} index={lesson.index}；"
+                f"已回退 {LOCATE_BY_ID}/{LOCATE_BY_SORT}/{LOCATE_BY_INDEX} 三级并重采目录"
+                "（含展开折叠/滚动到列表），仍定位不到节点；"
+                f"判定级别 {locate_tier}）"
             )
+        lesson = effective_lesson
         if await self.is_active(page, lesson):
             return ActivateOutcome.ALREADY_ACTIVE
         await self.dismiss_known_popups(page, budget_ms=min(CLICK_TIMEOUT_MS, timeout_ms))
