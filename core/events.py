@@ -33,10 +33,13 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 __all__ = [
     "EVENT_ADAPTER",
     "EVENT_KINDS",
+    "AccountDetected",
     "AuthProbe",
     "CallbackSink",
     "CatalogDetected",
     "CourseDone",
+    "CourseListEvent",
+    "CourseSummary",
     "Event",
     "EventKind",
     "EventSink",
@@ -106,7 +109,9 @@ class EventKind(StrEnum):
 
     SESSION_STARTED = "session.started"
     AUTH_PROBE = "auth.probe"
+    ACCOUNT_DETECTED = "account.detected"
     CATALOG_DETECTED = "catalog.detected"
+    COURSE_LIST = "course.list"
     LESSON_START = "lesson.start"
     LESSON_PROGRESS = "lesson.progress"
     LESSON_RETRY = "lesson.retry"
@@ -156,6 +161,21 @@ class AuthProbe(Event):
     note: str | None = None
 
 
+class AccountDetected(Event):
+    """首页读到的当前登录账号（T28：界面至少要能显示「当前是谁」）。
+
+    T28 的**可选加法**事件：读不到某个字段就是 ``None``（不猜、不拿空串冒充）。
+    ``logged_in`` 是「这次判定算不算已登录」：读到昵称，或登录探针明确落在业务域，
+    都算已登录；判不出来又什么都没读到才发 ``logged_in=False``。
+    """
+
+    kind: Literal["account.detected"] = "account.detected"
+    display_name: str | None = None
+    school: str | None = None
+    avatar_url: str | None = None
+    logged_in: bool = True
+
+
 class CatalogDetected(Event):
     """课型识别 + 目录采集完成（需求 B2/B3）。
 
@@ -175,6 +195,43 @@ class CatalogDetected(Event):
     completed_count: int = Field(default=0, ge=0)
     #: 本次计划要跑的课时数（0 = 没提供，UI 退回 lesson_count - completed_count）。
     pending_count: int = Field(default=0, ge=0)
+
+
+class CourseSummary(BaseModel):
+    """首页上的一门课（``course.list`` 的列表元素，T28）。
+
+    和 :class:`core.diagnose.course_list.CourseCard` 的区别：那是**解析层**的完整卡片
+    （带 ``index`` / ``href`` / ``progress_raw`` 等证据字段），这里是**事件层**的最小可
+    序列化子集——只留界面要显示的东西，JSONL 落盘与跨进程重放都靠它。
+
+    Attributes:
+        name: 课程名（已压空白、去首尾书名号）。
+        partition: 分区名（共享课 / 翻转课 / AI智课 / 兴趣课 / 智慧课程 / 未分区）。
+        progress: 平台进度百分比 0~100；读不到是 ``None``（不用 0 冒充）。
+        entry_url: 可直接打开的学习页 URL；卡片没带链接时是 ``None``。
+        source_url: 这张卡是在哪个页面被采到的（学生端首页，已脱敏）。
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    partition: str
+    progress: float | None = Field(default=None, ge=0.0, le=100.0)
+    entry_url: str | None = None
+    source_url: str | None = None
+
+
+class CourseListEvent(Event):
+    """首页课程列表采集结果（T28：课程页据此渲染真实卡片）。
+
+    空列表是**有效结论**（「首页 5 个分区里没有你的课」），不是「没采到」；
+    「没采到」由 ``source`` / 上层提示区分。
+    """
+
+    kind: Literal["course.list"] = "course.list"
+    courses: list[CourseSummary] = Field(default_factory=list)
+    #: 采集来源（页面 URL 或其脱敏形式）；判不出来是 ``None``。
+    source: str | None = None
 
 
 class LessonStart(Event):
@@ -291,7 +348,9 @@ class RunFinished(Event):
 EventUnion = Annotated[
     SessionStarted
     | AuthProbe
+    | AccountDetected
     | CatalogDetected
+    | CourseListEvent
     | LessonStart
     | LessonProgress
     | LessonRetry

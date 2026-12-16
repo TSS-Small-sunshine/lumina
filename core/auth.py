@@ -24,6 +24,16 @@ M0 **不做登录自动化**（不填账号密码、不点提交）：只负责�
 :func:`save_login_state` 这个便利函数：调用方在 ``wait_for_login`` / ``probe_login``
 判定已登录后，**立即** ``await save_login_state(session)``（等价于
 ``await session.save_state()``），把登录态导出成 ``storage_state`` JSON。
+
+T28 追加**读账号**（界面至少要能显示「当前是谁」）：
+
+* :func:`read_account` 是异步入口，先在页面里跑 :data:`ACCOUNT_JS`（真机主路径，
+  1 MB 的首页 HTML 不用整份回 Python 再解析），脚本不可用/没命中时退回
+  ``page.content()`` + :func:`parse_account_html`；
+* 解析/归一化全是纯函数（:func:`normalize_account` / :func:`parse_account_html`），
+  离线快照与单测走这条路；
+* **读不到就是 ``None``**：不拿空串、不拿「同学」之类的兜底文案冒充真名；
+* 昵称原文只给界面用，日志/诊断包一律用 :func:`mask_name` 脱敏后的 ``masked``。
 """
 
 from __future__ import annotations
@@ -32,20 +42,27 @@ import asyncio
 import inspect
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Final
+from html import unescape
+from html.parser import HTMLParser
+from typing import Any, Final
 from urllib.parse import urlsplit
 
 __all__ = [
+    "ACCOUNT_AVATAR_SELECTORS",
+    "ACCOUNT_JS",
+    "ACCOUNT_NAME_SELECTORS",
+    "ACCOUNT_SCHOOL_SELECTORS",
     "DEFAULT_LOGIN_POLL_S",
     "DEFAULT_LOGIN_TIMEOUT_S",
     "DEFAULT_PROBE_TIMEOUT_MS",
     "DEFAULT_SETTLE_S",
     "LOGIN_HOSTS",
     "STUDENT_HOME_URL",
+    "AccountInfo",
     "LoginProbe",
     "LoginState",
     "LoginTimeoutError",
@@ -53,7 +70,12 @@ __all__ = [
     "host_of",
     "is_login_url",
     "is_platform_url",
+    "mask_name",
+    "normalize_account",
+    "normalize_avatar_url",
+    "parse_account_html",
     "probe_login",
+    "read_account",
     "save_login_state",
     "wait_for_login",
 ]
@@ -229,6 +251,373 @@ async def probe_login(
         reason = f"打开 {url} 失败（{type(goto_error).__name__}: {goto_error}）"
         evidence = f"{reason}；{evidence}"
     return LoginProbe(state=state, url=current, evidence=evidence, elapsed_s=elapsed)
+
+#: 账号昵称的 class 候选（**按优先级**排：真机 DOM 命中的排前面，其余是历史/兜底类名）。
+#: 真机证据（2026-12-15 首页快照）：``<span class="user-logo_name">陈泽源</span>``。
+ACCOUNT_NAME_SELECTORS: Final = (
+    "user-logo_name",
+    "userName",
+    "user-name",
+    "nickName",
+    "nikeName",
+    "screenName",
+)
+#: 学校名的 class 候选；真机：``<span class="header-content_schInfo">福建农业职业技术学院</span>``。
+ACCOUNT_SCHOOL_SELECTORS: Final = (
+    "header-content_schInfo",
+    "schInfo",
+    "schoolName",
+    "school-name",
+)
+#: 头像的 class 候选（命中 ``<img>`` 后取 ``src``）；真机：``<img class="header-content_schImage">``。
+ACCOUNT_AVATAR_SELECTORS: Final = (
+    "header-content_schImage",
+    "userLogo",
+    "headImg",
+    "avatar",
+)
+
+#: 浏览器里读账号的脚本（真机主路径：1 MB 的首页 HTML 不必整份回 Python）。
+#: 返回 ``{display_name, school, avatar_url, source}``，任何一项没读到就是 ``null``。
+ACCOUNT_JS: Final = """
+() => {
+  const groups = {
+    name: [".user-logo_name", ".userName", ".user-name", ".nickName", ".nikeName",
+           ".screenName", "[class*=userName]", "[class*=user-name]"],
+    school: [".header-content_schInfo", ".schInfo", ".schoolName", ".school-name",
+             "[class*=schInfo]", "[class*=schoolName]"],
+    avatar: ["img.header-content_schImage", ".userLogo img", "img.headImg",
+             "img[class*=avatar]"],
+  };
+  const clean = (value) => (value || "").replace(/\\s+/g, " ").trim();
+  const pick = (selectors) => {
+    for (const selector of selectors) {
+      const node = document.querySelector(selector);
+      if (node) return { node: node, selector: selector };
+    }
+    return null;
+  };
+  const name = pick(groups.name);
+  const school = pick(groups.school);
+  const avatar = pick(groups.avatar);
+  const hits = [name, school, avatar].filter(Boolean).map((hit) => hit.selector);
+  return {
+    display_name: name ? clean(name.node.textContent) : null,
+    school: school ? clean(school.node.textContent) : null,
+    avatar_url: avatar ? (avatar.node.getAttribute("src") || "") : null,
+    source: hits.length ? "js:" + hits.join("+") : null,
+  };
+}
+"""
+
+#: 自闭合标签（解析 HTML 片段时用来算元素深度；与 course_list 里的那份同语义）。
+_VOID_TAGS: Final = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AccountInfo:
+    """首页上读到的当前账号（T28：界面上至少要能显示「当前是谁」）。
+
+    每个字段都可能读不到，**读不到就是 ``None``**（不拿空串 / 「同学」这类兜底文案冒充）。
+
+    Attributes:
+        display_name: 昵称原文（只给界面用，落日志请用 :attr:`masked`）。
+        school: 学校名（平台首页顶部那个 ``header-content_schInfo``）。
+        avatar_url: 头像地址（http/https；``//image...`` 会补成 ``https:``）。
+        masked: 昵称脱敏串（日志 / 诊断包用；构造时按 :func:`mask_name` 自动补）。
+        source: 证据：哪个选择器命中的（``js:user-logo_name+...`` / ``html:...``）。
+    """
+
+    display_name: str | None = None
+    school: str | None = None
+    avatar_url: str | None = None
+    masked: str | None = None
+    source: str | None = None
+
+    def __post_init__(self) -> None:
+        """昵称在，脱敏串就顺手补上（frozen dataclass 只能这样改自己）。"""
+        if self.masked is None and self.display_name:
+            object.__setattr__(self, "masked", mask_name(self.display_name))
+
+    @property
+    def has_data(self) -> bool:
+        """三件套里读到了任意一项（用于区分「读到了」和「什么都没读到」）。"""
+        return any((self.display_name, self.school, self.avatar_url))
+
+    @property
+    def logged_in(self) -> bool:
+        """读到昵称就算已登录（其余字段单独出现不足以证明登录态）。"""
+        return bool(self.display_name)
+
+    def describe(self) -> str:
+        """一行摘要（**脱敏**：昵称用 ``masked``，可直接进日志/诊断包）。"""
+        if not self.has_data:
+            return "未读到账号信息"
+        parts: list[str] = []
+        if self.masked:
+            parts.append(self.masked)
+        if self.school:
+            parts.append(self.school)
+        if self.avatar_url:
+            parts.append("有头像")
+        return " · ".join(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON 视图（``display_name`` 用脱敏串：这个字典会进诊断包）。"""
+        return {
+            "masked": self.masked,
+            "school": self.school,
+            "has_avatar": bool(self.avatar_url),
+            "source": self.source,
+        }
+
+
+def mask_name(name: str | None) -> str | None:
+    """昵称脱敏：留首字，其余换成 ``*``（``陈泽源`` → ``陈**``）；空值返回 ``None``。"""
+    text = (name or "").strip()
+    if not text:
+        return None
+    if len(text) == 1:
+        return f"{text}*"
+    return text[0] + "*" * (len(text) - 1)
+
+
+def _clean_optional(value: object) -> str | None:
+    """任意值 → 压空白后的非空字符串；不是字符串 / 空串返回 ``None``。"""
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())
+    return text or None
+
+
+def normalize_avatar_url(value: object) -> str | None:
+    """头像地址归一：``//`` 补 ``https:``；只认 http(s)，其它（data:/相对路径）返回 ``None``。"""
+    if not isinstance(value, str):
+        return None
+    text = unescape(value.strip())
+    if not text:
+        return None
+    if text.startswith("//"):
+        text = f"https:{text}"
+    if not text.lower().startswith(("http://", "https://")):
+        return None
+    return text
+
+
+def normalize_account(raw: object, *, source: str | None = None) -> AccountInfo:
+    """把 ``ACCOUNT_JS`` / :class:`_AccountParser` 的原始字典收成 :class:`AccountInfo`。
+
+    Args:
+        raw: 形如 ``{"display_name": "陈泽源", "school": "...", "avatar_url": "..."}``；
+            不是映射（``None``、字符串、页面返回的怪东西）一律当「什么都没读到」。
+        source: 调用方给的证据串；``raw`` 里自带的 ``source`` 优先。
+
+    Returns:
+        归一化后的账号信息（字段读不到就是 ``None``）。
+    """
+    if not isinstance(raw, Mapping):
+        return AccountInfo()
+    return AccountInfo(
+        display_name=_clean_optional(raw.get("display_name")),
+        school=_clean_optional(raw.get("school")),
+        avatar_url=normalize_avatar_url(raw.get("avatar_url")),
+        source=_clean_optional(raw.get("source")) or _clean_optional(source),
+    )
+
+
+def _matched_token(classes: list[str], tokens: tuple[str, ...]) -> str | None:
+    """命中的 class token（按 ``tokens`` 的**优先级**取第一个，不是文档顺序）。"""
+    for token in tokens:
+        if token in classes:
+            return token
+    return None
+
+
+def _first_found(found: Mapping[str, str], tokens: tuple[str, ...]) -> str | None:
+    """按优先级取第一个有值的 token。"""
+    for token in tokens:
+        value = found.get(token)
+        if value:
+            return value
+    return None
+
+
+class _AccountParser(HTMLParser):
+    """从首页 HTML 片段里抠账号三件套（容错：标签不闭合也不崩）。
+
+    只记录「命中的 token → 值」，最后再由调用方按优先级取；这样即使低优先级选择器
+    在文档里更靠前，也不会顶掉真机那个 ``user-logo_name``。
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.found: dict[str, str] = {}
+        self._stack: list[str] = []
+        self._capture: tuple[str, int, str] | None = None
+        self._parts: list[str] = []
+
+    def _finish_capture(self) -> None:
+        """收一段文本（空文本不落，避免把空 div 记成「读到了」）。"""
+        capture, self._capture = self._capture, None
+        if capture is None:
+            return
+        _kind, _depth, token = capture
+        text = " ".join("".join(self._parts).split())
+        self._parts = []
+        if text and token not in self.found:
+            self.found[token] = text
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {name: (value or "") for name, value in attrs}
+        classes = attr_map.get("class", "").split()
+        if tag not in _VOID_TAGS:
+            self._stack.append(tag)
+        depth = len(self._stack)
+        if tag == "img":
+            token = _matched_token(classes, ACCOUNT_AVATAR_SELECTORS)
+            src = attr_map.get("src", "").strip()
+            if token and src and token not in self.found:
+                self.found[token] = src
+        if self._capture is not None:
+            return
+        token = _matched_token(classes, ACCOUNT_NAME_SELECTORS)
+        if token:
+            self._capture = ("name", depth, token)
+            return
+        token = _matched_token(classes, ACCOUNT_SCHOOL_SELECTORS)
+        if token:
+            self._capture = ("school", depth, token)
+
+    def close(self) -> None:
+        """EOF 收尾：标签没闭合也把已经读到的文本收下来（不丢数据、也不抛错）。"""
+        super().close()
+        self._finish_capture()
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag in _VOID_TAGS:
+            return
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _VOID_TAGS or tag not in self._stack:
+            return
+        while self._stack:
+            popped = self._stack.pop()
+            if self._capture is not None and len(self._stack) < self._capture[1]:
+                self._finish_capture()
+            if popped == tag:
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self._capture is not None:
+            self._parts.append(data)
+
+
+def parse_account_html(html: str) -> AccountInfo:
+    """纯函数：首页 HTML → :class:`AccountInfo`（离线快照 / 回放 / 单测走这条路）。
+
+    选择器优先级与 :data:`ACCOUNT_JS` 一致；三个字段都没命中时 ``source`` 也是 ``None``。
+
+    Args:
+        html: 学生端首页 HTML（``page.content()`` 或快照 ``page.html``）。
+
+    Returns:
+        账号信息；读不到就是全 ``None``（不抛错）。
+    """
+    parser = _AccountParser()
+    parser.feed(html or "")
+    parser.close()
+    found = parser.found
+    tokens = [
+        token
+        for token in (
+            *ACCOUNT_NAME_SELECTORS,
+            *ACCOUNT_SCHOOL_SELECTORS,
+            *ACCOUNT_AVATAR_SELECTORS,
+        )
+        if token in found
+    ]
+    source = f"html:{'+'.join(tokens)}" if tokens else None
+    return normalize_account(
+        {
+            "display_name": _first_found(found, ACCOUNT_NAME_SELECTORS),
+            "school": _first_found(found, ACCOUNT_SCHOOL_SELECTORS),
+            "avatar_url": _first_found(found, ACCOUNT_AVATAR_SELECTORS),
+        },
+        source=source,
+    )
+
+
+async def _read_account_js(page: object) -> AccountInfo:
+    """在页面里跑 :data:`ACCOUNT_JS`（页面不支持 / 报错都只当「没读到」）。"""
+    evaluator = getattr(page, "evaluate", None)
+    if not callable(evaluator):
+        return AccountInfo()
+    try:
+        raw = evaluator(ACCOUNT_JS)
+        if inspect.isawaitable(raw):
+            raw = await raw
+    except Exception as err:
+        LOGGER.debug("页面里读账号失败（改用 HTML 兜底）：%s", err)
+        return AccountInfo()
+    return normalize_account(raw)
+
+
+async def _page_content(page: object) -> str:
+    """读整页 HTML（读不到返回空串，不抛）。"""
+    getter = getattr(page, "content", None)
+    if not callable(getter):
+        return ""
+    try:
+        html = getter()
+        if inspect.isawaitable(html):
+            html = await html
+    except Exception as err:
+        LOGGER.debug("读取页面 HTML 失败（忽略）：%s", err)
+        return ""
+    return html if isinstance(html, str) else ""
+
+
+async def read_account(page: object) -> AccountInfo:
+    """读当前登录账号（昵称 / 学校 / 头像）；读不到就是 ``None``，**不猜**。
+
+    两条路（真机主路径优先）：
+
+    1. ``page.evaluate(ACCOUNT_JS)``：页面里直接查，1 MB 的首页 HTML 不必回 Python；
+    2. JS 不可用 / 没命中时，退回 ``page.content()`` + :func:`parse_account_html`。
+
+    Args:
+        page: Playwright ``Page``（单测可传只实现 ``evaluate`` / ``content`` 的假对象）。
+
+    Returns:
+        :class:`AccountInfo`（三件套都可能为 ``None``）；任何异常都不外抛。
+    """
+    js_info = await _read_account_js(page)
+    if js_info.has_data:
+        return js_info
+    html = await _page_content(page)
+    if not html:
+        return js_info
+    html_info = parse_account_html(html)
+    return html_info if html_info.has_data else js_info
 
 
 async def wait_for_login(

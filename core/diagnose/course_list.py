@@ -3,8 +3,8 @@
 真机事实（2026-12-15 首页快照 ``_诊断/probe-20261215-205132``）：
 
 * 学生端首页是 qiankun 微前端壳，分区容器用固定 id：``#sharingClassed``（共享课）、
-  ``#flipLessoned``（翻转课）、``#agentCoursed``（AI智课）、
-  ``#interestingClassed``（兴趣课）、``#aiCoursed``（智慧课程）；
+  ``#flipLessoned``（翻转课）、``#agentCourseed``（AI智课）、
+  ``#interestingClassed``（兴趣课）、``#aiCourseed``（智慧课程）；
 * 课程卡结构：``ul.datalist > div.hoverList > dl``，封面在 ``dd .dd-in``，文字区在
   ``dt.item-left-course``：课名 ``.courseName``、进度 ``.processNum``（文本形如
   ``100.0%``）、右侧菜单 ``.right-item-course a[href]``；
@@ -21,6 +21,9 @@
    :class:`CourseCard`（真机主路径，避免 Python 侧再解析 1 MB HTML）；
 3. :func:`select_course` 按课程名/序号选目标（唯一匹配才通过，避免点错课）；
 4. :func:`extract_entry_url` 从卡片链接里挖出真正的学习页 URL（``fromUrl`` 参数）。
+5. :func:`detect_courses` 是**真机主路径**的异步入口：``page.evaluate(COURSE_LIST_JS)``
+   取结构化行 → :func:`normalize_course_rows`；脚本不可用（离线快照 / 页面被关）时
+   退回 ``page.content()`` + :func:`parse_course_list`，两条路都走同一套纯函数。
 
 ``COURSE_LIST_JS`` 是同一套选择的浏览器版（真机主路径）：它会顺手给每张卡片打上
 ``data-lumina-card`` 属性，Python 侧可以直接点 ``[data-lumina-card="i"]``，
@@ -33,6 +36,8 @@
 
 from __future__ import annotations
 
+import inspect
+import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -57,6 +62,7 @@ __all__ = [
     "CourseList",
     "CourseSelectionError",
     "PartitionSummary",
+    "detect_courses",
     "extract_entry_url",
     "normalize_course_rows",
     "parse_course_cards",
@@ -65,12 +71,16 @@ __all__ = [
 ]
 
 #: 首页 5 个分区的容器 id → 分区名（真机 DOM 实测；顺序即页面展示顺序）。
+#:
+#: **拼写坑（T28 修正）**：真机首页用的是 ``agentCourseed`` / ``aiCourseed``（多一个 e），
+#: 老代码写成 ``agentCoursed`` / ``aiCoursed``，导致「AI智课」「智慧课程」两个分区**永远**
+#: 匹配不上（空分区看不出来，一有课就少课）。改 id 时同步改 :data:`COURSE_LIST_JS`。
 PARTITION_IDS: Final = (
     ("sharingClassed", "共享课"),
     ("flipLessoned", "翻转课"),
-    ("agentCoursed", "AI智课"),
+    ("agentCourseed", "AI智课"),
     ("interestingClassed", "兴趣课"),
-    ("aiCoursed", "智慧课程"),
+    ("aiCourseed", "智慧课程"),
 )
 _PARTITION_BY_ID: Final = dict(PARTITION_IDS)
 _PARTITION_ORDER: Final = {name: index for index, (_id, name) in enumerate(PARTITION_IDS)}
@@ -120,15 +130,17 @@ _STUDY_PATH_HINTS: Final = ("/study/index", "/study/", "/video/", "/course/")
 #: 卡片链接里的 ``fromUrl`` 参数（真机：成绩分析链接嵌套学习页）。
 _FROM_URL_KEYS: Final = ("fromurl=", "from_url=")
 
+LOGGER = logging.getLogger(__name__)
+
 #: 浏览器版课程卡抽取：返回结构化行 + 给卡片打 ``data-lumina-card`` 便于点击。
 COURSE_LIST_JS: Final = """
 () => {
   const partitions = [
     ["sharingClassed", "共享课"],
     ["flipLessoned", "翻转课"],
-    ["agentCoursed", "AI智课"],
+    ["agentCourseed", "AI智课"],
     ["interestingClassed", "兴趣课"],
-    ["aiCoursed", "智慧课程"],
+    ["aiCourseed", "智慧课程"],
   ];
   const nameSelectors = [".courseName", ".course-name", ".course-title"];
   const progressSelectors = [".processNum", ".process-num", ".progress-num"];
@@ -604,6 +616,73 @@ def parse_course_list(html: str) -> CourseList:
 def parse_course_cards(html: str) -> tuple[CourseCard, ...]:
     """只要课程卡的便捷入口。"""
     return parse_course_list(html).cards
+
+
+async def _evaluate_rows(page: object) -> list[Mapping[str, Any]] | None:
+    """在页面里跑 ``COURSE_LIST_JS`` 取结构化行；跑不了（无 evaluate / 抛错 / 返回怪值）
+    返回 ``None``，由调用方决定要不要退回 HTML 解析。
+
+    Note:
+        **空列表不算失败**：它表示「首页这 5 个分区里确实没有课」，是有效结论。
+    """
+    evaluator = getattr(page, "evaluate", None)
+    if not callable(evaluator):
+        return None
+    try:
+        rows = evaluator(COURSE_LIST_JS)
+        if inspect.isawaitable(rows):
+            rows = await rows
+    except Exception as err:
+        LOGGER.debug("页面里抽取课程卡失败（改用 HTML 兜底）：%s", err)
+        return None
+    if not isinstance(rows, (list, tuple)):
+        return None
+    return [row for row in rows if isinstance(row, Mapping)]
+
+
+async def _page_html(page: object) -> str:
+    """读整页 HTML（读不到返回空串，不抛）。"""
+    getter = getattr(page, "content", None)
+    if not callable(getter):
+        return ""
+    try:
+        html = getter()
+        if inspect.isawaitable(html):
+            html = await html
+    except Exception as err:
+        LOGGER.debug("读取页面 HTML 失败（忽略）：%s", err)
+        return ""
+    return html if isinstance(html, str) else ""
+
+
+async def detect_courses(
+    page: object, *, allow_html_fallback: bool = True
+) -> tuple[CourseCard, ...]:
+    """真机主路径：从学生端首页读出课程卡（T28 课程页的数据源）。
+
+    两步：
+
+    1. ``page.evaluate(COURSE_LIST_JS)`` 直接拿结构化行 → :func:`normalize_course_rows`
+       （1 MB 的首页 HTML 不用整份回 Python）；
+    2. 脚本不可用 / 抛错时，若 ``allow_html_fallback`` 为真，退回 ``page.content()`` +
+       :func:`parse_course_cards`（离线快照、回放、单测都走这条路）。
+
+    Args:
+        page: Playwright ``Page``（单测可传只实现 ``evaluate`` / ``content`` 的假对象）。
+        allow_html_fallback: 脚本不可用时是否退回 HTML 解析。
+
+    Returns:
+        课程卡元组（按分区顺序）；没有课 / 两条路都失败都返回 ``()``，不抛错。
+    """
+    rows = await _evaluate_rows(page)
+    if rows is not None:
+        return normalize_course_rows(rows)
+    if not allow_html_fallback:
+        return ()
+    html = await _page_html(page)
+    if not html:
+        return ()
+    return parse_course_cards(html)
 
 
 def select_course(

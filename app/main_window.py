@@ -15,6 +15,14 @@
 内核装配（T25 M3-a）：主窗口持有 :class:`app.bus.EventBus` 与**懒创建**的
 :class:`app.runner_worker.RunnerWorker`（第一次点运行页的「开始」才建线程），
 把 bus 传给运行页；关窗时先请 worker 停止并有限等待，避免 QThread 被强杀。
+
+T28 追加两件事：
+
+1. **侧栏底部的当前账号卡**（``addUserCard``）：昵称首字母圆形头像 + 昵称 + 学校，
+   订阅 ``account.detected`` 实时更新，没读到就显示「未登录 / 未检测」（不编假名字）；
+2. 课程页的「用这门课开始」→ 把学习页 URL 写进设置页（改动即落盘）并切到运行页，
+   **不自动开跑**；课程页的「刷新课程列表」与运行页共用同一个 worker，靠
+   ``RunnerWorker.mode`` 让两页的 ``failed`` / ``started`` 互不串台。
 """
 
 from __future__ import annotations
@@ -43,6 +51,14 @@ THEME_SHORTCUT = "Ctrl+J"
 
 #: 默认窗口尺寸（原型截图 1440×1000 按 1180×800 收，留出侧栏与标题栏）
 WINDOW_SIZE = (1180, 800)
+
+#: 侧栏底部账号卡的导航键（qfluentwidgets 用来注册这一项，不能和页面 page_id 撞）。
+ACCOUNT_ROUTE_KEY = "LuminaAccountCard"
+#: 没读到账号时的展示文案（不猜、不编一个假名字）。
+ACCOUNT_UNKNOWN_TITLE = "未登录"
+ACCOUNT_UNKNOWN_SUBTITLE = "未检测到账号"
+#: 头像占位（qfluentwidgets 的 AvatarWidget 会把首字母画在圆形底上）。
+ACCOUNT_UNKNOWN_AVATAR = "?"
 
 
 class MainWindow(FluentWindow):
@@ -74,6 +90,7 @@ class MainWindow(FluentWindow):
         self.bus = bus if bus is not None else EventBus(self)
         self._worker_factory = worker_factory
         self._worker: Any = None
+        self._config_path = config_path
 
         self.run_page = RunPage(
             self,
@@ -81,7 +98,12 @@ class MainWindow(FluentWindow):
             worker_factory=self._ensure_worker,
             config_path=config_path,
         )
-        self.courses_page = CoursesPage(self)
+        self.courses_page = CoursesPage(
+            self,
+            bus=self.bus,
+            worker_factory=self._ensure_worker,
+            config_path=config_path,
+        )
         self.library_page = LibraryPage(self)
         self.settings_page = SettingsPage(self, config_path=config_path)
         self.about_page = AboutPage(self)
@@ -93,6 +115,18 @@ class MainWindow(FluentWindow):
             self.about_page,
         ]
         self._setup_navigation()
+
+        # T28：课程页「用这门课开始」→ 写配置 + 切到运行页（**不自动开跑**）
+        self.courses_page.start_course_requested.connect(self._on_course_chosen)
+        self.courses_page.add_course_requested.connect(
+            lambda: self.switch_to(self.settings_page)
+        )
+        # T28：侧栏底部的「当前账号」卡（昵称首字母头像 + 昵称 + 学校）
+        #: 最近一次读到的账号（None = 还没读到；测试/调试看这里）
+        self.account_name: str | None = None
+        self.account_school: str | None = None
+        self.account_card = self._create_account_card()
+        self.bus.subscribe(self._on_event)
 
         self._theme_button = self._create_theme_button()
         self._theme_shortcut = QShortcut(QKeySequence(THEME_SHORTCUT), self)
@@ -141,6 +175,79 @@ class MainWindow(FluentWindow):
         # 同步侧栏选中态：FluentWindow 只在点导航时自己同步，程序化切页得手动来
         self.navigationInterface.setCurrentItem(target.objectName())
         return self.stackedWidget.currentWidget()
+
+    # ---------- 当前账号（T28） ----------
+
+    def _create_account_card(self) -> Any:
+        """侧栏底部的账号卡：昵称首字母圆形头像 + 昵称 + 学校（点一下去设置页）。
+
+        用 qfluentwidgets 的 ``addUserCard``：它本身就是「头像 + 标题 + 副标题」的导航位，
+        折叠侧栏时会自动缩成头像。没读到账号时显示「未登录 / 未检测」。
+        """
+        card = self.navigationInterface.addUserCard(
+            ACCOUNT_ROUTE_KEY,
+            title=ACCOUNT_UNKNOWN_TITLE,
+            subtitle=ACCOUNT_UNKNOWN_SUBTITLE,
+            onClick=lambda: self.switch_to(self.settings_page),
+            position=NavigationItemPosition.BOTTOM,
+        )
+        card.setName(ACCOUNT_UNKNOWN_AVATAR)
+        card.setToolTip("当前登录账号；点一下去设置页的「账号与凭证」")
+        return card
+
+    def _on_event(self, event: object) -> None:
+        """主窗口只关心 ``account.detected``（其余事件由运行页 / 课程页自己处理）。"""
+        if str(getattr(event, "kind", "") or "") != "account.detected":
+            return
+        try:
+            self.update_account(
+                str(getattr(event, "display_name", "") or "").strip() or None,
+                str(getattr(event, "school", "") or "").strip() or None,
+                bool(getattr(event, "logged_in", True)),
+            )
+        except Exception:  # 账号展示再出问题也不该拖垮窗口
+            return
+
+    def update_account(
+        self,
+        display_name: str | None,
+        school: str | None = None,
+        logged_in: bool = True,
+    ) -> None:
+        """把账号信息写进侧栏卡（读不到昵称就显示「未登录 / 未检测」）。
+
+        Args:
+            display_name: 昵称原文；``None`` = 没读到。
+            school: 学校名；``None`` = 没读到。
+            logged_in: 登录探针的判定（决定副标题文案）。
+        """
+        self.account_name = display_name
+        self.account_school = school
+        if display_name:
+            self.account_card.setName(display_name)
+            self.account_card.setTitle(display_name)
+            self.account_card.setSubtitle(school or "已登录")
+            return
+        self.account_card.setName(ACCOUNT_UNKNOWN_AVATAR)
+        self.account_card.setTitle(ACCOUNT_UNKNOWN_TITLE if not logged_in else "未检测到账号")
+        self.account_card.setSubtitle(school or ACCOUNT_UNKNOWN_SUBTITLE)
+
+    # ---------- 课程页 → 运行页（T28） ----------
+
+    def _on_course_chosen(self, entry_url: str) -> None:
+        """「用这门课开始」：把链接同步进设置页（改动即落盘）并切到运行页。
+
+        **不自动开跑**：是否开始由用户在运行页点「开始」决定（避免误点就开始刷课时）。
+        """
+        url = (entry_url or "").strip()
+        if not url:
+            return
+        self.settings_page.course_url_input.setText(url)  # 设置页 textChanged → 落盘
+        self.switch_to(self.run_page)
+        self.run_page.log_panel.append(
+            "info", f"已选课程链接：{url}（点「开始」开跑）"
+        )
+
 
     def toggle_theme(self) -> None:
         """浅/深主题切换（标题栏按钮、Ctrl+J 或设置页开关）。"""
@@ -211,4 +318,13 @@ class MainWindow(FluentWindow):
         super().closeEvent(event)
 
 
-__all__ = ["APP_TITLE", "MainWindow", "THEME_SHORTCUT", "WINDOW_SIZE"]
+__all__ = [
+    "ACCOUNT_ROUTE_KEY",
+    "ACCOUNT_UNKNOWN_AVATAR",
+    "ACCOUNT_UNKNOWN_SUBTITLE",
+    "ACCOUNT_UNKNOWN_TITLE",
+    "APP_TITLE",
+    "MainWindow",
+    "THEME_SHORTCUT",
+    "WINDOW_SIZE",
+]

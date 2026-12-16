@@ -1,13 +1,18 @@
-"""登录态探针单测：用假 Page 验证三种判定与有限等待超时（不碰浏览器、不联网）。"""
+"""登录态探针 + 账号读取单测：假 Page 验证判定/超时/账号解析（不碰浏览器、不联网）。"""
 
 from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from core.auth import (
+    ACCOUNT_JS,
     DEFAULT_LOGIN_TIMEOUT_S,
     LOGIN_HOSTS,
     STUDENT_HOME_URL,
+    AccountInfo,
     LoginProbe,
     LoginState,
     LoginTimeoutError,
@@ -15,7 +20,12 @@ from core.auth import (
     host_of,
     is_login_url,
     is_platform_url,
+    mask_name,
+    normalize_account,
+    normalize_avatar_url,
+    parse_account_html,
     probe_login,
+    read_account,
     wait_for_login,
 )
 
@@ -234,3 +244,191 @@ async def test_broken_page_does_not_crash_probe() -> None:
     probe = await probe_login(BrokenPage(), settle_s=0)
     assert probe.state is LoginState.UNKNOWN
     assert probe.url == ""
+#: 真机首页快照（截自 _诊断/probe-20261215-205132/page.html）：顶部账号区 + 课程分区。
+HOMEPAGE_FIXTURE = Path(__file__).parent / "fixtures" / "homepage_20261215.html"
+
+
+# ---------- 账号读取（T28：界面至少要能显示「当前是谁」）----------
+
+
+def test_mask_name_keeps_first_char_only() -> None:
+    """昵称脱敏：留首字，其余换 *（日志/诊断包只用这份）。"""
+    assert mask_name("陈泽源") == "陈**"
+    assert mask_name("陈泽") == "陈*"
+    assert mask_name("陈") == "陈*"
+    assert mask_name("  ") is None
+    assert mask_name(None) is None
+
+
+def test_normalize_avatar_url_accepts_only_http_images() -> None:
+    """头像地址：``//`` 补 https；data:/相对路径/空值都返回 None。"""
+    assert normalize_avatar_url("//image.zhihuishu.com/a.png") == "https://image.zhihuishu.com/a.png"
+    assert normalize_avatar_url("https://image.zhihuishu.com/a.png") == (
+        "https://image.zhihuishu.com/a.png"
+    )
+    assert normalize_avatar_url("data:image/png;base64,AAA") is None
+    assert normalize_avatar_url("/static/a.png") is None
+    assert normalize_avatar_url("") is None
+    assert normalize_avatar_url(None) is None
+    assert normalize_avatar_url(42) is None
+
+
+def test_normalize_account_strips_and_keeps_none_for_missing() -> None:
+    """归一化：压空白、空串当「读不到」、非字符串字段丢弃（不拿空串冒充）。"""
+    info = normalize_account(
+        {
+            "display_name": "  陈泽源 ",
+            "school": " 福建农业职业技术学院  ",
+            "avatar_url": "https://image.zhihuishu.com/a.png",
+            "source": "js:user-logo_name",
+        }
+    )
+    assert info.display_name == "陈泽源"
+    assert info.school == "福建农业职业技术学院"
+    assert info.avatar_url == "https://image.zhihuishu.com/a.png"
+    assert info.masked == "陈**"  # 构造时自动脱敏
+    assert info.source == "js:user-logo_name"
+    assert info.has_data and info.logged_in
+
+    empty = normalize_account({"display_name": "   ", "school": "", "avatar_url": None})
+    assert (empty.display_name, empty.school, empty.avatar_url) == (None, None, None)
+    assert empty.has_data is False and empty.logged_in is False
+    assert empty.masked is None
+    # 页面返回怪值（None / 字符串 / 数字）一律当「什么都没读到」
+    for weird in (None, "oops", 42, []):
+        assert normalize_account(weird).has_data is False
+
+
+def test_parse_account_html_real_markup() -> None:
+    """真机标记：昵称 / 学校 / 头像三件套按选择器优先级解析出来。"""
+    info = parse_account_html(ACCOUNT_HTML)
+    assert info.display_name == "陈泽源"
+    assert info.school == "福建农业职业技术学院"
+    assert info.avatar_url == "https://image.zhihuishu.com/zhs/zd/avatar/202611/x_s2.png"
+    assert info.source == (
+        "html:user-logo_name+header-content_schInfo+header-content_schImage"
+    )
+    assert info.describe() == "陈** · 福建农业职业技术学院 · 有头像"
+    assert info.to_dict()["school"] == "福建农业职业技术学院"
+    assert info.to_dict()["masked"] == "陈**"
+
+
+def test_parse_account_html_priority_beats_document_order() -> None:
+    """低优先级类名在文档里更靠前，也不能顶掉真机的 user-logo_name。"""
+    html = (
+        '<span class="userName">旧版昵称</span>'
+        '<span class="user-logo_name">陈泽源</span>'
+    )
+    assert parse_account_html(html).display_name == "陈泽源"
+    # 只命中低优先级时才用它
+    assert parse_account_html('<span class="userName">旧版昵称</span>').display_name == "旧版昵称"
+
+
+def test_parse_account_html_empty_and_broken() -> None:
+    """空 HTML / 只有空标签 / 标签不闭合：不抛错，读不到就是 None。"""
+    for html in ("", "<html><body>没有账号</body></html>", '<span class="user-logo_name"></span>'):
+        info = parse_account_html(html)
+        assert info.has_data is False
+        assert info.source is None
+        assert info.describe() == "未读到账号信息"
+    # 标签不闭合也照样读到文本（容错解析）
+    assert parse_account_html('<div><span class="user-logo_name">陈泽源').display_name == "陈泽源"
+
+
+def test_parse_account_html_on_real_homepage_fixture() -> None:
+    """真机首页快照（1.2 MB 截出来的片段）：昵称与学校都解析正确。"""
+    html = HOMEPAGE_FIXTURE.read_text(encoding="utf-8")
+    info = parse_account_html(html)
+    assert info.display_name == "陈泽源"
+    assert info.school == "福建农业职业技术学院"
+    assert info.avatar_url is not None and info.avatar_url.endswith("_s2.png")
+
+
+class AccountPage:
+    """假 Page：``evaluate`` 返回固定值（或抛错），``content`` 返回整页 HTML。"""
+
+    def __init__(
+        self,
+        *,
+        evaluated: Any = None,
+        html: str = "",
+        evaluate_error: Exception | None = None,
+        content_error: Exception | None = None,
+    ) -> None:
+        self.evaluated = evaluated
+        self.html = html
+        self.evaluate_error = evaluate_error
+        self.content_error = content_error
+        self.evaluate_calls: list[str] = []
+        self.content_calls = 0
+
+    async def evaluate(self, script: str) -> Any:
+        self.evaluate_calls.append(script)
+        if self.evaluate_error is not None:
+            raise self.evaluate_error
+        return self.evaluated
+
+    async def content(self) -> str:
+        self.content_calls += 1
+        if self.content_error is not None:
+            raise self.content_error
+        return self.html
+
+
+async def test_read_account_uses_page_script() -> None:
+    """主路径：``page.evaluate(ACCOUNT_JS)`` 直接拿三件套，不读整页 HTML。"""
+    page = AccountPage(
+        evaluated={
+            "display_name": " 陈泽源 ",
+            "school": "福建农业职业技术学院",
+            "avatar_url": "https://image.zhihuishu.com/a.png",
+            "source": "js:user-logo_name+header-content_schInfo",
+        },
+        html="<html>不该被读</html>",
+    )
+    info = await read_account(page)
+    assert info == AccountInfo(
+        display_name="陈泽源",
+        school="福建农业职业技术学院",
+        avatar_url="https://image.zhihuishu.com/a.png",
+        masked="陈**",
+        source="js:user-logo_name+header-content_schInfo",
+    )
+    assert page.evaluate_calls == [ACCOUNT_JS]
+    assert page.content_calls == 0
+
+
+async def test_read_account_falls_back_to_html() -> None:
+    """脚本不可用（页面被关）→ 退回 content() 解析，真机快照照样读得出昵称与学校。"""
+    page = AccountPage(
+        html=HOMEPAGE_FIXTURE.read_text(encoding="utf-8"),
+        evaluate_error=RuntimeError("页面已关闭"),
+    )
+    info = await read_account(page)
+    assert info.display_name == "陈泽源"
+    assert info.school == "福建农业职业技术学院"
+    assert info.source is not None and info.source.startswith("html:")
+    assert page.content_calls == 1
+
+
+async def test_read_account_returns_empty_when_nothing_found() -> None:
+    """两条路都读不到：所有字段 None（界面显示「未登录 / 未检测」），不抛错。"""
+    # JS 返回空字典 + HTML 里没有账号区
+    info = await read_account(AccountPage(evaluated={}, html="<html><body>空</body></html>"))
+    assert info == AccountInfo()
+    assert info.has_data is False
+    # 连 content 都读不到 / 页面对象已经什么都不支持
+    assert await read_account(AccountPage(content_error=RuntimeError("boom"))) == AccountInfo()
+    assert await read_account(object()) == AccountInfo()
+
+#: 真机账号区原文（2026-12-15 学生首页）：昵称 span + 学校 span + 头像 img。
+ACCOUNT_HTML = (
+    '<div class="header-content_leftBox">'
+    '<div class="home_table"><span class="header-content_schInfo">福建农业职业技术学院</span></div>'
+    "</div>"
+    '<div class="header-content_rightBox">'
+    '<span class="el-popover__reference-wrapper"><div class="poper_style el-popover__reference">'
+    '<img class="header-content_schImage" src="//image.zhihuishu.com/zhs/zd/avatar/202611/x_s2.png">'
+    '<span class="user-logo_name">陈泽源</span></div></span>'
+    "</div>"
+)

@@ -7,6 +7,9 @@ fixture 按 2026-12-15 真机首页结构写（共享课卡：
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import pytest
 
 from core.diagnose.course_list import (
@@ -14,12 +17,17 @@ from core.diagnose.course_list import (
     CourseCard,
     CourseList,
     CourseSelectionError,
+    detect_courses,
     extract_entry_url,
     normalize_course_rows,
     parse_course_cards,
     parse_course_list,
     select_course,
 )
+
+#: 真机首页快照（2026-12-15，截自 _诊断/probe-20261215-205132/page.html）：
+#: 顶部账号区 + 5 个课程分区，一字未改。该账号名下只有 2 门共享课。
+HOMEPAGE_FIXTURE = Path(__file__).parent / "fixtures" / "homepage_20261215.html"
 
 HOME_HTML = """
 <html><body><div id="student-page">
@@ -182,12 +190,119 @@ def test_extract_entry_url(href: str | None, expected: str | None) -> None:
     assert extract_entry_url(href) == expected
 
 
+# ---------- 真机首页快照（T28：课程页的真实数据源）----------
+
+
+def test_fixture_homepage_parses_two_shared_courses() -> None:
+    """真机快照：共享课分区里就是这 2 门课（其余 4 个分区为空）。"""
+    html = HOMEPAGE_FIXTURE.read_text(encoding="utf-8")
+    courses = parse_course_list(html)
+    assert [card.name for card in courses.cards] == [
+        "舌尖上的云南",
+        "人工智能通识基础（大模型篇）",
+    ]
+    first, second = courses.cards
+    assert (first.partition, first.section_index) == ("共享课", 0)
+    assert first.progress == 100.0 and first.progress_raw == "100.0%"
+    assert first.entry_url is None  # 这张卡的成绩分析链接里没有 fromUrl
+    assert second.progress == 100.0
+    assert second.entry_url == (
+        "https://studywisdomh5.zhihuishu.com/study/index?recruitAndCourseId=4e5a515941514859454a58585c4159465f"
+    )
+    # 5 个分区都在（真机拼写），空分区如实记 0
+    summary = {item.partition: item.card_count for item in courses.partitions}
+    assert summary == {"共享课": 2, "翻转课": 0, "AI智课": 0, "兴趣课": 0, "智慧课程": 0}
+
+
+class _StubPage:
+    """假页面：``evaluate`` 抛错 / 返回固定值，``content`` 返回整页 HTML。"""
+
+    def __init__(
+        self,
+        *,
+        rows: Any = None,
+        html: str = "",
+        evaluate_raises: bool = False,
+        evaluate_calls: list[str] | None = None,
+        content_calls: list[bool] | None = None,
+    ) -> None:
+        self._rows = rows
+        self._html = html
+        self._raises = evaluate_raises
+        self.evaluate_calls = evaluate_calls if evaluate_calls is not None else []
+        self.content_calls = content_calls if content_calls is not None else []
+
+    async def evaluate(self, script: str) -> Any:
+        self.evaluate_calls.append(script)
+        if self._raises:
+            raise RuntimeError("页面被关了")
+        return self._rows
+
+    async def content(self) -> str:
+        self.content_calls.append(True)
+        return self._html
+
+
+async def test_detect_courses_uses_page_rows() -> None:
+    """主路径：``page.evaluate`` 拿到结构化行 → 直接规整，不读整页 HTML。"""
+    page = _StubPage(
+        rows=[
+            {"partition": "共享课", "name": "舌尖上的云南", "progress": "100.0%", "href": None},
+            {
+                "partition": "智慧课程",
+                "name": "人工智能通识基础（大模型篇）",
+                "progress": "",
+                "href": "//stuonline.zhihuishu.com/x?fromUrl=https://studywisdomh5.zhihuishu.com/study/index?id=1",
+            },
+        ]
+    )
+    cards = await detect_courses(page)
+    assert [card.name for card in cards] == ["舌尖上的云南", "人工智能通识基础（大模型篇）"]
+    assert [card.partition for card in cards] == ["共享课", "智慧课程"]
+    assert cards[1].progress is None  # 读不到进度就是 None，不拿 0 冒充
+    assert cards[1].entry_url == "https://studywisdomh5.zhihuishu.com/study/index?id=1"
+    assert page.content_calls == []
+
+
+async def test_detect_courses_falls_back_to_html_on_real_fixture() -> None:
+    """脚本不可用（页面被关 / 离线回放）→ 退回整页 HTML 解析，真机快照照样 2 门课。"""
+    page = _StubPage(
+        html=HOMEPAGE_FIXTURE.read_text(encoding="utf-8"),
+        evaluate_raises=True,
+    )
+    cards = await detect_courses(page)
+    assert [card.name for card in cards] == ["舌尖上的云南", "人工智能通识基础（大模型篇）"]
+    assert [card.partition for card in cards] == ["共享课", "共享课"]
+    assert cards[0].index == 0 and cards[1].index == 1
+    assert page.content_calls == [True]
+
+    # 关掉兜底就只返回空（调用方明确只想走脚本这条路）
+    assert await detect_courses(page, allow_html_fallback=False) == ()
+
+
+async def test_detect_courses_empty_rows_is_authoritative() -> None:
+    """``evaluate`` 返回空列表 = 「首页没有课」，是有效结论，不再退回去解析 HTML。"""
+    page = _StubPage(rows=[], html="<html>不该被读</html>")
+    assert await detect_courses(page) == ()
+    assert page.content_calls == []
+
+
+async def test_detect_courses_tolerates_broken_page() -> None:
+    """页面既没有 evaluate 也没有 content（对象已销毁）：返回空，不抛。"""
+    assert await detect_courses(object()) == ()
+    # evaluate 返回怪值（字符串/None）也当「没拿到」处理
+    assert await detect_courses(_StubPage(rows="not-a-list", evaluate_raises=False)) == ()
+
+
 def test_partition_table_covers_five_sections() -> None:
-    """5 个分区 id 与真机 DOM 对齐（回归：改首页结构时先看这里）。"""
+    """5 个分区 id 与真机 DOM 对齐（回归：改首页结构时先看这里）。
+
+    真机拼写是 ``agentCourseed`` / ``aiCourseed``（多一个 e）；T28 之前写成
+    ``agentCoursed`` / ``aiCoursed``，导致「AI智课」「智慧课程」永远匹配不上。"""
     assert [section_id for section_id, _name in PARTITION_IDS] == [
         "sharingClassed",
         "flipLessoned",
-        "agentCoursed",
+        "agentCourseed",
         "interestingClassed",
-        "aiCoursed",
+        "aiCourseed",
     ]

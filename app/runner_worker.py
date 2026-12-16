@@ -20,11 +20,17 @@ UI 线程不会和内核抢状态。
    顺手发出 session.started；
 2. probe_login 打开学生端首页判登录态（发 auth.probe）：落在登录域就发 human.required
    并有限等待用户在浏览器里手动登录（登录完成立即存登录态）；
+   登录态一确定，**采目录之前**先读一次账号 + 首页课程列表
+   （``account.detected`` / ``course.list``，T28：界面先知道「当前是谁、有哪些课」）；
 3. 打开课程播放页（SPA 首屏慢 / 首页二次跳转时有限重试），等页面稳定；
 4. build_default_registry() 按 URL 识别课型（wisdom / fusion / ...）；
 5. Runner.start()：采目录（catalog.detected）→ 逐节 lesson.start / lesson.done /
    lesson.failed → course.done → run.finished；
 6. 无论成功失败异常，都在 finally 里关浏览器，再关 loop。
+
+T28 还有一个**只刷会话**的入口 :meth:`RunnerWorker.refresh_session`：同一个 QThread 换
+模式跑「开首页 → 判登录 → 读账号 + 采课程列表 → 关会话」，结果走 ``refreshed(bool)``
+（不是 ``finished``）——课程页的「刷新课程列表」按钮用它，不会把运行页的状态机带跑。
 """
 
 from __future__ import annotations
@@ -45,12 +51,25 @@ from app.config import MAX_RATE, MIN_RATE
 from core.auth import (
     DEFAULT_LOGIN_POLL_S,
     DEFAULT_LOGIN_TIMEOUT_S,
+    AccountInfo,
+    LoginProbe,
     LoginState,
     is_login_url,
     probe_login,
+    read_account,
     save_login_state,
 )
-from core.events import AuthProbe, EventSink, EventUnion, HumanRequired, RunMode
+from core.diagnose.course_list import detect_courses
+from core.events import (
+    AccountDetected,
+    AuthProbe,
+    CourseListEvent,
+    CourseSummary,
+    EventSink,
+    EventUnion,
+    HumanRequired,
+    RunMode,
+)
 from core.platform.registry import Registry, build_default_registry
 from core.playback.lesson_runner import PlaybackConfig
 from core.runner import RunConfig, Runner, RunState
@@ -58,6 +77,9 @@ from core.session import BrowserSession, SessionConfig
 
 __all__ = [
     "CONTROL_POLL_S",
+    "MODE_IDLE",
+    "MODE_REFRESH",
+    "MODE_RUN",
     "RunnerWorker",
     "RunnerWorkerError",
     "SHUTDOWN_WAIT_MS",
@@ -82,6 +104,13 @@ LOGIN_POLL_S: Final = DEFAULT_LOGIN_POLL_S
 CONTROL_POLL_S: Final = 0.05
 #: 关窗时等线程退出的上限（ms）：等不到只记 warning，不阻塞退出。
 SHUTDOWN_WAIT_MS: Final = 8_000
+
+#: 工作线程当前在干什么（T28：同一个 QThread 兼顾「跑一轮」和「只刷新会话」）。
+MODE_IDLE: Final = "idle"
+#: 跑一轮（浏览器 → 登录 → 课程页 → Runner），结果走 ``finished``。
+MODE_RUN: Final = "run"
+#: 只刷首页：读账号 + 采课程列表，结果走 ``refreshed``（不产生 RunState）。
+MODE_REFRESH: Final = "refresh"
 
 
 class RunnerWorkerError(RuntimeError):
@@ -126,6 +155,8 @@ class RunnerWorker(QThread):
     finished = Signal(object)
     #: 异常/可读失败（浏览器起不来、课程页打不开、等待登录超时...），不崩 UI
     failed = Signal(str)
+    #: 只刷新会话（T28）：载荷 True = 账号 + 课程列表已发出；False = 被停止/没刷成
+    refreshed = Signal(bool)
 
     def __init__(
         self,
@@ -166,6 +197,8 @@ class RunnerWorker(QThread):
         self._skip_requested = False
         #: 已受理一轮（含 QThread.start() 还没真正跑起来的极短窗口）
         self._active = False
+        #: 工作线程当前模式（idle / run / refresh）；页面用它给信号分流（T28）
+        self._mode = MODE_IDLE
 
     # ---- 线程安全入口（只会被 UI 线程调用）---------------------------------
 
@@ -212,6 +245,33 @@ class RunnerWorker(QThread):
             self._runner = None
             self._registry = None
             self._active = True
+            self._mode = MODE_RUN
+        self.start()
+        return True
+
+    def refresh_session(self) -> bool:
+        """只刷一次会话：打开学生首页 → 读账号 → 采课程列表 → 发事件（T28）。
+
+        「刷新课程列表」按钮走这条路：不建 Runner、不碰播放，只把首页上「当前是谁、
+        有哪些课」重新读一遍并发 ``account.detected`` / ``course.list``。
+
+        线程安全：与 :meth:`start_run` 共用同一个 QThread，同一时刻只受理一件事；
+        已有一轮在跑（或正在刷新）时返回 ``False``。
+
+        Returns:
+            True = 已受理（结果看 ``refreshed`` / ``failed``）；False = 正忙，没受理。
+        """
+        with self._lock:
+            if self._active or self.isRunning():
+                return False
+            self._params = None
+            self._pause_requested = False
+            self._stop_requested = False
+            self._skip_requested = False
+            self._runner = None
+            self._registry = None
+            self._active = True
+            self._mode = MODE_REFRESH
         self.start()
         return True
 
@@ -256,18 +316,32 @@ class RunnerWorker(QThread):
         """事件出口（调试/测试用）。"""
         return self._sink
 
+    @property
+    def mode(self) -> str:
+        """最近一次受理的工作模式（``idle`` / ``run`` / ``refresh``）。
+
+        页面用它给信号分流：``failed`` 既可能来自一轮运行，也可能来自「刷新课程列表」，
+        运行页不该把刷新的失败显示成「运行失败」。
+        """
+        return self._mode
+
     # ---- 线程体 -----------------------------------------------------------
 
     def run(self) -> None:
-        """线程入口：建独立 loop → 跑一轮 → 关 loop；异常一律转 failed。"""
+        """线程入口：建独立 loop → 按当前模式干活 → 关 loop；异常一律转 failed。"""
         loop = asyncio.new_event_loop()
         with self._lock:
             self._loop = loop
+            mode = self._mode
         asyncio.set_event_loop(loop)
         state: RunState | None = None
+        refreshed = False
         failure: str | None = None
         try:
-            state = loop.run_until_complete(self._run())
+            if mode == MODE_REFRESH:
+                refreshed = loop.run_until_complete(self._refresh())
+            else:
+                state = loop.run_until_complete(self._run())
         except Exception as err:
             LOGGER.exception("运行线程出现未分类异常")
             failure = f"{type(err).__name__}: {err}"
@@ -275,6 +349,12 @@ class RunnerWorker(QThread):
             self._close_loop(loop)
         if failure is not None:
             self.failed.emit(failure)
+            if mode == MODE_REFRESH:
+                self.refreshed.emit(False)
+            return
+        if mode == MODE_REFRESH:
+            # 刷新会话不产生 RunState：走 refreshed(True/False)，不碰运行页的状态机
+            self.refreshed.emit(bool(refreshed))
         else:
             self.finished.emit(state)
 
@@ -312,7 +392,9 @@ class RunnerWorker(QThread):
             await session.open()
             page = session.page
             self._raise_if_stopped()
-            await self._prepare_login(page, session)
+            probe = await self._prepare_login(page, session)
+            # 采目录之前先发一次「当前账号 + 首页课程列表」（T28：界面上要能看到是谁）
+            await self._emit_session_snapshot(page, probe)
             await self._open_course_page(page, params.course_url)
             adapter = self._detect_adapter(page, params.course_url)
             runner = self._build_runner(page, adapter, params)
@@ -326,6 +408,86 @@ class RunnerWorker(QThread):
                     await session.close()
                 except Exception as err:
                     LOGGER.warning("关闭浏览器会话失败（忽略）：%s", err)
+
+    async def _refresh(self) -> bool:
+        """只刷新会话：开浏览器 → 学生首页 → 登录探针 → 读账号 + 采课程列表 → 关会话。
+
+        Returns:
+            True = 账号/课程事件已发出；False = 中途被「停止」打断（不报错）。
+
+        Raises:
+            RunnerWorkerError: 浏览器起不来 / 等待登录超时等可读失败（由 run() 转 failed）。
+        """
+        session: Any = None
+        try:
+            session = self._session_factory(self._session_config_factory())
+            await session.open()
+            page = session.page
+            self._raise_if_stopped()
+            probe = await self._prepare_login(page, session)
+            self._raise_if_stopped()
+            await self._emit_session_snapshot(page, probe)
+            return True
+        except _Cancelled:
+            LOGGER.info("刷新会话时收到停止请求，提前收尾（不发事件、不报错）")
+            return False
+        finally:
+            if session is not None:
+                try:
+                    await session.close()
+                except Exception as err:
+                    LOGGER.warning("关闭浏览器会话失败（忽略）：%s", err)
+
+    async def _emit_session_snapshot(self, page: object, probe: Any) -> None:
+        """读当前账号 + 首页课程列表，发 ``account.detected`` / ``course.list``（T28）。
+
+        这是「界面至少知道当前是谁、有哪些课」的数据来源：刷新会话与正式运行开始前
+        共用同一份逻辑。任何一步失败都只记日志——读不到账号不该毁掉一整轮运行。
+
+        Args:
+            page: 停在学生端首页的 Playwright ``Page``。
+            probe: :func:`core.auth.probe_login` 的结果（判登录态 + 当来源 URL）。
+        """
+        source_url = str(getattr(probe, "url", "") or "").strip() or read_page_url(page)
+        try:
+            account = await read_account(page)
+        except Exception as err:
+            LOGGER.warning("读取账号信息失败（忽略）：%s", err)
+            account = AccountInfo()
+        logged_in = bool(account.display_name) or bool(getattr(probe, "is_logged_in", False))
+        # 什么都没读到、也没判定登录时也发一条：界面要能显示「未登录 / 未检测」；
+        # 但读到了东西就不发空值，免得一次瞬时失败把已有昵称擦掉。
+        if account.has_data or not logged_in:
+            self._emit(
+                AccountDetected(
+                    display_name=account.display_name,
+                    school=account.school,
+                    avatar_url=account.avatar_url,
+                    logged_in=logged_in,
+                )
+            )
+        try:
+            cards = await detect_courses(page)
+        except Exception as err:
+            LOGGER.warning("采集首页课程列表失败（忽略）：%s", err)
+            cards = ()
+        self._emit(
+            CourseListEvent(
+                courses=[
+                    CourseSummary(
+                        name=card.name,
+                        partition=card.partition,
+                        progress=card.progress,
+                        entry_url=card.entry_url,
+                        source_url=source_url or None,
+                    )
+                    for card in cards
+                ],
+                source=source_url or None,
+            )
+        )
+        LOGGER.info("首页现状：%s · %d 门课", account.describe(), len(cards))
+
 
     async def _drive(self, runner: Runner) -> RunState:
         """把标志位转告 Runner 并等它跑完（控制回调与运行同一线程，状态不跨线程写）。"""
@@ -373,8 +535,12 @@ class RunnerWorker(QThread):
 
     # ---- 浏览器 / 登录 / 课程页 -------------------------------------------
 
-    async def _prepare_login(self, page: object, session: object) -> None:
-        """登录探针 + 人工登录有限等待（不填账号密码、不点提交，只等用户自己登）。"""
+    async def _prepare_login(self, page: object, session: object) -> LoginProbe:
+        """登录探针 + 人工登录有限等待（不填账号密码、不点提交，只等用户自己登）。
+
+        Returns:
+            最终判定用的 :class:`core.auth.LoginProbe`（调用方拿它判登录态、当来源 URL）。
+        """
         probe = await probe_login(page, settle_s=self._probe_settle_s)
         self._raise_if_stopped()
         self._emit(
@@ -385,11 +551,11 @@ class RunnerWorker(QThread):
             )
         )
         if probe.is_logged_in:
-            return
+            return probe
         if probe.state is LoginState.UNKNOWN:
             # 判不出来就先继续：真被跳到登录页时，课程页打开/采集会失败并给出可读提示。
             LOGGER.info("登录态判不出来，先继续：%s", probe.evidence)
-            return
+            return probe
         timeout_s = float(self._login_timeout_s)
         self._emit(
             HumanRequired(
@@ -407,7 +573,11 @@ class RunnerWorker(QThread):
                 self._emit(
                     AuthProbe(valid=True, url=current or None, note="登录完成，登录态已保存")
                 )
-                return
+                return LoginProbe(
+                    state=LoginState.LOGGED_IN,
+                    url=current,
+                    evidence="登录完成，登录态已保存",
+                )
             await asyncio.sleep(LOGIN_POLL_S)
         raise RunnerWorkerError(
             f"等待人工登录超时（{timeout_s:g}s）：页面仍停在登录页，请在浏览器里登录后重试。"
