@@ -16,6 +16,9 @@
    断言整个测试里一次都没发生；点前命中测试被遮挡 → CLICK_BLOCKED；鼠标异常 → CLICK_FAILED；
    点完读不到 selected 态**不算失败**（T24：只写日志 info，成功判据是提交 + 弹层消失）；
 5. 失败路径全部有明确原因（不静默）：无选项 / 没提交入口 / 提交后弹层不消失 / 非 rule 策略；
+   T26 提交后三段式：答对自动关 → ANSWERED（关闭点击 0 次）；答错留在反馈页（按钮「已提交」/禁用）
+   → 真实鼠标点 × → ANSWERED_WITH_CLOSE；点关闭两次都失败才 NOT_DISMISSED；平台判题反馈
+   （回答错误 / 正确答案 X）解析进日志与 dump meta；
 6. DOM 采集：quiz.html + quiz.png + meta.json + visible-text.txt，脚本被剥离、URL 脱敏、
    本模块标记被剥掉、候选选择器命中数落盘；截图失败只记 warning；
 7. wisdom 接线：实测容器命中时走已知规则（不跑探针），没命中时用候选快照兜底（不重复报）；
@@ -58,12 +61,15 @@ from core.playback.quiz import (
     QUIZ_CONTAINER_SELECTOR,
     QUIZ_HIT_TEST_JS,
     QUIZ_MEASURED_CONTAINER_SELECTOR,
+    QUIZ_POST_SUBMIT_AUTO_DISMISS_S,
+    QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS,
     QUIZ_PROBE_JS,
     QUIZ_PROBE_SPEC,
     QUIZ_READY_SELECTORS,
     QUIZ_READY_WAIT_S,
     QUIZ_REPROBE_ATTEMPTS,
     QUIZ_SUBMIT_ATTEMPTS,
+    QUIZ_SUBMIT_DONE_TEXTS,
     QUIZ_TOPIC_TITLE_SELECTOR,
     QuizInfo,
     QuizKind,
@@ -76,6 +82,7 @@ from core.playback.quiz import (
     detect_quiz,
     new_quiz_dump_dir,
     node_selector,
+    parse_quiz_feedback,
     parse_quiz_snapshot,
     parse_snapshot,
     query_snapshot,
@@ -162,6 +169,19 @@ ORDINARY_QUIZ_WITH_CLOSE_HTML = (
     '<span class="submits">提交作答</span></div></div></div>'
 )
 
+#: T26 真机答错后的反馈块（用户截图：「回答错误 正确答案: C」）：提交后插进容器，回读用。
+WRONG_ANSWER_FEEDBACK_HTML = (
+    '<div class="answer-result"><span class="result">回答错误</span>'
+    '<span class="right-answer">正确答案: C</span></div>'
+)
+
+#: T26 带平台判题反馈的弹题（反馈块提交前就在容器里；测解析与 dump meta 用）。
+QUIZ_WITH_FEEDBACK_HTML = SINGLE_CHOICE_HTML.replace(
+    '<div class="submit-footer">',
+    '<div class="answer-result"><span class="result">回答错误</span>'
+    '<span class="right-answer">正确答案: C</span></div><div class="submit-footer">',
+)
+
 #: 两道单选题（考「每题各点一个，最后只提交一次」）。
 MULTI_QUESTION_HTML = (
     '<div class="quiz-panel"><div class="ques">'
@@ -181,6 +201,8 @@ MULTI_QUESTION_HTML = (
 #: 快速作答参数：把等待压到毫秒级（生产默认 10s 由模块常量保证）。
 FAST = {
     "dismiss_timeout_s": 0.05,
+    # T26：提交后等平台自己关弹层的上限（真机答错时平台永远不关，4s 后改去点 ×）。
+    "post_submit_auto_dismiss_s": 0.05,
     "close_timeout_s": 0.02,
     "poll_s": 0.001,
     "click_timeout_ms": 100,
@@ -377,6 +399,9 @@ class FakeQuizPage:
         selectable: bool = True,
         dismiss_on_submit: bool = True,
         submit_dismiss_after: int = 1,
+        submit_settles: bool = False,
+        settled_submit_text: str = "已提交",
+        feedback_html: str | None = None,
         close_works: bool = True,
         close_modes: frozenset[str] | None = None,
         mask_closes: bool = False,
@@ -403,6 +428,11 @@ class FakeQuizPage:
         self.dismiss_on_submit = dismiss_on_submit
         #: T24：第 N 次提交点击后弹层才消失（1 = 一次就消失；2 = 第一次被忽略）。
         self.submit_dismiss_after = max(1, int(submit_dismiss_after))
+        #: T26：提交点击后弹层没消失（平台留在反馈页）时，把按钮改成「已提交」+ 禁用，
+        #: 并把 feedback_html 插进容器（真机 2026-12-16 13:50 答错场景）。
+        self.submit_settles = submit_settles
+        self.settled_submit_text = settled_submit_text
+        self.feedback_html = feedback_html
         self.close_works = close_works
         #: 哪种关闭方式真的能关掉弹层（None = 用 close_works；元素 = {"close-box", "icon"}）。
         self.close_modes = close_modes
@@ -786,6 +816,9 @@ class FakeQuizPage:
                 raise self.submit_error
             if self.dismiss_on_submit and self.submit_clicks >= self.submit_dismiss_after:
                 self.present = False
+                return
+            if self.submit_settles:
+                self._settle_submit()
             return
         if role == "option" and element is not None:
             self.option_clicks.append(self.option_nodes().index(element))
@@ -794,6 +827,31 @@ class FakeQuizPage:
             if not self.selectable:
                 return
             self.select_option(element)
+
+    def _settle_submit(self) -> None:
+        """T26：平台收下答案后**留在反馈页**——提交按钮变「已提交」+ 禁用、容器里塞判题反馈。
+
+        真机（2026-12-16 13:50）：答错后弹层不关，按钮文本「提交作答」→「已提交」（禁用态），
+        容器里多出「回答错误 正确答案: C」。这条路径下再点提交没有任何效果，只能点 × 关。
+        """
+        submit = next(
+            (node for node in self.elements() if "submit-btn" in node.cls),
+            None,
+        )
+        if submit is None:
+            submit = next((node for node in self.elements() if "submit" in node.cls), None)
+        if submit is not None:
+            for element in self.subtree(submit):
+                element.own_text = ""
+            submit.own_text = self.settled_submit_text
+            submit.attrs["aria-disabled"] = "true"
+        if self.feedback_html:
+            container = self._container if self._container is not None else self.root
+            for child in build_dom(self.feedback_html).children:
+                child.parent = container
+                container.children.append(child)
+        # 追加节点后重建几何（点击/命中测试都按矩形中心点，几何必须是新的）。
+        self._layout()
 
     @staticmethod
     def close_source_of(node: FakeNode) -> str:
@@ -1712,6 +1770,137 @@ async def test_non_rule_strategies_go_straight_to_human() -> None:
         assert page.present is True
 
 # =============================================================================
+# 4.5 T26：提交后留在反馈页 → 显式点 × 关闭（真机答错场景）
+# =============================================================================
+
+
+async def test_wrong_answer_feedback_page_closed_with_real_click() -> None:
+    """答错留在反馈页（按钮「已提交」禁用）→ 真实鼠标点 × 关掉 = ANSWERED_WITH_CLOSE。
+
+    真机 2026-12-16 13:50：第一次提交后 10s 弹层没消失，重新探测按钮已变「已提交」，
+    再点提交是无效点击，白等 35s 靠用户手动点 ×。T26 的正确路径：提交 1 次 + 关闭 1 次。
+    """
+    page = FakeQuizPage(
+        AI_PRACTICE_HTML,
+        dismiss_on_submit=False,
+        submit_settles=True,
+        feedback_html=WRONG_ANSWER_FEEDBACK_HTML,
+    )
+    quiz = await quiz_of(page)
+    # 虚拟时钟：等待只推进假时间，不真的睡（整条「提交 → 等 4s 自动关 → 点 ×」都是上限内的短等待）。
+    clock = FakeClock()
+    started = time.perf_counter()
+
+    result = await answer_quiz(page, quiz, clock=clock.now, sleep=clock.sleep, **FAST)
+
+    assert time.perf_counter() - started < 1.0
+    assert clock.now() <= 1.0
+    assert result.status is QuizStatus.ANSWERED_WITH_CLOSE
+    assert result.ok is True and result.needs_human is False
+    assert result.closed_after_answer is True
+    assert result.dismissed is False
+    assert page.submit_clicks == 1  # 不再对「已提交」禁用按钮做无效重试
+    assert page.close_clicks == 1  # 只点一次 ×
+    assert page.close_sources == ["close-box"]
+    assert page.present is False
+    assert "平台已收下答案" in result.reason
+    assert "回答错误" in result.reason
+    assert "正确答案: C" in result.reason
+    assert_no_synthetic_clicks(page)
+
+
+async def test_correct_answer_auto_dismiss_needs_no_close_click() -> None:
+    """答对时平台自己关弹层 → ANSWERED，一次关闭点击都不做（真机答对场景）。"""
+    page = FakeQuizPage(AI_PRACTICE_HTML)
+
+    result = await answer_quiz(page, await quiz_of(page), **FAST)
+
+    assert result.status is QuizStatus.ANSWERED
+    assert result.ok is True
+    assert "自动消失" in result.reason
+    assert page.submit_clicks == 1
+    assert page.close_clicks == 0
+    assert page.present is False
+    assert_no_synthetic_clicks(page)
+
+
+async def test_submit_not_accepted_keeps_retry_submit_branch() -> None:
+    """提交按钮仍是「提交作答」可点（第一次没被平台接受）→ 保留重试提交 1 次。"""
+    page = FakeQuizPage(SINGLE_CHOICE_HTML, submit_dismiss_after=2)
+
+    result = await answer_quiz(page, await quiz_of(page), **FAST)
+
+    assert result.status is QuizStatus.ANSWERED
+    assert page.submit_clicks == 2
+    assert page.close_clicks == 0
+    assert "提交 2 次" in result.reason
+    assert_no_synthetic_clicks(page)
+
+
+async def test_feedback_page_close_twice_failed_goes_human() -> None:
+    """平台已收下答案但点关闭两次都无效 → NOT_DISMISSED（转人工），不假装成功。"""
+    page = FakeQuizPage(
+        AI_PRACTICE_HTML,
+        dismiss_on_submit=False,
+        submit_settles=True,
+        feedback_html=WRONG_ANSWER_FEEDBACK_HTML,
+        close_modes=frozenset(),  # 点了没反应（真机 T21 的关闭无效场景）
+    )
+
+    result = await answer_quiz(page, await quiz_of(page), **FAST)
+
+    assert result.status is QuizStatus.NOT_DISMISSED
+    assert result.needs_human is True
+    assert page.submit_clicks == 1
+    assert page.close_clicks == QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS == 2
+    assert page.present is True
+    assert "反馈页" in result.reason
+    assert "回答错误" in result.reason
+    assert_no_synthetic_clicks(page)
+
+
+def test_parse_quiz_feedback_variants() -> None:
+    """反馈解析：回答错误 / 回答正确 / 正确答案 X（字母、对错、没有反馈）。"""
+    assert parse_quiz_feedback("回答错误 正确答案: C") == ("回答错误 正确答案: C", "C")
+    assert parse_quiz_feedback("回答正确") == ("回答正确", None)
+    assert parse_quiz_feedback("回答错误 正确答案：对") == ("回答错误 正确答案：对", "对")
+    assert parse_quiz_feedback("") == ("", None)
+    assert parse_quiz_feedback("1、[判断题] 平台不会生成新样本") == ("", None)
+
+
+def test_parse_quiz_feedback_from_container_text() -> None:
+    """反馈块在容器里 → 解析进 QuizInfo（feedback_text / correct_answer 两个字段）。"""
+    page = FakeQuizPage(QUIZ_WITH_FEEDBACK_HTML)
+
+    info = parse_quiz_snapshot(_payload_of(page))
+
+    assert info is not None
+    assert info.feedback_text == "回答错误 正确答案: C"
+    assert info.correct_answer == "C"
+    # 还没提交：按钮仍是可点的「提交」（禁用态只有提交后才会出现）
+    assert info.submit_disabled is False
+
+
+async def test_capture_quiz_records_feedback_fields(tmp_path) -> None:
+    """dump meta 带 feedback_text / correct_answer（统计规则作答准确率用）。"""
+    page = FakeQuizPage(QUIZ_WITH_FEEDBACK_HTML)
+
+    dump = await capture_quiz(page, tmp_path / "quiz-feedback")
+
+    meta = json.loads(dump.meta_path.read_text(encoding="utf-8"))
+    assert meta["feedback_text"] == "回答错误 正确答案: C"
+    assert meta["correct_answer"] == "C"
+    assert meta["submit_disabled"] is False
+
+
+def test_t26_strategy_constants() -> None:
+    """T26 口径：自动消失上限 4s、关闭重试 1 次（首次 + 重试）、「已提交」是收题证据。"""
+    assert QUIZ_POST_SUBMIT_AUTO_DISMISS_S == 4.0
+    assert QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS == 2
+    assert QUIZ_SUBMIT_DONE_TEXTS == ("已提交",)
+
+
+# =============================================================================
 # 5. DOM 采集：产物结构 / 脱敏 / 容错
 # =============================================================================
 
@@ -2270,6 +2459,25 @@ async def test_quiz_scenarios_wall_clock_under_two_seconds() -> None:
     stuck = FakeQuizPage(SINGLE_CHOICE_HTML, dismiss_on_submit=False)
     statuses.append((await answer_quiz(stuck, await quiz_of(stuck), **FAST)).status)
 
+    # T26 答错留反馈页：真实鼠标点 × 1 次关掉 / 关闭两次都无效
+    feedback = FakeQuizPage(
+        AI_PRACTICE_HTML,
+        dismiss_on_submit=False,
+        submit_settles=True,
+        feedback_html=WRONG_ANSWER_FEEDBACK_HTML,
+    )
+    statuses.append((await answer_quiz(feedback, await quiz_of(feedback), **FAST)).status)
+
+    feedback_stuck = FakeQuizPage(
+        AI_PRACTICE_HTML,
+        dismiss_on_submit=False,
+        submit_settles=True,
+        close_modes=frozenset(),
+    )
+    statuses.append(
+        (await answer_quiz(feedback_stuck, await quiz_of(feedback_stuck), **FAST)).status
+    )
+
     happy = FakeQuizPage(SINGLE_CHOICE_HTML)
     statuses.append((await answer_quiz(happy, await quiz_of(happy), **FAST)).status)
 
@@ -2299,6 +2507,8 @@ async def test_quiz_scenarios_wall_clock_under_two_seconds() -> None:
         QuizStatus.ANSWERED,  # T24 选中态读不到也照样作答成功
         QuizStatus.ANSWERED,  # T24 提交重试 1 次后弹层消失
         QuizStatus.NOT_DISMISSED,  # 提交两次都不消失
+        QuizStatus.ANSWERED_WITH_CLOSE,  # T26 答错留反馈页：提交 1 次 + 点 × 1 次
+        QuizStatus.NOT_DISMISSED,  # T26 平台已收题但点 × 两次都无效
         QuizStatus.ANSWERED,
         QuizStatus.RELOAD_RESUMED,
     ]
@@ -2309,6 +2519,8 @@ async def test_quiz_scenarios_wall_clock_under_two_seconds() -> None:
         QUIZ_CLOSE_TIMEOUT_S,
         QUIZ_DISMISS_TIMEOUT_S,
         QUIZ_POLL_S,
+        QUIZ_POST_SUBMIT_AUTO_DISMISS_S,
+        QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS,
         QUIZ_PREFER_CLOSE_AI,
         QUIZ_PREFER_CLOSE_NON_AI,
     )
@@ -2318,6 +2530,9 @@ async def test_quiz_scenarios_wall_clock_under_two_seconds() -> None:
     assert QUIZ_POLL_S == 0.5
     assert QUIZ_CLICK_TIMEOUT_MS == 3000
     assert QUIZ_SUBMIT_ATTEMPTS == 2  # T24：首次 + 重试 1 次，有上限
+    # T26：提交后先等 4s 自动消失，再点 ×（首次 + 重试 1 次）
+    assert QUIZ_POST_SUBMIT_AUTO_DISMISS_S == 4.0
+    assert QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS == 2
     # T23 口径：两种弹题都默认直接作答，关闭只作显式可选的兜底
     assert QUIZ_PREFER_CLOSE_AI is False
     assert QUIZ_PREFER_CLOSE_NON_AI is False

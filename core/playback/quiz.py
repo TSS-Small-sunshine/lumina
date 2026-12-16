@@ -44,6 +44,25 @@ T24 真机事实（2026-12-16 13:14，``_诊断/run-20261216-131441/run.log``，
 * 提交后弹层没消失 → 重新探测一次并重试提交 1 次（共 2 次）；仍不消失才 NOT_DISMISSED
   转人工。
 
+T26 真机事实（2026-12-16 13:43~13:54，``_诊断/run-20261216-134350/run.log``，改提交后流程前必读）：
+
+* 答错场景（同一轮第一节，4 选 1，规则永远点第一个选项 → 答错）：第一次点「提交作答」后
+  10s 弹层没消失 → 重新探测后提交按钮**已经变成「已提交」（禁用态）** → T24 的「重试提交」
+  第二次点的是一个禁用按钮（无效点击）→ 白等 35s，最后靠用户手动点右上角 × 关闭。
+  用户截图：弹层显示「回答错误 正确答案: C」，底部按钮「已提交」，右上角 × 仍在。
+* 答对场景（同一轮第二节，判断题 2 选项）：提交后 6.6s 弹层**自己消失**（平台答对自动关）。
+* 结论：提交后弹层会不会自己消失**取决于平台判题结果**（答对自动关；答错留在反馈页）。
+  所以提交后必须分三段判：先等自动消失（上限 4s）→ 还在就看提交按钮状态
+  （文本含「已提交」/ disabled / aria-disabled = **平台已收下答案**）→ 这时唯一出口是
+  **显式点右上角 ×**（``.close-box`` 优先、``svg.icon-close`` 次之，重探句柄 + 命中测试），
+  关闭成功才算 ``ANSWERED_WITH_CLOSE``；点关不动就重试 1 次，仍失败才 NOT_DISMISSED 转人工。
+  提交按钮仍是「提交作答」可点 = 第一次提交**没被平台接受** → 才保留 T24 的「重试提交 1 次」。
+* 这条「点 ×」与 T23 的「AI 练习绝不点关闭」不冲突：T23 是**提交前**点关闭（会把可作答的
+  选项句柄捣碎），T26 是**提交后**弹层已经变成反馈页、弹层本身成了唯一残留物。
+* 平台反馈（「回答错误」「正确答案」「回答正确」）解析进 :class:`QuizInfo` 的
+  ``feedback_text`` / ``correct_answer``，写日志与 dump meta：规则作答永远点第一个选项，
+  这批反馈就是「规则作答准确率」的原始数据。
+
 反爬（``_方案/spec/overlays.yaml`` 的 anti_bot_click 段 + wisdom 激活链路的真机结论）：
 
 * DOM 合成点击（``element.click`` / ``locator.click`` 这套 API）触发的合成事件
@@ -144,6 +163,8 @@ __all__ = [
     "QUIZ_MASK_CLICK_MARGIN_PX",
     "QUIZ_MEASURED_CONTAINER_SELECTOR",
     "QUIZ_POLL_S",
+    "QUIZ_POST_SUBMIT_AUTO_DISMISS_S",
+    "QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS",
     "QUIZ_PREFER_CLOSE_AI",
     "QUIZ_PREFER_CLOSE_NON_AI",
     "QUIZ_PROBE_JS",
@@ -155,6 +176,7 @@ __all__ = [
     "QUIZ_REPROBE_ATTEMPTS",
     "QUIZ_STEM_SELECTORS",
     "QUIZ_SUBMIT_ATTEMPTS",
+    "QUIZ_SUBMIT_DONE_TEXTS",
     "QUIZ_SUBMIT_SELECTORS",
     "QUIZ_SUBMIT_TEXTS",
     "QUIZ_TOPIC_TITLE_SELECTOR",
@@ -178,6 +200,7 @@ __all__ = [
     "detect_quiz",
     "new_quiz_dump_dir",
     "node_selector",
+    "parse_quiz_feedback",
     "parse_quiz_snapshot",
     "parse_snapshot",
     "query_snapshot",
@@ -379,7 +402,18 @@ QUIZ_AUTOSUBMIT_WAIT_S: Final = 2.0
 #: 「复核 selected 态」——选中态读不到不算失败；保留常量避免破坏外部 import）。
 QUIZ_CLICK_ATTEMPTS: Final = 2
 #: T24 提交次数上限：首次提交 + 弹层没消失后重新探测重试 1 次。
+#: T26 收窄：只有「提交按钮仍是『提交作答』可点」才走这个重试（按钮已「已提交」时重试是无效点击）。
 QUIZ_SUBMIT_ATTEMPTS: Final = 2
+
+# T26 提交后三段式（真机 2026-12-16 13:50：答错留在反馈页、答对自动关）：
+
+#: 提交后等「平台自己关弹层」的上限（秒）。真机答对时平台会自己关（6.6s 内完成整节），
+#: 答错时**根本不会关**——只等 4s 就去读提交按钮状态 + 点 ×，别白等 10s。
+QUIZ_POST_SUBMIT_AUTO_DISMISS_S: Final = 4.0
+#: 提交后留在反馈页时真实鼠标点关闭的尝试次数（首次 + 重试 1 次）。
+QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS: Final = 2
+#: 提交按钮「平台已收下答案」的文本（真机答错后从「提交作答」变成「已提交」且被禁用）。
+QUIZ_SUBMIT_DONE_TEXTS: Final = ("已提交",)
 
 # T23 真机（2026-12-16 12:10，_诊断/run-20261216-120300）：AI 随堂练习的 4 种关闭策略 × 2 轮
 # 共 8 次点击**全部无效**，而且点击过程触发平台重绘，把选项节点换掉（之后点选报「已不在 DOM
@@ -788,6 +822,9 @@ class QuizInfo:
     container_node: int | None = None
     submit_node: int | None = None
     submit_rect: tuple[float, float, float, float] | None = None
+    #: T26 提交按钮是否已是禁用态（disabled / aria-disabled / class 含 disabled）：
+    #: 提交后按钮变「已提交」+ 禁用 = 平台已收下答案，再点没有意义，只能点 × 关反馈页。
+    submit_disabled: bool = False
     close_node: int | None = None
     close_rect: tuple[float, float, float, float] | None = None
     #: T21 关闭按钮图标的几何（``svg.icon-close``，第二级关闭策略用）。
@@ -803,6 +840,10 @@ class QuizInfo:
     container_class: str = ""
     container_html: str = ""
     visible_text: str = ""
+    #: T26 平台判题反馈（提交后留在反馈页才有；真机答错：「回答错误 正确答案: C」）。
+    feedback_text: str = ""
+    #: T26 反馈里的正确答案（如 ``C`` / ``对``）；没有「正确答案」时 None。
+    correct_answer: str | None = None
 
     @property
     def has_options(self) -> bool:
@@ -824,6 +865,8 @@ class QuizStatus(StrEnum):
     """一次作答的结论（每个非 ok 都是「要人工」的细分原因）。"""
 
     ANSWERED = "answered"
+    #: T26 已作答并提交（平台已收下答案），平台留在反馈页时显式点右上角 × 关闭成功。
+    ANSWERED_WITH_CLOSE = "answered_with_close"
     #: AI 随堂练习已按策略关闭（不影响成绩，不是「作答」）。
     DISMISSED = "dismissed"
     #: AI 随堂练习关闭全失败 → 重载课程页 + 重新激活课时续播，重载后弹层已消失（T21）。
@@ -863,6 +906,7 @@ class QuizResult:
         """是否已自动处理成功（作答成功 / 按策略关闭 / 重载续播）。"""
         return self.status in (
             QuizStatus.ANSWERED,
+            QuizStatus.ANSWERED_WITH_CLOSE,
             QuizStatus.DISMISSED,
             QuizStatus.RELOAD_RESUMED,
         )
@@ -871,6 +915,11 @@ class QuizResult:
     def dismissed(self) -> bool:
         """是否是「关闭 AI 随堂练习」这条成功路径。"""
         return self.status is QuizStatus.DISMISSED
+
+    @property
+    def closed_after_answer(self) -> bool:
+        """是否是「提交后留在反馈页 → 显式点关闭」这条成功路径（T26）。"""
+        return self.status is QuizStatus.ANSWERED_WITH_CLOSE
 
     @property
     def reloaded(self) -> bool:
@@ -1482,6 +1531,60 @@ def _detect_ai_practice(title: str, container_text: str) -> tuple[bool, str | No
     return False, title or None
 
 
+# T26 平台判题反馈（真机 2026-12-16 13:50 答错：容器文本里出现「回答错误 正确答案: C」）：
+
+#: 判题反馈短语（命中即认为这是平台反馈，不是题干/选项文案）。
+QUIZ_FEEDBACK_WRONG: Final = "回答错误"
+QUIZ_FEEDBACK_RIGHT: Final = "回答正确"
+QUIZ_FEEDBACK_CORRECT: Final = "正确答案"
+QUIZ_FEEDBACK_TEXTS: Final[tuple[str, ...]] = (
+    QUIZ_FEEDBACK_WRONG,
+    QUIZ_FEEDBACK_RIGHT,
+    QUIZ_FEEDBACK_CORRECT,
+)
+#: 反馈文本截断长度（够放「回答错误 正确答案: C」，别把整道题干抄进日志/dump）。
+QUIZ_FEEDBACK_TEXT_LIMIT: Final = 160
+#: 「正确答案」后面那个值的三种形态（按优先级）：字母 → 对/错 → 其余短词。
+_QUIZ_CORRECT_LETTER_RE: Final = re.compile(r"正确答案\s*[:：]?\s*([A-Za-z])(?![A-Za-z])")
+_QUIZ_CORRECT_JUDGE_RE: Final = re.compile(r"正确答案\s*[:：]?\s*(正确|错误|对|错|√|×|✓|✗)")
+_QUIZ_CORRECT_WORD_RE: Final = re.compile(r"正确答案\s*[:：]?\s*(?:是|为)?\s*([^\s，,。；;、]{1,24})")
+
+
+def _parse_correct_answer_span(text: str) -> tuple[str | None, int]:
+    """从容器文本里取「正确答案」的值与结束位置（字母 → 对/错 → 其它短词）。
+
+    只从反馈短语**之后**的文本里找（题干里出现「正确答案」不算平台反馈）；
+    没找到返回 ``(None, -1)``。
+    """
+    for pattern in (_QUIZ_CORRECT_LETTER_RE, _QUIZ_CORRECT_JUDGE_RE, _QUIZ_CORRECT_WORD_RE):
+        match = pattern.search(text)
+        if match is not None:
+            value = _collapse_text(match.group(1))
+            if value:
+                return value, match.end()
+    return None, -1
+
+
+def parse_quiz_feedback(text: str) -> tuple[str, str | None]:
+    """解析平台判题反馈：返回 ``(feedback_text, correct_answer)``，没有反馈返回 ``("", None)``。
+
+    真机（T26，2026-12-16 13:50）：答错后弹层留在反馈页，容器文本里出现
+    「回答错误 正确答案: C」；答对时平台直接关弹层（看不到反馈）。规则作答永远点第一个
+    选项，所以这批反馈就是「规则作答准确率」的原始数据——写进日志与 dump meta 便于统计。
+    """
+    collapsed = _collapse_text(text) or ""
+    if not collapsed:
+        return "", None
+    hit = next((phrase for phrase in QUIZ_FEEDBACK_TEXTS if phrase in collapsed), None)
+    if hit is None:
+        return "", None
+    tail = collapsed[collapsed.index(hit) :]
+    correct, end = _parse_correct_answer_span(tail)
+    # 只取「反馈短语 → 正确答案」这一段：后面往往跟着「已提交」之类无关文案。
+    snippet = tail[:end] if correct and end > 0 else tail[:QUIZ_FEEDBACK_TEXT_LIMIT]
+    return snippet.strip(), correct
+
+
 def _is_small_rect(rect: tuple[float, float, float, float] | None) -> bool:
     """矩形是否小到可以当「关闭按钮」（通用 close 选择器过滤用）。"""
     return rect is not None and rect[2] <= 120.0 and rect[3] <= 120.0
@@ -1541,8 +1644,21 @@ def _parse_candidate(candidate: SnapshotCandidate) -> QuizInfo | None:
     options = tuple(option for question in questions for option in question.options)
     submit_node, submit_text = _pick_submit(tree, root)
     close_node = _pick_close(tree, root)
-    submit_rect = tree.node(submit_node).rect if submit_node is not None else None
+    submit_node_data = tree.node(submit_node) if submit_node is not None else None
+    submit_rect = submit_node_data.rect if submit_node_data is not None else None
+    # T26：提交按钮禁用态（disabled / aria-disabled / class 含 disabled）也是「平台已收下答案」的证据。
+    submit_disabled = False
+    if submit_node is not None:
+        for node_id in tree.descendants(submit_node):
+            node = tree.node(node_id)
+            if node is None:
+                continue
+            if node.disabled or any("disabled" in token for token in node.cls):
+                submit_disabled = True
+                break
     close_rect = tree.node(close_node).rect if close_node is not None else None
+    # T26：提交后留在反馈页才有的平台判题反馈（「回答错误 正确答案: C」）。
+    feedback_text, correct_answer = parse_quiz_feedback(container_text)
     # T21：第二级关闭策略要点 svg.icon-close，遮罩策略要避开容器矩形，几何都从快照里取。
     icon_ids = tree.query_within(root, QUIZ_CLOSE_ICON_SELECTOR)
     close_icon_rect = tree.node(icon_ids[0]).rect if icon_ids else None
@@ -1564,6 +1680,7 @@ def _parse_candidate(candidate: SnapshotCandidate) -> QuizInfo | None:
         container_node=root,
         submit_node=submit_node,
         submit_rect=submit_rect,
+        submit_disabled=submit_disabled,
         close_node=close_node,
         close_rect=close_rect,
         close_icon_rect=close_icon_rect,
@@ -1572,6 +1689,8 @@ def _parse_candidate(candidate: SnapshotCandidate) -> QuizInfo | None:
         container_class=candidate.container_class,
         container_html=candidate.html,
         visible_text=candidate.visible_text or container_text,
+        feedback_text=feedback_text,
+        correct_answer=correct_answer,
     )
 
 
@@ -2286,6 +2405,137 @@ async def _reprobe_quiz(page: QuizPage) -> QuizInfo | None:
         return None
 
 
+# ---------------------------------------------------------------------------
+# T26 提交后三段式：等自动消失 → 平台已收下答案就点 × 关反馈页 → 都失败才转人工
+# ---------------------------------------------------------------------------
+
+
+def _feedback_note(quiz: QuizInfo) -> str:
+    """平台判题反馈的一句话（没有反馈返回空串；拼进 result.reason）。"""
+    if not quiz.feedback_text:
+        return ""
+    return f"（平台反馈：{quiz.feedback_text}）"
+
+
+def _log_feedback(quiz: QuizInfo) -> str:
+    """把平台判题反馈写进日志（T26：规则作答准确率统计的原始数据），返回同一句话。
+
+    日志里同时给出 ``feedback_text`` 与单独解析出来的 ``correct_answer``（dump meta 同名字段），
+    以后统计「规则作答准确率」时不用再正则回放日志。
+    """
+    note = _feedback_note(quiz)
+    if note:
+        LOGGER.info(
+            "平台判题反馈：%s%s",
+            quiz.feedback_text,
+            f"；correct_answer={quiz.correct_answer}" if quiz.correct_answer else "",
+        )
+    return note
+
+
+def _submit_settled(quiz: QuizInfo) -> bool:
+    """提交按钮是否已经变「已提交」/禁用（= 平台已收下答案，再点提交没有意义）。
+
+    真机（T26）：答错后按钮从「提交作答」变「已提交」且是禁用态，此时唯一出口是点右上角 ×；
+    T24 的「提交后没消失就重试提交」在这条路径上只是把同一个禁用按钮再点一次（真机 35s 白等）。
+    """
+    if quiz.submit_disabled:
+        return True
+    text = quiz.submit_text or ""
+    return any(token in text for token in QUIZ_SUBMIT_DONE_TEXTS)
+
+
+async def _click_close_handle(
+    page: QuizPage,
+    quiz: QuizInfo,
+    *,
+    click_timeout_ms: int,
+) -> tuple[_ClickError | None, str]:
+    """真实鼠标点关闭入口：``.close-box`` 优先、``svg.icon-close`` 次之（每次重读几何 + 命中测试）。
+
+    只有「点击动作本身没发出去」（句柄失效 / 被遮挡 / 鼠标异常）才换下一个入口；
+    点击发出去了但弹层没消失是「策略无效」，由调用方决定重试（别在一次尝试里连点多个入口）。
+    """
+    last: _ClickError | None = None
+    for selector, fallback_rect, label in (
+        (QUIZ_CLOSE_BOX_SELECTOR, quiz.close_rect, "点「.close-box」关闭按钮"),
+        (QUIZ_CLOSE_ICON_SELECTOR, quiz.close_icon_rect, "点「svg.icon-close」图标"),
+    ):
+        failure = await _click_selector_center(
+            page,
+            selector=selector,
+            fallback_rect=fallback_rect,
+            label=label,
+            click_timeout_ms=click_timeout_ms,
+        )
+        if failure is None:
+            return None, label
+        last = failure
+        LOGGER.info("%s没点出去（换下一个关闭入口）：%s", label, failure.reason)
+    return last, "点关闭按钮"
+
+
+async def _dismiss_feedback_page(
+    page: QuizPage,
+    quiz: QuizInfo,
+    *,
+    close_timeout_s: float,
+    poll_s: float,
+    click_timeout_ms: int,
+    clock: ClockFn,
+    sleep: SleepFn,
+) -> tuple[bool, str]:
+    """提交后留在反馈页：真实鼠标点右上角关闭（最多 ``QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS`` 次）。
+
+    真机事实（T26）：答对时平台自己关弹层；答错时弹层变成反馈页（「回答错误 正确答案: C」），
+    永远不关 —— 必须显式点 ×。每次尝试前重新探测（平台重绘后旧句柄/旧几何全部失效），
+    并重新读 ``bounding_box`` 几何 + ``elementFromPoint`` 命中测试，绝不合成点击。
+    返回 ``(是否已关闭, 人话说明)``。
+    """
+    notes: list[str] = []
+    current = quiz
+    timeout_s = max(0.0, float(close_timeout_s))
+    for attempt in range(1, QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS + 1):
+        fresh = await _reprobe_quiz(page)
+        if fresh is None:
+            if await _quiz_dismissed(page, current):
+                return True, f"第 {attempt} 次点关闭前弹层已消失"
+        else:
+            current = fresh
+            _log_feedback(current)
+        failure, label = await _click_close_handle(
+            page, current, click_timeout_ms=click_timeout_ms
+        )
+        if failure is not None:
+            notes.append(f"第 {attempt} 次{label}点不动：{failure.reason}")
+            LOGGER.info(
+                "提交后点关闭失败（第 %d/%d 次）：%s",
+                attempt,
+                QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS,
+                failure.reason,
+            )
+            continue
+        if await _wait_quiz_gone(
+            page, current, timeout_s=timeout_s, poll_s=poll_s, clock=clock, sleep=sleep
+        ):
+            LOGGER.info(
+                "提交后留在反馈页：真实鼠标%s，弹层在 %.1fs 内消失（第 %d/%d 次）",
+                label,
+                timeout_s,
+                attempt,
+                QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS,
+            )
+            return True, label
+        notes.append(f"第 {attempt} 次{label}后 {timeout_s:g}s 内弹层没消失")
+        LOGGER.info(
+            "提交后点关闭无效（第 %d/%d 次）：%s 后弹层仍在",
+            attempt,
+            QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS,
+            label,
+        )
+    return False, "；".join(notes) or "关闭失败（原因未知）"
+
+
 def _match_option(quiz: QuizInfo, index: int, text: str) -> QuizOption | None:
     """在最新快照里找「同一个选项」：序号 + 标签都一致才算同一个。
 
@@ -2394,6 +2644,8 @@ async def _answer_with_rule(
     quiz: QuizInfo,
     *,
     dismiss_timeout_s: float,
+    post_submit_auto_dismiss_s: float,
+    close_timeout_s: float,
     poll_s: float,
     click_timeout_ms: int,
     clock: ClockFn,
@@ -2411,10 +2663,13 @@ async def _answer_with_rule(
     3. 点击命中测试说「节点不在 DOM」= STALE，重新探测后再点（次数上限
        ``QUIZ_REPROBE_ATTEMPTS``）；鼠标异常 / 被遮挡 = CLICK_FAILED / CLICK_BLOCKED；
     4. 重新探测到容器还在、选项却全没了/对不上 = REDRAWN（平台重绘改了结构），不再闷头点旧节点；
-    5. **T24 成功判据 = 提交 + 弹层消失**：提交后用 ``_quiz_dismissed``（优先
+    5. **T24/T26 成功判据 = 提交 + 弹层消失**：提交后用 ``_quiz_dismissed``（优先
        ``_measured_container_gone`` 按平台原生容器判，平台重绘不影响判定）等弹层消失
-       （上限 ``dismiss_timeout_s``，默认 10s）；没消失就重新探测并重试提交 1 次，仍不消失
-       才 NOT_DISMISSED。点完选项读不到 selected 态**不再**判失败（真机平台用样式/伪元素
+       （上限 ``post_submit_auto_dismiss_s``，默认 4s；真机答对时平台自己关）；还在就看
+       提交按钮是否已「已提交」/禁用（平台已收下答案，真机答错时就是这样）→ 真实鼠标点
+       × 关反馈页（上限 ``close_timeout_s``，失败重试 1 次）→ `ANSWERED_WITH_CLOSE`；
+       提交按钮仍可点（第一次没被接受）才重新探测重试提交 1 次；关闭两次都失败才
+       NOT_DISMISSED。点完选项读不到 selected 态**不再**判失败（真机平台用样式/伪元素
        表达选中，class 不变），读数只写进日志/dump 的 info 字段。
     """
     # 1) 作答前重新探测：上游快照可能来自关闭尝试/内容等待之前，节点标记会过期。
@@ -2580,9 +2835,14 @@ async def _answer_with_rule(
         )
 
     # 3) 提交：重新定位提交按钮再点（平台可能已重绘，绝不复用旧节点）。
-    #    T24 成功判据 = **提交 + 弹层消失**：提交一次没消失 → 重新探测并重试提交 1 次；
-    #    两次都不消失才 NOT_DISMISSED 转人工（选中态读数不参与判定）。
+    #    T26 三段式（真机：答对平台自动关弹层、答错留在反馈页）：
+    #    a) 点提交 → 等平台自己关，上限 post_submit_auto_dismiss_s（默认 4s）→ ANSWERED；
+    #    b) 还在 → 读提交按钮状态：「已提交」/禁用 = 平台已收下答案 → 真实鼠标点 × 关反馈页
+    #       （≤close_timeout_s 确认消失）→ ANSWERED_WITH_CLOSE；
+    #    c) 关闭失败 → 重试 1 次 → 仍失败才 NOT_DISMISSED；
+    #    提交按钮仍是「提交作答」可点 = 第一次没被平台接受 → 才保留 T24 的「重试提交 1 次」。
     submit_attempts = max(1, int(QUIZ_SUBMIT_ATTEMPTS))
+    auto_dismiss_s = max(0.0, float(post_submit_auto_dismiss_s))
     selection_text = _selection_note_text(selection_notes)
     not_dismissed_reason = ""
     for submit_attempt in range(1, submit_attempts + 1):
@@ -2705,11 +2965,11 @@ async def _answer_with_rule(
                 quiz=current,
                 selected=tuple(selected),
             )
-        # T24：提交后等弹层消失 = 成功判据（沿用 _measured_container_gone，上限 dismiss_timeout_s）。
+        # 3a) 提交后先等平台自己关弹层：真机答对时平台会自己关，答错时永远不关（留在反馈页）。
         if await _wait_quiz_gone(
             page,
             current,
-            timeout_s=dismiss_timeout_s,
+            timeout_s=auto_dismiss_s,
             poll_s=poll_s,
             clock=clock,
             sleep=sleep,
@@ -2718,15 +2978,62 @@ async def _answer_with_rule(
                 status=QuizStatus.ANSWERED,
                 reason=(
                     "真实鼠标作答 + 提交成功，"
-                    f"弹层在 {dismiss_timeout_s:g}s 内消失（提交 {submit_attempt} 次）"
+                    f"弹层在 {auto_dismiss_s:g}s 内自动消失（提交 {submit_attempt} 次）"
                     + selection_text
                 ),
                 quiz=current,
                 selected=tuple(selected),
             )
+        # 3b) 弹层还在：重新探测读提交按钮状态 + 平台判题反馈（答错显示「回答错误 正确答案: C」）。
+        after = await _reprobe_quiz(page)
+        if after is not None:
+            current = after
+        # 反馈同时写日志（dump meta 里也有 feedback_text / correct_answer，便于统计准确率）。
+        feedback_note = _log_feedback(current)
+        if _submit_settled(current):
+            submit_text = current.submit_text or "已提交"
+            LOGGER.info(
+                "提交后弹层没自动消失，但提交按钮已是「%s」（平台已收下答案）："
+                "弹层变成反馈页，改真实鼠标点右上角关闭",
+                submit_text,
+            )
+            closed, close_note = await _dismiss_feedback_page(
+                page,
+                current,
+                close_timeout_s=close_timeout_s,
+                poll_s=poll_s,
+                click_timeout_ms=click_timeout_ms,
+                clock=clock,
+                sleep=sleep,
+            )
+            if closed:
+                return QuizResult(
+                    status=QuizStatus.ANSWERED_WITH_CLOSE,
+                    reason=(
+                        "真实鼠标作答 + 提交成功（提交按钮变"
+                        f"「{submit_text}」= 平台已收下答案），弹层是反馈页不会自动关："
+                        f"{close_note}，弹层在 {close_timeout_s:g}s 内消失"
+                        f"（提交 {submit_attempt} 次）" + selection_text + feedback_note
+                    ),
+                    quiz=current,
+                    selected=tuple(selected),
+                )
+            return QuizResult(
+                status=QuizStatus.NOT_DISMISSED,
+                reason=(
+                    f"已作答并提交成功（提交按钮变「{submit_text}」= 平台已收下答案），"
+                    "弹层留在反馈页；但真实鼠标"
+                    f"点关闭 {QUIZ_POST_SUBMIT_CLOSE_ATTEMPTS} 次都没能让它消失（{close_note}）"
+                    + feedback_note
+                    + "，转人工"
+                ),
+                quiz=current,
+                selected=tuple(selected),
+            )
+        # 3c) 提交按钮仍是「提交作答」可点 = 第一次提交没被平台接受 → 保留 T24 的重试提交 1 次。
         not_dismissed_reason = (
             f"第 {submit_attempt} 次点击「{current.submit_text or '提交'}」后 "
-            f"{dismiss_timeout_s:g}s 内弹层没消失"
+            f"{auto_dismiss_s:g}s 内弹层没消失、提交按钮仍可点（判为没被平台接受）"
         )
         if submit_attempt < submit_attempts:
             LOGGER.info(
@@ -2739,7 +3046,7 @@ async def _answer_with_rule(
         status=QuizStatus.NOT_DISMISSED,
         reason=(
             f"已作答并点击「{current.submit_text or '提交'}」{submit_attempts} 次，但 "
-            f"{dismiss_timeout_s:g}s 内弹层都没有消失（提交可能被校验拦下；"
+            f"{auto_dismiss_s:g}s 内弹层都没有消失（提交可能被校验拦下；"
             f"{not_dismissed_reason}），转人工"
         ),
         quiz=current,
@@ -2843,6 +3150,7 @@ async def _handle(
     prefer_close_non_ai: bool,
     reload_resume: ReloadResumeFn | None,
     dismiss_timeout_s: float,
+    post_submit_auto_dismiss_s: float,
     close_timeout_s: float,
     poll_s: float,
     click_timeout_ms: int,
@@ -2905,6 +3213,8 @@ async def _handle(
         page,
         quiz,
         dismiss_timeout_s=dismiss_timeout_s,
+        post_submit_auto_dismiss_s=post_submit_auto_dismiss_s,
+        close_timeout_s=close_timeout_s,
         poll_s=poll_s,
         click_timeout_ms=click_timeout_ms,
         clock=clock,
@@ -2927,6 +3237,7 @@ async def answer_quiz(
     reload_resume: ReloadResumeFn | None = None,
     dump_dir: str | Path | None = None,
     dismiss_timeout_s: float | None = None,
+    post_submit_auto_dismiss_s: float | None = None,
     close_timeout_s: float | None = None,
     poll_s: float | None = None,
     click_timeout_ms: int | None = None,
@@ -2948,9 +3259,14 @@ async def answer_quiz(
        * **每次点选 / 提交前都重新探测**（平台重绘后旧快照句柄失效）；
        * **T24**：点完选项**不再复核 selected 态**（真机平台用样式/伪元素表达选中，class
          不变，读不到不等于没选中），读数只写进日志/dump 的 info 字段；
-       * 提交按钮按「提交作答/提交/确定/交卷」重新定位，点完在 ``dismiss_timeout_s``
-         （默认 10s）内确认弹层消失 = 成功；没消失就重新探测并重试提交 1 次，仍不消失
-         才是失败（NOT_DISMISSED）。
+       * 提交按钮按「提交作答/提交/确定/交卷」重新定位，点完先等平台自己关弹层
+         （``post_submit_auto_dismiss_s``，默认 4s；真机答对时就是这样关的）= ANSWERED；
+         弹层还在且提交按钮已变「已提交」/禁用（**平台已收下答案**，真机答错时留在反馈页）
+         → 真实鼠标点右上角 ×（``.close-box`` 优先、``svg.icon-close`` 次之）关掉
+         = ANSWERED_WITH_CLOSE；点关不动重试 1 次，仍失败才 NOT_DISMISSED；
+         提交按钮仍是「提交作答」可点 = 第一次没被平台接受 → 才重试提交 1 次（T24 口径）。
+       * 平台判题反馈（「回答错误」「正确答案」「回答正确」）解析进 ``feedback_text`` /
+         ``correct_answer``：写日志与 dump meta，用于统计规则作答准确率。
     3. 只有显式 ``prefer_close_non_ai=True``（默认取 :data:`QUIZ_PREFER_CLOSE_NON_AI`=False）
        时，普通弹题才**先尝试关闭**：T21 四级策略（``.close-box`` → ``svg.icon-close`` →
        ``Escape`` → 容器外遮罩；每步 2s、最多 2 轮，**每条策略前重新探测容器**）→ 关闭全失败
@@ -2971,6 +3287,8 @@ async def answer_quiz(
             ``None`` = 没有重载能力（直接退到作答）。由播放层用适配器接线，quiz 不认识具体平台。
         dump_dir: 失败时落 DOM 的目录（None = 不落）。
         dismiss_timeout_s: 等弹层消失的上限（秒，默认 QUIZ_DISMISS_TIMEOUT_S）。
+        post_submit_auto_dismiss_s: 提交后等「平台自己关弹层」的上限（秒，默认
+            QUIZ_POST_SUBMIT_AUTO_DISMISS_S=4；超过它就去读提交按钮状态 + 点 × 关反馈页）。
         close_timeout_s: 点关闭后等弹层消失的上限（秒，默认 QUIZ_CLOSE_TIMEOUT_S）。
         poll_s: 轮询间隔（秒，默认 QUIZ_POLL_S）。
         click_timeout_ms: 单次真实鼠标点击上限（毫秒，默认 QUIZ_CLICK_TIMEOUT_MS）。
@@ -2981,6 +3299,11 @@ async def answer_quiz(
     started = timer()
     timeout_s = (
         QUIZ_DISMISS_TIMEOUT_S if dismiss_timeout_s is None else max(0.0, float(dismiss_timeout_s))
+    )
+    auto_dismiss_s = (
+        QUIZ_POST_SUBMIT_AUTO_DISMISS_S
+        if post_submit_auto_dismiss_s is None
+        else max(0.0, float(post_submit_auto_dismiss_s))
     )
     close_timeout = (
         QUIZ_CLOSE_TIMEOUT_S if close_timeout_s is None else max(0.0, float(close_timeout_s))
@@ -2998,6 +3321,7 @@ async def answer_quiz(
             prefer_close_non_ai=prefer_close,
             reload_resume=reload_resume,
             dismiss_timeout_s=timeout_s,
+            post_submit_auto_dismiss_s=auto_dismiss_s,
             close_timeout_s=close_timeout,
             poll_s=interval,
             click_timeout_ms=click_ms,
@@ -3175,6 +3499,10 @@ async def capture_quiz(
         "evidence": quiz.evidence if quiz is not None else None,
         "has_submit": quiz.has_submit if quiz is not None else None,
         "submit_text": quiz.submit_text if quiz is not None else None,
+        "submit_disabled": quiz.submit_disabled if quiz is not None else None,
+        # T26：提交后留在反馈页时的平台判题反馈（统计规则作答准确率用；答对自动关时为空）。
+        "feedback_text": quiz.feedback_text if quiz is not None else None,
+        "correct_answer": quiz.correct_answer if quiz is not None else None,
         "has_close": quiz.has_close if quiz is not None else None,
         "container_class": quiz.container_class if quiz is not None else None,
         "content_ready": content_ready if quiz is not None else None,
