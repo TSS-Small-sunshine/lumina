@@ -59,6 +59,21 @@ lesson.failed / overlay.detected / human.required），不新增 kind、不改�
 首次命中还会把弹层 DOM 落盘到 ``<quiz_dump_root>/quiz-<时间戳>/``（默认仓库下 ``_诊断``）：
 这是「真机上一次都没采过弹题 DOM」的补丁——下次再遇到弹题，把那个目录发回来就能定选择器。
 
+## 倍速与平台进度对齐（T19，真机 2026-12-16 09:00 实测）
+
+真机结论：``rate=1.80`` 全程生效、没被平台重置，但**平台进度按墙钟记**——视频 t=372s
+（98%）时平台只有 54%；380s 的课播完平台 55%，回退两次才补到 100%，327s 里 2/3 花在
+回退重播。本模块的自适应对齐（``adaptive_rate``，默认开）：
+
+* 每个 poll 算 ``lag = 视频进度% - 平台进度%``（视频进度 = ``currentTime / duration * 100``）；
+* ``lag >= catch_up_high``（默认 20）→ 目标倍速临时降到 ``catch_up_rate``（默认 1.0），
+  等 ``lag <= catch_up_low``（默认 8）再恢复目标倍速（迟滞区间避免 1.8/1.0 反复横跳）；
+* 回退重播次数达到 ``retry_budget // 2`` 且 lag 仍在高位 → 本课剩余固定 ``catch_up_rate``，
+  不再冲高（把回退预算留给真正追不上来的平台，而不是追自己）；
+* 自愈（T16）以「当前目标倍速」为准，不会把主动降速误判成被平台重置又拉回 1.8；
+* 诊断行新增 ``lag=``：``rate=1.80 lag=18.3 paused=False t=123.4/380.0 platform=45.0%``；
+  降速/恢复各打一条 INFO（含 lag 与阈值，真机日志可回溯）。
+
 ## 控制注入：课时内即时生效（需求 B9）
 
 M2 的 ``Runner.pause/stop`` 与时长上限原本只能在课时边界生效（最长延迟 = 当前课时剩余
@@ -135,6 +150,7 @@ __all__ = [
     "PlaybackConfig",
     "format_diagnostic",
     "learn_lesson",
+    "progress_lag",
 ]
 
 LOGGER = logging.getLogger(__name__)
@@ -220,6 +236,13 @@ class PlaybackConfig:
             ``rate=1.80 paused=False t=123.4/1188.0 platform=68.0%``。
         human_wait_excludes_stall: 人工等待（弹题/验证）时长是否从 ``elapsed_s`` 中剔除
             （T16，默认 True）；停滞计时在人工等待期间本来就暂停。
+        adaptive_rate: 是否按「视频进度 - 平台进度」自适应调整倍速（T19，默认 True）：
+            平台追不上视频时临时降速，追上后恢复；关掉即回到 T16 的固定倍速行为。
+        catch_up_high: 触发降速的 lag 阈值（百分点，T19，默认 20）。
+        catch_up_low: 恢复目标倍速的 lag 阈值（百分点，T19，默认 8）：降速后要等平台追到
+            这个距离内才重新提速（迟滞区间，防抖动）。
+        catch_up_rate: 降速档（T19，默认 1.0，即真实速度）——平台按墙钟计时时先把 lag 冻住、
+            不再扩大；需要更快追平可调小（下限仍按 0.5 夹紧）。
         quiz_auto_answer: 检测到课中弹题时是否先尝试规则作答（T17，默认 True）：
             成功 → 恢复播放继续本课；失败/解析不到 → 发 ``human.required`` 交人工。
         quiz_dump_root: 弹题 DOM 采集的根目录（T17；默认 None = 仓库下 ``_诊断``）。
@@ -252,6 +275,10 @@ class PlaybackConfig:
     rate_check_interval_s: float = 2.0
     diagnostic_interval_s: float = 5.0
     human_wait_excludes_stall: bool = True
+    adaptive_rate: bool = True
+    catch_up_high: float = 20.0
+    catch_up_low: float = 8.0
+    catch_up_rate: float = 1.0
     quiz_auto_answer: bool = True
     quiz_dump_root: Path | None = None
     clock: ClockFn = _default_clock
@@ -261,6 +288,7 @@ class PlaybackConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "rate", clamp_rate(self.rate))
+        object.__setattr__(self, "catch_up_rate", clamp_rate(self.catch_up_rate))
         for name in (
             "stall_s",
             "poll_s",
@@ -271,6 +299,7 @@ class PlaybackConfig:
             "duration_epsilon_s",
             "rate_check_interval_s",
             "diagnostic_interval_s",
+            "catch_up_high",
         ):
             value = float(getattr(self, name))
             if value <= 0.0:
@@ -284,10 +313,16 @@ class PlaybackConfig:
             "seek_back_margin_s",
             "end_tolerance_s",
             "motion_epsilon_s",
+            "catch_up_low",
         ):
             value = float(getattr(self, name))
             if value < 0.0:
                 raise ValueError(f"PlaybackConfig.{name} 不能为负：{value!r}")
+        if self.catch_up_high <= self.catch_up_low:
+            raise ValueError(
+                "PlaybackConfig.catch_up_high 必须大于 catch_up_low（迟滞区间）："
+                f"{self.catch_up_high!r} <= {self.catch_up_low!r}"
+            )
 
     def now(self) -> float:
         """当前时刻（秒，单调时钟；测试注入虚拟时钟）。"""
@@ -350,6 +385,15 @@ class _LessonRun:
     rate_fixes: int = 0
     #: 连续「非预期暂停」恢复次数；恢复成功后清零，上限复用 recover_attempts。
     resume_attempts: int = 0
+    #: T19 当前目标倍速（None = 用 config.rate）：自适应对齐会把目标临时改成
+    #: catch_up_rate；自愈/人工恢复都以它为准，否则会把主动降速又拉回目标倍速。
+    desired_rate: float | None = None
+    #: T19 是否正处于「降速追赶」状态（进入/退出只由 _align_rate 维护）。
+    catching_up: bool = False
+    #: T19 是否已锁定「本课剩余固定 catch_up_rate」（回退次数过半且 lag 仍在高位）。
+    catch_up_locked: bool = False
+    #: T19 本课降速/恢复的切换次数（日志与结课汇总用，不参与判定）。
+    catch_up_switches: int = 0
 
     def advance(self, target: LessonState) -> None:
         """阶段迁移：按 state-machine.md 的迁移表走，非法迁移直接抛 ``InvalidTransition``。"""
@@ -532,19 +576,25 @@ async def _wait_video_ready(page: VideoPage, config: PlaybackConfig) -> VideoSta
         await config.wait(min(config.poll_s, remaining))
 
 
-async def _start_playback(page: VideoPage, config: PlaybackConfig) -> None:
+async def _start_playback(
+    page: VideoPage,
+    config: PlaybackConfig,
+    rate: float | None = None,
+) -> None:
     """静音 + 倍速 + play（一次下发；失败往上抛，由 :func:`learn_lesson` 兜底）。
 
     下发后立刻读回一次并记日志（T16）：真机「1.8 被平台重置」从这一行就能看出端倪，
-    后续每 ``rate_check_interval_s`` 的自愈负责把它纠回来。
+    后续每 ``rate_check_interval_s`` 的自愈负责把它纠回来。``rate`` 默认 ``config.rate``；
+    T19 的自适应对齐会给它临时目标（例如 ``catch_up_rate``），切课时沿用当前目标。
     """
-    await apply_playback_settings(page, muted=config.mute, rate=config.rate)
+    target = config.rate if rate is None else clamp_rate(rate)
+    await apply_playback_settings(page, muted=config.mute, rate=target)
     await play_video(page)
     state = await read_video_state(page)
     if state is not None:
         LOGGER.info(
             "初始播放已下发：目标 rate=%.2f，读回 rate=%s，paused=%s",
-            config.rate,
+            target,
             "?" if state.playback_rate is None else f"{state.playback_rate:.2f}",
             state.paused,
         )
@@ -576,20 +626,46 @@ async def _recover_playback(
 # ---------------------------------------------------------------------------
 
 
+def _target_rate(config: PlaybackConfig, run: _LessonRun) -> float:
+    """当前目标倍速（T19）：自适应对齐可能把目标临时改成 catch_up_rate。"""
+    return config.rate if run.desired_rate is None else run.desired_rate
+
+
+def progress_lag(video: VideoState | None, percent: float | None) -> float | None:
+    """lag = 视频进度% - 平台进度%（T19）；任一侧读不到返回 None。
+
+    视频进度用 currentTime / duration * 100（与播放器自报一致）；lag > 0 表示视频跑在
+    平台前面（平台还没把这个进度记上），正数越大越可能需要降速等平台。
+    """
+    if video is None or percent is None:
+        return None
+    ratio = video.position_ratio
+    if ratio is None:
+        return None
+    return ratio * 100.0 - percent
+
+
 def format_diagnostic(video: VideoState | None, percent: float | None) -> str:
     """把一次读到的播放器状态压成一行诊断（真机日志直接可读）。
 
-    形如 ``rate=1.80 paused=False t=123.4/1188.0 platform=68.0%``：``rate`` 是**读回值**
-    （不是下发的目标值），这是判断「1.8 到底有没有生效」的唯一凭据。
+    形如 rate=1.80 lag=18.3 paused=False t=123.4/380.0 platform=45.0%：rate 是**读回值**
+    （不是下发的目标值），这是判断「1.8 到底有没有生效」的唯一凭据；lag 是视频进度减
+    平台进度（T19），降速/恢复的原因都能从这一行回溯。
     """
     if video is None:
-        return f"rate=? paused=? t=?/? platform={_format_percent(percent)}"
+        return f"rate=? lag=? paused=? t=?/? platform={_format_percent(percent)}"
     rate = "?" if video.playback_rate is None else f"{video.playback_rate:.2f}"
     return (
-        f"rate={rate} paused={video.paused} "
+        f"rate={rate} lag={_format_lag(progress_lag(video, percent))} "
+        f"paused={video.paused} "
         f"t={video.current_time:.1f}/{video.duration:.1f} "
         f"platform={_format_percent(percent)}"
     )
+
+
+def _format_lag(lag: float | None) -> str:
+    """lag -> 18.3；读不到用 ?（负值表示平台比视频还快，照实打印）。"""
+    return "?" if lag is None else f"{lag:.1f}"
 
 
 def _format_percent(percent: float | None) -> str:
@@ -597,12 +673,16 @@ def _format_percent(percent: float | None) -> str:
     return "?" if percent is None else f"{percent:.1f}%"
 
 
-def _rate_is_off(video: VideoState, config: PlaybackConfig) -> bool:
-    """读回倍速与目标差 > :data:`RATE_TOLERANCE`；读不到时返回 ``False``（无法判断就不瞎改）。"""
+def _rate_is_off(video: VideoState, target: float) -> bool:
+    """读回倍速与**当前目标**差 > :data:`RATE_TOLERANCE`；读不到返回 False（无法判断就不瞎改）。
+
+    T19：主动降速时目标就是 catch_up_rate，不能拿固定的 config.rate 比，否则自愈会把
+    我们刚降下来的倍速又拉回目标档，降速永远不生效。
+    """
     observed = video.playback_rate
     if observed is None:
         return False
-    return abs(observed - config.rate) > RATE_TOLERANCE
+    return abs(observed - target) > RATE_TOLERANCE
 
 
 def _paused_unexpectedly(video: VideoState, config: PlaybackConfig) -> bool:
@@ -615,13 +695,14 @@ def _paused_unexpectedly(video: VideoState, config: PlaybackConfig) -> bool:
 async def _reapply_playback_settings(
     page: VideoPage,
     config: PlaybackConfig,
+    rate: float,
     *,
     rate_only: bool,
 ) -> float | None:
-    """重新下发（``rate_only`` = 只改倍速、保留当前 muted），返回读回倍速。"""
+    """按当前目标倍速重新下发（rate_only = 只改倍速、保留当前 muted），返回读回倍速。"""
     if rate_only:
-        return (await set_rate(page, config.rate)).observed
-    await apply_playback_settings(page, muted=config.mute, rate=config.rate)
+        return (await set_rate(page, rate)).observed
+    await apply_playback_settings(page, muted=config.mute, rate=rate)
     state = await read_video_state(page)
     return state.playback_rate if state is not None else None
 
@@ -639,7 +720,8 @@ async def _self_heal(
     """
     if video is None or not video.is_ready:
         return None
-    rate_off = _rate_is_off(video, config)
+    target = _target_rate(config, run)
+    rate_off = _rate_is_off(video, target)
     paused = _paused_unexpectedly(video, config)
     if not rate_off and not paused:
         run.resume_attempts = 0
@@ -654,7 +736,7 @@ async def _self_heal(
         return None
     if paused:
         run.resume_attempts += 1
-    observed = await _reapply_playback_settings(page, config, rate_only=not paused)
+    observed = await _reapply_playback_settings(page, config, target, rate_only=not paused)
     if paused:
         await play_video(page)
     if rate_off:
@@ -663,16 +745,16 @@ async def _self_heal(
     LOGGER.info(
         "播放自愈：%s（目标 rate=%.2f，重下发后读回 rate=%s，paused=%s）",
         "视频被暂停 → 重新 play + 恢复静音/倍速" if paused else "倍速被平台重置 → 重新下发",
-        config.rate,
+        target,
         "?" if observed is None else f"{observed:.2f}",
         "?" if after is None else after.paused,
     )
-    if rate_off and after is not None and not rates_match(after.playback_rate, config.rate):
+    if rate_off and after is not None and not rates_match(after.playback_rate, target):
         LOGGER.warning(
             "倍速重下发后仍未生效（读回 %s，目标 %.2f）：平台可能限制了这个倍速档，"
             "继续按 %ss 节流重试；这是判断「1.8 被平台拒绝」的直接证据",
             "?" if after.playback_rate is None else f"{after.playback_rate:.2f}",
-            config.rate,
+            target,
             f"{config.rate_check_interval_s:g}",
         )
     return after
@@ -692,7 +774,8 @@ async def _restore_after_human_wait(
     waited = max(0.0, waited_s)
     # 无论是否从 elapsed 剔除都记账：这是诊断「人工介入占了多少」的唯一数据源
     run.human_wait_s += waited
-    await apply_playback_settings(page, muted=config.mute, rate=config.rate)
+    target = _target_rate(config, run)
+    await apply_playback_settings(page, muted=config.mute, rate=target)
     state = await read_video_state(page)
     if state is not None and not state.is_at_end(config.end_tolerance_s):
         await play_video(page)
@@ -709,13 +792,122 @@ async def _restore_after_human_wait(
         position_text,
         duration_text,
     )
-    if after is not None and not rates_match(after.playback_rate, config.rate):
+    if after is not None and not rates_match(after.playback_rate, target):
         LOGGER.warning(
             "人工等待后倍速仍未生效（读回 %s，目标 %.2f）：平台可能限制了该倍速档，下轮自愈会再试",
             observed,
-            config.rate,
+            target,
         )
     return after
+
+
+# ---------------------------------------------------------------------------
+# T19 自适应倍速对齐：视频跑太快、平台追不上时临时降速
+# ---------------------------------------------------------------------------
+
+
+async def _apply_aligned_rate(
+    page: VideoPage,
+    config: PlaybackConfig,
+    run: _LessonRun,
+    desired: float,
+    reason: str,
+) -> VideoState | None:
+    """按对齐结论重新下发倍速并读回（T19）；返回读回后的播放器快照。
+
+    只由 :func:`_align_rate` 在状态切换时调用（不是每 poll 下发）；读回不在容差内
+    只记 warning，真正的纠偏仍交给 T16 的自愈（它以 run.desired_rate 为目标）。
+    """
+    run.desired_rate = desired
+    run.catch_up_switches += 1
+    result = await set_rate(page, desired)
+    observed = result.observed
+    LOGGER.info(
+        "倍速对齐：%s（下发 %.2f，读回 %s）",
+        reason,
+        desired,
+        "?" if observed is None else f"{observed:.2f}",
+    )
+    if observed is not None and not rates_match(observed, desired):
+        LOGGER.warning(
+            "倍速对齐下发后未生效（读回 %.2f，目标 %.2f）：平台可能拒绝了这个档位，"
+            "下轮自愈会以该目标继续重试",
+            observed,
+            desired,
+        )
+    return await read_video_state(page)
+
+
+async def _align_rate(
+    page: VideoPage,
+    config: PlaybackConfig,
+    run: _LessonRun,
+    video: VideoState | None,
+    percent: float | None,
+) -> VideoState | None:
+    """自适应倍速对齐（T19）：按 lag = 视频进度 - 平台进度 调整目标倍速。
+
+    规则（真机 2026-12-16：1.8 生效、但平台按墙钟记，lag 一路涨到 44）：
+
+    * lag >= catch_up_high（默认 20）→ 目标倍速临时降到 catch_up_rate（默认 1.0）；
+    * 降到 lag <= catch_up_low（默认 8）→ 恢复目标倍速（迟滞区间，避免 1.8/1.0 横跳）；
+    * 回退重播次数达到 retry_budget // 2 且 lag 仍在高位 → 本课剩余固定降速档，不再冲高
+      （回退预算应该留给平台真追不上来的课，而不是用来追自己放出去的进度）。
+
+    只在状态切换时下发一次倍速；返回读回后的快照，没动返回 None。
+    adaptive_rate=False 时直接返回 None（行为完全回到 T16 的固定倍速）。
+    """
+    if not config.adaptive_rate or run.catch_up_locked:
+        return None
+    lag = progress_lag(video, percent)
+    if lag is None:
+        return None
+    target = _target_rate(config, run)
+    catch_up = config.catch_up_rate
+    threshold = config.retry_budget // 2
+    if threshold > 0 and run.retries >= threshold and lag >= config.catch_up_high:
+        run.catch_up_locked = True
+        if run.catching_up:
+            LOGGER.info(
+                "倍速对齐：本课已回退 %d 次（预算 %d）且 lag=%.1f 仍 >= %.1f，"
+                "剩余时间固定按 %.2f 倍速播放、不再提速",
+                run.retries,
+                config.retry_budget,
+                lag,
+                config.catch_up_high,
+                catch_up,
+            )
+            return None
+        run.catching_up = True
+        return await _apply_aligned_rate(
+            page,
+            config,
+            run,
+            catch_up,
+            f"回退 {run.retries} 次（预算 {config.retry_budget}）后 lag={lag:.1f} >= "
+            f"{config.catch_up_high:g}，本课剩余固定按 {catch_up:.2f} 播放、不再冲高",
+        )
+    if not run.catching_up and lag >= config.catch_up_high:
+        run.catching_up = True
+        return await _apply_aligned_rate(
+            page,
+            config,
+            run,
+            catch_up,
+            f"lag={lag:.1f} >= {config.catch_up_high:g}（视频进度快于平台），"
+            f"临时降速 {target:.2f} -> {catch_up:.2f}",
+        )
+    if run.catching_up and lag <= config.catch_up_low:
+        run.catching_up = False
+        return await _apply_aligned_rate(
+            page,
+            config,
+            run,
+            config.rate,
+            f"lag={lag:.1f} <= {config.catch_up_low:g}（平台已追上），"
+            f"恢复目标倍速 {catch_up:.2f} -> {config.rate:.2f}",
+        )
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -934,7 +1126,11 @@ async def _play_loop(
             run.duration_s = duration
             ended_deadline = None
             LOGGER.info("课时 duration 变为 %.1fs，复位播放基准：%s", duration, lesson.title)
-            await _start_playback(page, config)
+            # T19：换源后从当前目标倍速重新起步（锁定降速则继续用 catch_up_rate）
+            if not run.catch_up_locked:
+                run.desired_rate = None
+                run.catching_up = False
+            await _start_playback(page, config, _target_rate(config, run))
             video = await read_video_state(page) or video
             stall_position = video.current_time
             stall_progress = run.last_progress
@@ -1031,6 +1227,11 @@ async def _play_loop(
         if last_diagnostic_at is None or now - last_diagnostic_at >= config.diagnostic_interval_s:
             LOGGER.info("%s", format_diagnostic(video, percent))
             last_diagnostic_at = now
+
+        # T19 自适应倍速对齐：lag 超阈值就临时降速、平台追上再恢复（只在下发时打日志）
+        aligned = await _align_rate(page, config, run, video, percent)
+        if aligned is not None:
+            video = aligned
 
         # T16 倍速/暂停自愈（节流，默认每 rate_check_interval_s 检查一次）
         if now - last_heal_at >= config.rate_check_interval_s:
@@ -1190,6 +1391,8 @@ async def learn_lesson(
     4. 轮询（``poll_s``）：读 currentTime/duration 与平台进度；``duration`` 变了就复位基准；
        同时读回真实 ``playbackRate`` / ``paused``（T16）：倍速漂移或非预期暂停就重下发并
        读回确认（``rate_check_interval_s`` 节流），并每 ``diagnostic_interval_s`` 打一行诊断；
+       自适应倍速对齐（T19）：``lag = 视频进度% - 平台进度%`` 超过 ``catch_up_high`` 就降到
+       ``catch_up_rate``，等 ``lag <= catch_up_low`` 再恢复；``adaptive_rate=False`` 关闭；
     5. 平台 ≥100 → COMPLETED；视频到末尾再复读 ``confirm_s`` 秒仍不足 → 有界回退重播（C5）
        或 FAILED_PROGRESS；
     6. 停滞（``stall_s`` 内 currentTime 与平台进度都不动）→ ``play()`` 最多 2 次 → FAILED_STALL；
@@ -1233,6 +1436,15 @@ async def learn_lesson(
             "本课倍速被平台重置并自愈 %d 次（目标 rate=%.2f）：%s",
             run.rate_fixes,
             config.rate,
+            lesson.title,
+        )
+    if run.catch_up_switches:
+        LOGGER.info(
+            "本课自适应倍速调整 %d 次（目标 rate=%.2f，降速档 %.2f，锁定降速=%s）：%s",
+            run.catch_up_switches,
+            config.rate,
+            config.catch_up_rate,
+            run.catch_up_locked,
             lesson.title,
         )
     elapsed = max(0.0, config.now() - started_at)

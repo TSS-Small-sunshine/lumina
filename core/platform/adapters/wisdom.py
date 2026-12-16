@@ -35,11 +35,17 @@ M1 范围：只做目录采集 + 定位/激活 + 进度读取；不做播放控�
 
 选择器来源：每条常量后面的注释写明 fixture 行号与字符偏移（行内片段可 grep 校验）。
 
-T17 补充（课中弹题，2026-12-16）：spec 里唯一的弹题选择器 QUIZ_TOPIC_TITLE_SELECTOR
-（overlays.yaml QUESTION_STUDYWISDOM 的 .topic-title）在真机 0 命中，本适配器不再只靠它：
-WisdomAdapter.overlays 在「已知选择器都没命中 QUIZ」时，改用
-core.playback.quiz.detect_quiz 的多候选探针兜底（候选表集中在 quiz 模块，
-全部标注「待真机验证」）。真正的作答/采集由 core.playback.lesson_runner 接线。
+T18 补充（课中弹题 / AI 随堂练习，2026-12-16 真机 quiz-20261216-090147）：
+
+8. spec 里唯一的弹题选择器 QUIZ_TOPIC_TITLE_SELECTOR（overlays.yaml QUESTION_STUDYWISDOM 的
+   ``.topic-title``）真机 **0 命中**；实际弹的是「AI 随堂练习」，容器是
+   ``.ai-test-question-wrapper``（标题 ``.tit``、关闭 ``.close-box svg.icon-close``，选项没有
+   input[type=radio]，见 quiz 模块 docstring）。本适配器因此把 ``_OVERLAY_RULES`` 里的 QUIZ
+   配方换成实测容器 :data:`core.playback.quiz.QUIZ_MEASURED_CONTAINER_SELECTOR`（旧 ``.topic-title``
+   仍保留为老结构快路径），两者都没命中时再用 :func:`core.playback.quiz.detect_quiz`
+   的候选快照兜底（未知弹层）。
+   真正是「关闭还是作答」由 core.playback.quiz.answer_quiz 决定（AI 练习优先关闭）；
+   本适配器只负责「看见它、报出来、阻塞播放」。
 """
 
 from __future__ import annotations
@@ -64,7 +70,12 @@ from core.platform.base import (
     PlatformProgress,
     ProgressSource,
 )
-from core.playback.quiz import QUIZ_TOPIC_TITLE_SELECTOR, QuizInfo, detect_quiz
+from core.playback.quiz import (
+    QUIZ_MEASURED_CONTAINER_SELECTOR,
+    QUIZ_TOPIC_TITLE_SELECTOR,
+    QuizInfo,
+    detect_quiz,
+)
 
 __all__ = [
     "ACTIVATE_POLL_MS",
@@ -641,11 +652,19 @@ class CatalogPage(PageLike, Protocol):
 #: 用 ``count>0`` 会每门课都误报「有弹窗」（spec 里 LEGACY_STUDYTIME_POPUP 的同类坑）。
 _OVERLAY_RULES: Final = (
     (
-        # spec 的弹题选择器（真机 0 命中，2026-12-16）；命中不了时由 overlays() 里的
-        # detect_quiz 多候选探针兜底，所以这里保留它只当「快路径 + 老结构回滚」用。
+        # 实测容器（2026-12-16 真机 quiz-20261216-090147）：AI 随堂练习的 .ai-test-question-wrapper。
+        # 命中不了时由 overlays() 里的 detect_quiz 候选快照兜底（老结构 / 未知弹层）。
+        QUIZ_MEASURED_CONTAINER_SELECTOR,
+        OverlayKind.QUIZ,
+        "课中弹题 / AI 随堂练习（实测 .ai-test-question-wrapper，2026-12-16）",
+        True,
+    ),
+    (
+        # spec 的旧弹题选择器（overlays.yaml QUESTION_STUDYWISDOM，真机 0 命中）：
+        # 只当「平台回滚到老结构」的快路径；实测容器不命中时它才可能出现在页面上。
         QUIZ_TOPIC_TITLE_SELECTOR,
         OverlayKind.QUIZ,
-        "新版课中弹题（overlays.yaml QUESTION_STUDYWISDOM，真机 0 命中待复核）",
+        "旧版课中弹题（overlays.yaml QUESTION_STUDYWISDOM；真机 0 命中，仅老结构兜底）",
         True,
     ),
     (
@@ -1123,7 +1142,7 @@ class WisdomAdapter(BaseCourseAdapter):
         )
 
     async def _quiz_overlay(self, page: CatalogPage) -> Overlay | None:
-        """用 quiz 探针补一条弹题干扰层（spec 的 .topic-title 真机 0 命中时的兜底）。
+        """用 quiz 候选快照补一条弹题干扰层（实测容器没命中时的兜底）。
 
         探针（:func:`core.playback.quiz.detect_quiz`）是只读 + 打标记，不点不提交，
         可以安全地在每个轮询周期调用；页面不支持 / 探测失败时返回 None（按「没弹题」继续，
@@ -1137,9 +1156,10 @@ class WisdomAdapter(BaseCourseAdapter):
         if info is None:
             return None
         matched = info.matched_selector or info.container_selector
+        practice = "，AI 随堂练习" if info.is_ai_practice else ""
         detail = (
             f"课中弹题（{info.evidence or 'unknown'} 命中 {matched}；"
-            f"题型 {info.kind.value}，选项 {len(info.options)} 个）"
+            f"题型 {info.kind.value}，选项 {len(info.options)} 个{practice}）"
         )
         return Overlay(kind=OverlayKind.QUIZ, handle=matched, detail=detail, blocking=True)
 

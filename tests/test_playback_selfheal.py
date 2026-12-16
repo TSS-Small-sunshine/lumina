@@ -28,6 +28,7 @@ from core.playback.lesson_runner import (
     PlaybackConfig,
     format_diagnostic,
     learn_lesson,
+    progress_lag,
 )
 from core.playback.video_control import (
     JS_APPLY_SETTINGS,
@@ -436,17 +437,27 @@ async def test_human_wait_counts_in_elapsed_when_exclusion_disabled() -> None:
 
 
 def test_format_diagnostic_is_the_documented_line() -> None:
-    """诊断行格式：``rate=1.80 paused=False t=123.4/1188.0 platform=68.0%``。"""
+    """诊断行格式（T19 起固定带 lag）：rate=1.80 lag=-57.6 paused=... platform=68.0%。"""
     video = VideoState(
         current_time=123.4, duration=1188.0, paused=False, playback_rate=1.8, video_width=1280
     )
+    # 视频进度 10.4%（123.4/1188），平台 68% → lag = -57.6（平台比视频还快，照实打印）
     assert format_diagnostic(video, 68.0) == (
-        "rate=1.80 paused=False t=123.4/1188.0 platform=68.0%"
+        "rate=1.80 lag=-57.6 paused=False t=123.4/1188.0 platform=68.0%"
     )
     # 读不到：用 ? 占位，不拿 0 冒充
     unknown = format_diagnostic(VideoState(), None)
-    assert "rate=?" in unknown and "platform=?" in unknown
-    assert format_diagnostic(None, None) == "rate=? paused=? t=?/? platform=?"
+    assert "rate=?" in unknown and "platform=?" in unknown and "lag=?" in unknown
+    assert format_diagnostic(None, None) == "rate=? lag=? paused=? t=?/? platform=?"
+
+
+def test_progress_lag_is_video_progress_minus_platform() -> None:
+    """lag = 视频进度% - 平台进度%（T19 的定义，正数 = 视频跑在平台前面）。"""
+    video = VideoState(current_time=372.1, duration=379.9, paused=False, playback_rate=1.8)
+    assert progress_lag(video, 54.0) == pytest.approx(372.1 / 379.9 * 100.0 - 54.0, abs=0.05)
+    assert progress_lag(video, None) is None
+    assert progress_lag(VideoState(duration=0.0), 10.0) is None  # 没就绪不硬算
+    assert progress_lag(None, 10.0) is None
 
 
 async def test_diagnostic_line_is_throttled(caplog: pytest.LogCaptureFixture) -> None:
@@ -468,7 +479,9 @@ async def test_diagnostic_line_is_throttled(caplog: pytest.LogCaptureFixture) ->
         )
 
     assert outcome.status is LessonStatus.COMPLETED
-    pattern = re.compile(r"^rate=1\.80 paused=False t=\d+\.\d/20\.0 platform=\d+\.\d%$")
+    pattern = re.compile(
+        r"^rate=1\.80 lag=-?\d+\.\d paused=False t=\d+\.\d/20\.0 platform=\d+\.\d%$"
+    )
     lines = [record.getMessage() for record in caplog.records if pattern.match(record.getMessage())]
     assert 4 <= len(lines) <= 6, f"诊断行数量异常（{len(lines)}）：{lines}"
     # 40 个 poll 若每轮一条会是 40 行；这里断言「节流生效」而不是只断言「有输出」

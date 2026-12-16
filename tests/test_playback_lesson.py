@@ -18,6 +18,8 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import time
 from typing import Any
 
@@ -645,6 +647,11 @@ def test_config_defaults_and_rate_clamp() -> None:
     assert config.seek_back_margin_s == 2.0
     assert PlaybackConfig(rate=9.0).rate == 1.8
     assert PlaybackConfig(rate=0.1).rate == 0.5
+    # T19 自适应倍速对齐的生产默认值：开启 + 20/8 迟滞 + 降速档 1.0
+    assert config.adaptive_rate is True
+    assert (config.catch_up_high, config.catch_up_low) == (20.0, 8.0)
+    assert config.catch_up_rate == 1.0
+    assert PlaybackConfig(catch_up_rate=9.0).catch_up_rate == 1.8  # 降速档同样夹进 0.5~1.8
     # 控制注入默认关闭：M1 单独使用时行为与以前完全一致（不查任何外部标志）
     assert config.should_stop is None
     assert config.on_poll is None
@@ -654,6 +661,11 @@ def test_config_defaults_and_rate_clamp() -> None:
         PlaybackConfig(retry_budget=-1)
     with pytest.raises(ValueError):
         PlaybackConfig(progress_gain_threshold=-1.0)
+    # 迟滞区间必须 high > low（相等会让降速/恢复每 poll 来回横跳）
+    with pytest.raises(ValueError):
+        PlaybackConfig(catch_up_high=8.0, catch_up_low=8.0)
+    with pytest.raises(ValueError):
+        PlaybackConfig(catch_up_low=-1.0)
 
 
 # =============================================================================
@@ -862,3 +874,220 @@ async def test_control_callback_errors_do_not_break_playback(
     )
 
     assert outcome.status is LessonStatus.COMPLETED
+
+
+# =============================================================================
+# 10. T19 自适应倍速对齐：lag 超阈值降速、平台追上恢复、不再靠回退重播
+# =============================================================================
+
+
+class RateAwareVideo(FakeVideo):
+    """按 playbackRate 推进的假 video（T19：降速必须真的让视频慢下来）。"""
+
+    def tick(self, elapsed: float) -> None:
+        if self.frozen or self.paused or self.ended:
+            return
+        step = max(0.0, elapsed) * float(self.playback_rate or 1.0)
+        self.current_time = min(self.duration, self.current_time + step)
+        if self.freeze_after_s is not None and self.current_time >= self.freeze_after_s:
+            self.current_time = self.freeze_after_s
+            self.frozen = True
+            self.paused = True
+            return
+        if self.current_time >= self.duration:
+            self.ended = True
+            self.paused = True
+            self.reached_end += 1
+
+
+class RateTracePage(FakeVideoPage):
+    """假 page + 记录每次静音/倍速下发（T19 要断言 set_rate 的调用与读回值）。"""
+
+    def __init__(self, video: FakeVideo, clock: FakeClock) -> None:
+        super().__init__(video)
+        self.clock = clock
+        self.applied: list[tuple[float, float]] = []
+
+    async def evaluate(self, expression: str, arg: Any = None) -> Any:
+        if expression is JS_APPLY_SETTINGS:
+            self.applied.append((self.clock.now(), float(arg[1])))
+        return await super().evaluate(expression, arg)
+
+    @property
+    def applied_rates(self) -> list[float]:
+        return [rate for _, rate in self.applied]
+
+
+def _wall_clock_progress(clock: FakeClock, duration: float) -> Any:
+    """平台进度模型：按墙钟记（真机 09:03:51 t=372s/98% 却只有 54% 的形态）。"""
+    return lambda: min(100.0, clock.now() / duration * 100.0)
+
+
+class CatchUpPlatform:
+    """平台进度模型（真机形态）：平时按墙钟记，降速后才「补报」并把进度接到视频上。
+
+    依据：真机 09:05:43 平台 80%、09:05:50 却直接读到 100%（aria-valuenow 不是实时值，
+    会跳变）；这里把「降速后补报、追平后按内容计」建成可复现的假平台。
+    """
+
+    def __init__(self, clock: FakeClock, video: FakeVideo) -> None:
+        self.clock = clock
+        self.video = video
+        self.reported = 0.0
+        self.last = 0.0
+        self.synced = False
+
+    def percent(self) -> float:
+        now = self.clock.now()
+        duration = self.video.duration
+        wall_pct = min(100.0, now / duration * 100.0)
+        pos_pct = min(100.0, self.video.current_time / duration * 100.0)
+        if (self.video.playback_rate or 1.0) <= 1.0 + 1e-9:
+            self.synced = True  # 降速后平台补报：aria-valuenow 直接跳到视频进度
+        if self.synced:
+            self.reported = max(self.reported, pos_pct)
+        else:
+            self.reported = max(self.reported, wall_pct)
+        self.last = now
+        return min(100.0, max(0.0, self.reported))
+
+
+async def test_lag_over_high_slows_down_and_reads_back(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """lag 超过 catch_up_high：目标倍速降到 catch_up_rate（1.0），且读回值确认生效。"""
+    clock = FakeClock()
+    video = RateAwareVideo(duration=20.0)
+    clock.on_tick(video.tick)
+    page = RateTracePage(video, clock)
+    adapter = FakeAdapter(progress_fn=_wall_clock_progress(clock, video.duration))
+
+    with caplog.at_level(logging.INFO, logger="core.playback.lesson_runner"):
+        # retry_budget=0：只验证「降速」，不让后面的回退重播掺进来
+        outcome = await learn_lesson(
+            page, adapter, LESSON, make_config(clock, retry_budget=0), MemorySink()
+        )
+
+    # 视频在 1.0 倍速下播完时平台只到 80%（墙钟模型），不回退（预算 0）→ 失败结论
+    assert outcome.status is LessonStatus.FAILED_PROGRESS
+    # 首次下发目标倍速 1.8；lag 到 20 时降速到 1.0；读回也是 1.0（不是只「下发成功」）
+    assert page.applied_rates[0] == pytest.approx(1.8)
+    assert page.applied_rates[-1] == pytest.approx(1.0)
+    assert video.playback_rate == pytest.approx(1.0)
+    # 降速只发生一次：自愈不会把主动降速当成「被平台重置」又拉回 1.8
+    assert sum(1 for rate in page.applied_rates if abs(rate - 1.0) < 1e-6) == 1
+    assert all(abs(rate - 1.0) < 1e-6 for rate in page.applied_rates[1:])
+    # 降速 INFO 带原因（lag 与阈值都能从日志回溯）
+    aligned = [record.getMessage() for record in caplog.records if "倍速对齐" in record.getMessage()]
+    assert any("临时降速" in line and "lag=" in line for line in aligned), aligned
+
+
+async def test_lag_back_under_low_restores_target_rate(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """降速后平台追上来（lag <= catch_up_low）：恢复目标倍速 1.8，且读回确认。"""
+    clock = FakeClock()
+    video = RateAwareVideo(duration=20.0)
+    clock.on_tick(video.tick)
+    page = RateTracePage(video, clock)
+    state = {"slow_at": 0.0, "reported": 0.0}
+
+    def progress() -> float:
+        now = clock.now()
+        duration = video.duration
+        wall_pct = min(100.0, now / duration * 100.0)
+        if (video.playback_rate or 1.0) <= 1.0 + 1e-9:
+            if state["slow_at"] == 0.0:
+                state["slow_at"] = now
+            # 平台侧补报：降速后按 1.5 倍墙钟速度追赶（真机 80% → 100% 的跳变形态）
+            bonus = min(wall_pct, 1.5 * (now - state["slow_at"]) / duration * 100.0)
+            state["reported"] = max(state["reported"], wall_pct + bonus)
+        else:
+            state["reported"] = max(state["reported"], wall_pct)
+        return min(100.0, state["reported"])
+
+    adapter = FakeAdapter(progress_fn=progress)
+
+    def should_stop() -> bool:
+        # 恢复 1.8（第 3 次下发）后立刻收尾：本用例只验证「降速 → 恢复」这条链
+        return sum(1 for rate in page.applied_rates if abs(rate - 1.8) < 1e-6) >= 2
+
+    with caplog.at_level(logging.INFO, logger="core.playback.lesson_runner"):
+        outcome = await learn_lesson(
+            page, adapter, LESSON, make_config(clock, should_stop=should_stop), MemorySink()
+        )
+
+    assert outcome.status is LessonStatus.ABORTED
+    assert [round(rate, 2) for rate in page.applied_rates] == [1.8, 1.0, 1.8]
+    assert video.playback_rate == pytest.approx(1.8)  # 读回值确实回到了目标倍速
+    aligned = [record.getMessage() for record in caplog.records if "倍速对齐" in record.getMessage()]
+    assert any("临时降速" in line for line in aligned), aligned
+    assert any("恢复目标倍速" in line for line in aligned), aligned
+
+
+async def test_slowing_down_avoids_all_retries(event_sink: MemorySink) -> None:
+    """平台在降速后会补报：整节只靠降速追平，一次回退重播都不触发。"""
+    clock = FakeClock()
+    video = RateAwareVideo(duration=20.0)
+    clock.on_tick(video.tick)
+    page = RateTracePage(video, clock)
+    platform = CatchUpPlatform(clock, video)
+    adapter = FakeAdapter(progress_fn=platform.percent)
+
+    outcome = await learn_lesson(page, adapter, LESSON, make_config(clock), event_sink)
+
+    assert outcome.status is LessonStatus.COMPLETED
+    assert outcome.retries == 0
+    assert video.seek_calls == []  # 没有 seek，就没有「回退重播」
+    assert "lesson.retry" not in event_sink.kinds()
+    # 确实靠降速救回来的：整节至少降过一次速
+    assert any(abs(rate - 1.0) < 1e-6 for rate in page.applied_rates)
+
+
+async def test_diagnostic_line_has_lag_field(caplog: pytest.LogCaptureFixture) -> None:
+    """运行期诊断行固定带 lag=，且视频确实跑在前面时 lag 为正（不是恒 0 的假字段）。"""
+    clock = FakeClock()
+    video = RateAwareVideo(duration=20.0)
+    clock.on_tick(video.tick)
+    page = RateTracePage(video, clock)
+    adapter = FakeAdapter(progress_fn=_wall_clock_progress(clock, video.duration))
+
+    with caplog.at_level(logging.INFO, logger="core.playback.lesson_runner"):
+        await learn_lesson(
+            page, adapter, LESSON, make_config(clock, retry_budget=0), MemorySink()
+        )
+
+    pattern = re.compile(
+        r"^rate=1\.\d\d lag=-?\d+\.\d paused=(?:True|False) "
+        r"t=\d+\.\d/\d+\.\d platform=\d+\.\d%$"
+    )
+    lines = [record.getMessage() for record in caplog.records if pattern.match(record.getMessage())]
+    assert lines, [record.getMessage() for record in caplog.records]
+    assert any(re.search(r"lag=(?:[1-9]\d*\.\d)", line) for line in lines), lines
+
+
+async def test_adaptive_rate_off_keeps_legacy_fixed_rate_behavior(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """adaptive_rate=False：回到 T16 的固定倍速（lag 再大也不降速），诊断格式不变。"""
+    clock = FakeClock()
+    video = RateAwareVideo(duration=20.0)
+    clock.on_tick(video.tick)
+    page = RateTracePage(video, clock)
+    adapter = FakeAdapter(progress_fn=_wall_clock_progress(clock, video.duration))
+
+    with caplog.at_level(logging.INFO, logger="core.playback.lesson_runner"):
+        outcome = await learn_lesson(
+            page,
+            adapter,
+            LESSON,
+            make_config(clock, adaptive_rate=False, retry_budget=0),
+            MemorySink(),
+        )
+
+    assert outcome.status is LessonStatus.FAILED_PROGRESS
+    assert page.applied_rates == [pytest.approx(1.8)]  # 只有起播那一次下发
+    assert video.playback_rate == pytest.approx(1.8)
+    assert not [record for record in caplog.records if "倍速对齐" in record.getMessage()]
+    # 关掉开关不改变诊断格式：lag= 仍然在
+    assert any("lag=" in record.getMessage() for record in caplog.records)
