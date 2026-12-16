@@ -22,7 +22,7 @@
 | COMPLETED | 平台进度 ≥100 | ``lesson.done`` |
 | FAILED_STALL | 播放停滞且 play 恢复无效 | ``lesson.failed`` / ``FailureReason.STALLED`` |
 | FAILED_PROGRESS | 播完但平台进度上不去 / 有效进展不足 | ``lesson.failed`` / ``FailureReason.PROGRESS_REGRESSED`` |
-| INTERRUPTED_OVERLAY | 干扰（验证码/弹窗）在 ``overlay_wait_s`` 内没消失 | ``lesson.failed`` / ``FailureReason.HUMAN_TIMEOUT`` |
+| INTERRUPTED_OVERLAY | 干扰（验证码/弹窗）在 ``overlay_wait_s`` 内没消失（含激活阶段的验证层，T20） | ``lesson.failed`` / ``FailureReason.HUMAN_TIMEOUT`` |
 | FAILED_ACTIVATION | 选课/激活超时 | ``lesson.failed`` / ``FailureReason.ACTIVATE_TIMEOUT`` |
 | FAILED_PLAYER | ``<video>`` 不就绪 / 播放期异常（上游 F3/F8） | ``lesson.failed`` / ``FailureReason.PLAYBACK_ERROR`` |
 | ABORTED | 上层控制（停止 / 暂停 / 时长上限）在课时内命中 | **不发** ``lesson.failed``（不计失败统计） |
@@ -74,6 +74,32 @@ lesson.failed / overlay.detected / human.required），不新增 kind、不改�
 * 诊断行新增 ``lag=``：``rate=1.80 lag=18.3 paused=False t=123.4/380.0 platform=45.0%``；
   降速/恢复各打一条 INFO（含 lag 与阈值，真机日志可回溯）。
 
+## 激活被验证层阻断 → 转人工等待（T20，真机 2026-12-16 09:37）
+
+真机：``learn_course --max-lessons 1 --rate 1.5`` 在 0.7s 内把整节课记成
+``activate_timeout``——``adapter.activate()`` 看见易盾验证就直接抛 blocked，播放层当成失败。
+**这是错的处理方式**：人机验证是给「人」解的，用户把滑块拖过去就能继续。现在的处理
+（全部有上限、有事件、有证据）：
+
+1. 捕获激活阶段的 blocked 异常（适配器约定：异常带 ``overlays``，非空 = 可以等人工）：
+   发 ``overlay.detected``（kind/detail）+ ``human.required``（``timeout_s=overlay_wait_s``）；
+2. ``page.bring_to_front()`` 前置窗口 + WARNING 日志「需要你处理验证：…，最多等 N 秒」；
+3. 每 ``overlay_human_poll_s``（默认 2s）轮询遮挡是否消失，上限 ``overlay_wait_s``
+   （默认 300s）；
+4. 消失后重试 activate（≤ ``activate_retries`` 次，间隔 ``activate_retry_interval_s`` = 1s），
+   成功就继续播放；又弹出来就再等一轮（轮数也有上限）；
+5. 等满上限 → ``INTERRUPTED_OVERLAY`` / ``HUMAN_TIMEOUT``（**不是** ``playback_error``），
+   并把超时现场截图留在证据目录里。
+
+人工等待不计入停滞/耗时（复用 T16 语义）：等待时长累加进 ``run.human_wait_s``，
+``elapsed_s`` 按 ``human_wait_excludes_stall`` 剔除；等待期间 ``should_stop`` 命中时按
+``ABORTED`` 收尾不记失败。
+
+首次阻断还会落证据到 ``_诊断/overlay-<时间戳>/``（``page.png`` / ``overlay.html`` /
+``meta.json``）：用来判「真验证弹窗 vs 离屏容器误报」——离屏容器的 ``y=-1000000`` 与祖先
+``transform: translate(-1000000px)`` 会直接写在 meta 里。证据由适配器提供（谁懂 DOM 谁采），
+播放内核只负责落盘。
+
 ## 控制注入：课时内即时生效（需求 B9）
 
 M2 的 ``Runner.pause/stop`` 与时长上限原本只能在课时边界生效（最长延迟 = 当前课时剩余
@@ -107,14 +133,17 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
+from core.diagnose.snapshot import redact_url, strip_scripts_from_html
 from core.events import (
     EventSink,
     FailureReason,
@@ -145,11 +174,17 @@ from core.playback.video_control import (
 
 __all__ = [
     "JS_PAUSE_VIDEO",
+    "OVERLAY_DUMP_DIRNAME",
+    "OVERLAY_EVIDENCE_SCHEMA",
     "LessonOutcome",
     "LessonStatus",
+    "OverlayDump",
     "PlaybackConfig",
+    "capture_overlay_evidence",
+    "default_overlay_dump_root",
     "format_diagnostic",
     "learn_lesson",
+    "new_overlay_dump_dir",
     "progress_lag",
 ]
 
@@ -248,6 +283,15 @@ class PlaybackConfig:
         quiz_dump_root: 弹题 DOM 采集的根目录（T17；默认 None = 仓库下 ``_诊断``）。
             本课第一次遇到弹题时会把弹层 outerHTML/截图/候选选择器命中数写到
             ``<root>/quiz-<时间戳>/``，供之后定选择器；不写就不写，绝不影响播放。
+        overlay_human_poll_s: 激活被验证层阻断后「遮挡是否消失」的轮询间隔（T20，默认
+            2.0s）：间隔太短会一直抢 CDP，太长用户处理完也要干等。
+        activate_retries: 遮挡消失后重试 activate 的最多次数（T20，默认 3）：
+            人工解完验证后平台偶尔还会再弹一次，给几次重试但不无限循环。
+        activate_retry_interval_s: 每次重试之间的间隔（T20，默认 1.0s）：
+            给页面一点时间把弹层状态落下去。
+        overlay_dump_root: 遮挡证据（T20）落盘的根目录；None = 仓库下 ``_诊断``。
+            本课第一次阻断时写 ``<root>/overlay-<时间戳>/``（page.png / overlay.html /
+            meta.json），后续阻断不再重复采集（节流）。
         clock: 时间源（默认 ``time.monotonic``，测试注入虚拟时钟）。
         sleep: 等待函数（默认 ``asyncio.sleep``，测试注入快进实现）。
         should_stop: 控制注入（B9）：每个 poll 周期查一次，返回 ``True`` 表示上层要求
@@ -281,6 +325,10 @@ class PlaybackConfig:
     catch_up_rate: float = 1.0
     quiz_auto_answer: bool = True
     quiz_dump_root: Path | None = None
+    overlay_human_poll_s: float = 2.0
+    activate_retries: int = 3
+    activate_retry_interval_s: float = 1.0
+    overlay_dump_root: Path | None = None
     clock: ClockFn = _default_clock
     sleep: SleepFn = _default_sleep
     should_stop: Callable[[], bool] | None = None
@@ -300,11 +348,18 @@ class PlaybackConfig:
             "rate_check_interval_s",
             "diagnostic_interval_s",
             "catch_up_high",
+            "overlay_human_poll_s",
+            "activate_retry_interval_s",
         ):
             value = float(getattr(self, name))
             if value <= 0.0:
                 raise ValueError(f"PlaybackConfig.{name} 必须是正数：{value!r}")
-        for name in ("retry_budget", "recover_attempts", "overlay_episode_limit"):
+        for name in (
+            "retry_budget",
+            "recover_attempts",
+            "overlay_episode_limit",
+            "activate_retries",
+        ):
             value = int(getattr(self, name))
             if value < 0:
                 raise ValueError(f"PlaybackConfig.{name} 不能为负：{value!r}")
@@ -394,6 +449,8 @@ class _LessonRun:
     catch_up_locked: bool = False
     #: T19 本课降速/恢复的切换次数（日志与结课汇总用，不参与判定）。
     catch_up_switches: int = 0
+    #: T20 本课是否已经落过遮挡证据（首次阻断才采集，后续轮次只截图，避免刷目录）。
+    overlay_dumped: bool = False
 
     def advance(self, target: LessonState) -> None:
         """阶段迁移：按 state-machine.md 的迁移表走，非法迁移直接抛 ``InvalidTransition``。"""
@@ -1057,6 +1114,437 @@ def _emit_terminal(sink: EventSink, lesson: Lesson, outcome: LessonOutcome) -> N
 
 
 # ---------------------------------------------------------------------------
+# T20 激活被验证层阻断：转人工等待 + 证据采集
+#
+# 真机现象（2026-12-16 09:37，learn_course --max-lessons 1 --rate 1.5）：
+#   激活课时失败（大模型定义和发展历程）：课时激活被阻断：页面有需要人工处理的干扰层
+#   （captcha：易盾安全验证（overlays.yaml VERIFY_YIDUN）） → 整节课 0.7s 记失败。
+# 人机验证**不是失败**：用户在场时等两分钟、把滑块拖过去，课程就正常播了。所以激活阶段
+# 遇到「带 overlay 的 blocked」时：
+#
+#   1. 发 overlay.detected（kind/detail）+ human.required（沿用已有事件契约）；
+#   2. 窗口前置 + 醒目日志（需要你处理验证：…，最多等 N 秒）；
+#   3. 每 overlay_human_poll_s（默认 2s）轮询遮挡是否消失，上限 overlay_wait_s（默认 300s）；
+#   4. 消失后重试 activate（≤ activate_retries 次，间隔 activate_retry_interval_s），
+#      成功就继续播放；又弹出来就再等一轮（轮数同样有上限）；
+#   5. 等满上限 → INTERRUPTED_OVERLAY / HUMAN_TIMEOUT，并把超时现场截图留在证据目录里。
+#
+# 人工等待**不计入停滞 / 耗时**（复用 T16 语义）：等待时长累加进 run.human_wait_s，
+# learn_lesson 按 human_wait_excludes_stall 从 elapsed_s 里剔除；停滞计时在激活阶段
+# 本来就还没开始（播放循环才起），所以这里只影响耗时统计。
+#
+# 证据采集（首次阻断，节流）：_诊断/overlay-<时间戳>/ 下写 page.png（整页截图）、
+# overlay.html（遮挡节点 outerHTML，去 script / 行内 on*）、meta.json（时间 / URL 脱敏 /
+# 命中的规则 / 选择器命中数 / **每个候选节点的 rect 与视口、可见性判定原因、祖先链**）。
+# 这份证据就是用来定「真验证弹窗 vs 离屏容器误报」的：离屏容器的 y=-1000000 会直接写在
+# meta.json 里。证据内容由适配器提供（谁懂 DOM 谁采），本模块只负责落盘——播放内核
+# 不认课型，不硬编码任何平台选择器。
+# ---------------------------------------------------------------------------
+
+#: 遮挡证据目录名前缀（默认落在仓库根的 _诊断 下，与 quiz-* / run-* 同级）。
+OVERLAY_DUMP_DIRNAME: Final = "_诊断"
+#: 证据包 schema（meta.json 第一个字段就能看出是哪一版结构）。
+OVERLAY_EVIDENCE_SCHEMA: Final = "lumina.overlay-evidence/1"
+#: 证据里 overlay.html 的字符上限（与 quiz dump 同量级，别把 JSON/HTML 撑爆）。
+OVERLAY_DUMP_HTML_LIMIT: Final = 200_000
+#: 仓库根（默认证据目录的父目录）。
+_REPO_ROOT: Final = Path(__file__).resolve().parents[2]
+#: blocked 异常上携带「命中的阻塞干扰层」的属性名（鸭子类型：播放内核不依赖具体适配器）。
+BLOCKED_OVERLAYS_ATTR: Final = "overlays"
+#: blocked 异常上携带「现场证据」的属性名。
+BLOCKED_EVIDENCE_ATTR: Final = "evidence"
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayDump:
+    """一次遮挡证据落盘的结果（路径都存在，方便日志 / 事件里直接贴）。"""
+
+    out_dir: Path
+    screenshot_path: Path | None = None
+    html_path: Path | None = None
+    meta_path: Path | None = None
+    warnings: tuple[str, ...] = ()
+
+
+def default_overlay_dump_root() -> Path:
+    """默认证据根目录：仓库根下的 _诊断（与 quiz / tools 的采集目录同源）。"""
+    return _REPO_ROOT / OVERLAY_DUMP_DIRNAME
+
+
+def new_overlay_dump_dir(
+    root: str | Path | None = None, *, now: datetime | None = None
+) -> Path:
+    """生成 _诊断/overlay-<时间戳> 目录（**只命名不创建**；重名追加 -2 / -3，不覆盖旧证据）。"""
+    base = Path(root) if root is not None else default_overlay_dump_root()
+    stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    target = base / f"overlay-{stamp}"
+    suffix = 2
+    while target.exists():
+        target = base / f"overlay-{stamp}-{suffix}"
+        suffix += 1
+    return target
+
+
+def _read_page_url(page: object) -> str:
+    """读页面 URL（异常时返回空串，不打断落盘）。"""
+    try:
+        return str(getattr(page, "url", "") or "").strip()
+    except Exception:
+        return ""
+
+
+async def _save_page_screenshot(page: object, path: Path, warnings: list[str]) -> Path | None:
+    """整页截图；页面不支持 / 截图失败只记 warning（截图不是落盘的硬前提）。"""
+    method = getattr(page, "screenshot", None)
+    if method is None:
+        warnings.append("页面对象不支持 screenshot，跳过截图")
+        return None
+    try:
+        result = method(path=str(path), full_page=True)
+        if inspect.isawaitable(result):
+            await result
+    except Exception as err:  # noqa: BLE001 - 截图失败只少一份证据，不能影响播放
+        warnings.append(f"截图失败：{type(err).__name__}: {err}")
+        return None
+    return path if path.exists() else None
+
+
+async def capture_overlay_evidence(
+    page: object,
+    out_dir: str | Path | None = None,
+    *,
+    overlays: Sequence[Overlay] = (),
+    evidence: Mapping[str, object] | None = None,
+    note: str = "",
+) -> OverlayDump:
+    """把「激活被验证层挡住」的现场落成 page.png + overlay.html + meta.json。
+
+    真机价值（T20）：2026-12-16 09:37 那次 captcha 到底是真验证弹窗，还是易盾 SDK 预创建
+    的离屏容器误报，光看日志判不了。这份证据里每个候选节点都带 rect / 视口 / 可见性判定 /
+    祖先链（见 :func:`core.platform.adapters.wisdom.collect_overlay_evidence`），再加一张
+    整页截图就能一眼定案；meta 里的 URL 已脱敏，可以安全外发。
+
+    Args:
+        page: 播放页（只用到可选的 screenshot / content，缺了也能落 meta）。
+        out_dir: 输出目录（默认 _诊断/overlay-<时间戳>；不存在会创建）。
+        overlays: 命中的阻塞干扰层（写进 meta，方便对照是哪个规则阻断的）。
+        evidence: 适配器采好的现场证据（含 overlay_html）；没有就退回整页 HTML。
+        note: 备注（调用方保证不含凭证）。
+    """
+    target = Path(out_dir) if out_dir is not None else new_overlay_dump_dir()
+    target.mkdir(parents=True, exist_ok=True)
+    warnings: list[str] = []
+    payload = dict(evidence) if evidence is not None else None
+    raw_html = ""
+    if payload is not None:
+        candidate_html = payload.pop("overlay_html", "")
+        if isinstance(candidate_html, str):
+            raw_html = candidate_html
+        captured = payload.get("warnings")
+        if isinstance(captured, Sequence) and not isinstance(captured, (str, bytes)):
+            warnings.extend(str(item) for item in captured)
+    if not raw_html:
+        content = getattr(page, "content", None)
+        if content is not None:
+            try:
+                result = content()
+                if inspect.isawaitable(result):
+                    result = await result
+            except Exception as err:  # noqa: BLE001 - 采集要尽力而为
+                warnings.append(f"读整页 HTML 失败：{type(err).__name__}: {err}")
+            else:
+                if isinstance(result, str) and result:
+                    raw_html = result
+                    warnings.append(
+                        "blocked 异常没带 overlay.html，退回整页 HTML（看 meta 的 rules[].candidates）"
+                    )
+    if not raw_html:
+        raw_html = "<!-- 没有抓到遮挡节点 HTML（页面已关闭 / 遮挡已消失 / 适配器未提供证据） -->"
+        warnings.append("没有任何 HTML 可取")
+    html_path = target / "overlay.html"
+    html_path.write_text(
+        strip_scripts_from_html(raw_html)[:OVERLAY_DUMP_HTML_LIMIT], encoding="utf-8"
+    )
+    screenshot_path = await _save_page_screenshot(page, target / "page.png", warnings)
+    probe_url = ""
+    if payload is not None and isinstance(payload.get("url"), str):
+        probe_url = str(payload["url"])
+    meta: dict[str, object] = {
+        "schema": OVERLAY_EVIDENCE_SCHEMA,
+        "captured_at": datetime.now(UTC).isoformat(),
+        "note": note,
+        "url": redact_url(probe_url or _read_page_url(page)),
+        "overlays": [
+            {
+                "kind": overlay.kind.value,
+                "handle": overlay.handle,
+                "detail": overlay.detail,
+                "blocking": overlay.blocking,
+            }
+            for overlay in overlays
+        ],
+        "probe": payload,
+        "files": {
+            "screenshot": screenshot_path.name if screenshot_path is not None else None,
+            "html": html_path.name,
+        },
+        "warnings": warnings,
+    }
+    meta_path = target / "meta.json"
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return OverlayDump(
+        out_dir=target,
+        screenshot_path=screenshot_path,
+        html_path=html_path,
+        meta_path=meta_path,
+        warnings=tuple(warnings),
+    )
+
+
+def _blocked_overlay_info(
+    err: BaseException,
+) -> tuple[tuple[Overlay, ...], Mapping[str, object] | None]:
+    """从激活异常里取「命中的阻塞干扰层 + 现场证据」（鸭子类型，不依赖具体适配器）。
+
+    约定（见 wisdom.WisdomActivateBlockedError）：blocked 类异常把自己命中的
+    :class:`core.platform.base.Overlay` 放在 overlays 属性上、证据放在 evidence 属性上。
+    **overlays 为空就不算「可等人工」**（点击被遮罩吃掉 / 页面被踢走，等也不会好），
+    仍然按 FAILED_ACTIVATION 处理。
+    """
+    raw_overlays = getattr(err, BLOCKED_OVERLAYS_ATTR, None)
+    overlays: tuple[Overlay, ...] = ()
+    if isinstance(raw_overlays, Sequence) and not isinstance(raw_overlays, (str, bytes)):
+        overlays = tuple(item for item in raw_overlays if isinstance(item, Overlay))
+    raw_evidence = getattr(err, BLOCKED_EVIDENCE_ATTR, None)
+    evidence = (
+        dict(raw_evidence) if isinstance(raw_evidence, Mapping) and raw_evidence else None
+    )
+    return overlays, evidence
+
+
+async def _blocking_overlays(
+    adapter: CourseAdapter, page: VideoPage
+) -> tuple[Overlay, ...]:
+    """当前还在的阻塞干扰层（空 = 遮挡已经被人工处理掉）。"""
+    return tuple(overlay for overlay in await _read_overlays(adapter, page) if overlay.blocking)
+
+
+async def _capture_timeout_screenshot(
+    page: object, config: PlaybackConfig, dump_dir: Path | None
+) -> Path | None:
+    """超时后保留现场：截一张 page-timeout.png（首次证据目录优先，没有就新建一个）。"""
+    target = dump_dir if dump_dir is not None else new_overlay_dump_dir(config.overlay_dump_root)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except Exception as err:  # noqa: BLE001 - 建不了目录就放弃截图，不能因此改变结论
+        LOGGER.warning("创建超时截图目录失败（跳过截图）：%s", err)
+        return None
+    warnings: list[str] = []
+    path = await _save_page_screenshot(page, target / "page-timeout.png", warnings)
+    for warning in warnings:
+        LOGGER.warning("超时截图：%s", warning)
+    return path
+
+
+async def _wait_human_overlay(
+    page: VideoPage,
+    adapter: CourseAdapter,
+    lesson: Lesson,
+    config: PlaybackConfig,
+    sink: EventSink,
+    run: _LessonRun,
+    overlays: tuple[Overlay, ...],
+    evidence: Mapping[str, object] | None,
+    *,
+    round_index: int,
+) -> LessonOutcome | None:
+    """激活阶段被验证层挡住 → 前置窗口 + human.required + 限时等人处理。
+
+    返回 ``None`` = 遮挡已消失（调用方重试 activate）；返回结论 = 超时
+    （INTERRUPTED_OVERLAY / HUMAN_TIMEOUT）或控制中止（ABORTED）。
+
+    状态机说明：本阶段停在 ``SELECTING``（迁移表里 SELECTING 只能去 ACTIVE / FAILED，
+    没有「等待人工」这一态；与 ABORTED 一样，人工等待只体现在结论与事件上，不硬造迁移）。
+    """
+    started = config.now()
+    kinds = "、".join(sorted({overlay.kind.value for overlay in overlays}))
+    detail_text = "；".join(overlay.detail or overlay.handle for overlay in overlays)
+    for overlay in overlays:
+        sink.emit(
+            OverlayDetected(
+                overlay_kind=overlay.kind,
+                action="await_human",
+                detail=f"激活课时被阻断：{overlay.detail or overlay.handle}",
+                blocking=True,
+            )
+        )
+    sink.emit(
+        HumanRequired(
+            reason=f"激活课时被验证层阻断：{kinds}",
+            hint=(
+                f"请在浏览器里完成验证（第 {round_index} 轮）：窗口已前置，程序每 "
+                f"{config.overlay_human_poll_s:g}s 检查一次、最多等 "
+                f"{config.overlay_wait_s:g}s；验证消失后会自动重试激活并继续播放，超时会保留现场"
+            ),
+            timeout_s=config.overlay_wait_s,
+        )
+    )
+    await _bring_page_to_front(page)
+    LOGGER.warning(
+        "需要你处理验证：%s，最多等 %gs（第 %d 轮；窗口已前置，处理完自动继续）：%s",
+        detail_text,
+        config.overlay_wait_s,
+        round_index,
+        lesson.title,
+    )
+    dump_path: Path | None = None
+    if not run.overlay_dumped:
+        run.overlay_dumped = True
+        try:
+            dump = await capture_overlay_evidence(
+                page,
+                new_overlay_dump_dir(config.overlay_dump_root),
+                overlays=overlays,
+                evidence=evidence,
+                note=f"激活课时被阻断（第 {round_index} 轮）：{detail_text}",
+            )
+        except Exception as err:  # noqa: BLE001 - 证据只是排障材料，不能影响等人/重试
+            LOGGER.warning("遮挡证据采集失败（不影响人工等待与重试）：%s", err)
+        else:
+            dump_path = dump.out_dir
+            LOGGER.info(
+                "遮挡首次命中：证据已落盘到 %s（page.png 整页截图 / overlay.html 遮挡节点 / "
+                "meta.json 含每个候选的 rect+视口+可见性判定）",
+                dump.out_dir,
+            )
+    LOGGER.info(
+        "人工等待开始（不计入停滞/耗时，上限 %gs）：%s", config.overlay_wait_s, lesson.title
+    )
+    while True:
+        _poll_tick(config)
+        if _stop_requested(config):
+            run.human_wait_s += max(0.0, config.now() - started)
+            return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
+        remaining = started + config.overlay_wait_s - config.now()
+        if remaining <= 0.0:
+            waited = max(0.0, config.now() - started)
+            run.human_wait_s += waited
+            shot = await _capture_timeout_screenshot(page, config, dump_path)
+            where = f"，现场截图：{shot}" if shot is not None else ""
+            return _failure(
+                run,
+                LessonStatus.INTERRUPTED_OVERLAY,
+                f"{kinds} 验证层 {config.overlay_wait_s:g}s 内没有被人工处理掉"
+                f"（人工等待 {waited:.1f}s 已从耗时里剔除）{where}",
+            )
+        await config.wait(min(config.overlay_human_poll_s, remaining))
+        if not await _blocking_overlays(adapter, page):
+            break
+    waited = max(0.0, config.now() - started)
+    run.human_wait_s += waited
+    LOGGER.info(
+        "遮挡已消失（人工等待 %.1fs，第 %d 轮；不计入停滞/耗时）：%s",
+        waited,
+        round_index,
+        lesson.title,
+    )
+    _emit_overlay_resolved(sink, overlays)
+    return None
+
+
+async def _activate_lesson(
+    page: VideoPage,
+    adapter: CourseAdapter,
+    lesson: Lesson,
+    config: PlaybackConfig,
+    sink: EventSink,
+    run: _LessonRun,
+) -> LessonOutcome | None:
+    """激活课时；被验证层阻断就转人工等待。返回 ``None`` = 已激活（可以继续播放）。
+
+    返回结论的三种情形：普通激活失败（FAILED_ACTIVATION）、验证等待超时 / 反复弹
+    （INTERRUPTED_OVERLAY / HUMAN_TIMEOUT）、控制中止（ABORTED）。
+
+    重试口径（T20）：**只有出现过「可等人工的 blocked」之后才重试**——普通课程点不中
+    课时仍然一次就报 FAILED_ACTIVATION（保持原有「所有等待都有上限、不死等」的行为）。
+    出现 blocked 之后，每次「人工处理掉 → 重试激活」都有独立上限：
+
+    * blocked 轮数 ≤ ``activate_retries``（又弹出来就再等一轮，轮数有上限）；
+    * 重试激活的尝试次数 ≤ ``activate_retries``，每次间隔 ``activate_retry_interval_s``。
+    """
+    blocked_rounds = 0
+    attempts_after_block = 0
+    failure = ""
+    while True:
+        _poll_tick(config)
+        if _stop_requested(config):
+            return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
+        try:
+            await adapter.activate(page, lesson)
+        except Exception as err:
+            overlays, evidence = _blocked_overlay_info(err)
+            if overlays:
+                blocked_rounds += 1
+                if blocked_rounds > config.activate_retries:
+                    kinds = "、".join(sorted({overlay.kind.value for overlay in overlays}))
+                    return _failure(
+                        run,
+                        LessonStatus.INTERRUPTED_OVERLAY,
+                        f"验证层被人工处理 {blocked_rounds - 1} 次后仍然反复出现（{kinds}），"
+                        "放弃自动重试以免无限等待",
+                    )
+                outcome = await _wait_human_overlay(
+                    page,
+                    adapter,
+                    lesson,
+                    config,
+                    sink,
+                    run,
+                    overlays,
+                    evidence,
+                    round_index=blocked_rounds,
+                )
+                if outcome is not None:
+                    return outcome
+                # 遮挡已消失：隔 activate_retry_interval_s 再重试激活（给页面落状态的时间）
+                await config.wait(config.activate_retry_interval_s)
+                continue
+            LOGGER.warning("激活课时失败（%s）：%s", lesson.title, err)
+            failure = f"激活课时失败：{err!r}"
+        else:
+            try:
+                activated = await _wait_activated(page, adapter, lesson, config)
+            except Exception as err:
+                LOGGER.warning("激活课时失败（%s）：%s", lesson.title, err)
+                failure = f"激活课时失败：{err!r}"
+            else:
+                if activated:
+                    return None
+                if _stop_requested(config):
+                    return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
+                failure = (
+                    f"{config.activation_timeout_s}s 内课时没有变成 active（current 标记未出现）"
+                )
+        # 走到这里 = 这次尝试没成功且不是「又弹出验证」。没等过人工就直接失败（老行为）。
+        if blocked_rounds == 0:
+            return _failure(run, LessonStatus.FAILED_ACTIVATION, failure)
+        attempts_after_block += 1
+        if attempts_after_block >= config.activate_retries:
+            return _failure(
+                run,
+                LessonStatus.FAILED_ACTIVATION,
+                f"人工处理掉验证后重试激活 {attempts_after_block} 次仍未成功：{failure}",
+            )
+        LOGGER.info(
+            "人工处理掉验证后重试激活（第 %d 次，间隔 %gs）：%s",
+            attempts_after_block,
+            config.activate_retry_interval_s,
+            lesson.title,
+        )
+        await config.wait(config.activate_retry_interval_s)
+
+
+# ---------------------------------------------------------------------------
 # 播放循环
 # ---------------------------------------------------------------------------
 
@@ -1336,24 +1824,16 @@ async def _drive_lesson(
 
     每个「等」的阶段（激活 / 播放器就绪 / 播放循环）都查 ``should_stop``：命中时
     优雅收尾成 ``ABORTED``，不会被误判成 ``FAILED_ACTIVATION`` / ``FAILED_PLAYER``。
+
+    激活阶段单独交给 :func:`_activate_lesson`（T20）：它把「被验证层阻断」从失败里拆出来，
+    转成有上限的人工等待 + 重试，只有等满上限才返回 INTERRUPTED_OVERLAY。
     """
     if _stop_requested(config):
         return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
     run.advance(LessonState.SELECTING)
-    try:
-        await adapter.activate(page, lesson)
-        activated = await _wait_activated(page, adapter, lesson, config)
-    except Exception as err:
-        LOGGER.warning("激活课时失败（%s）：%s", lesson.title, err)
-        return _failure(run, LessonStatus.FAILED_ACTIVATION, f"激活课时失败：{err!r}")
-    if not activated:
-        if _stop_requested(config):
-            return await _abort_gracefully(page, run, _CONTROL_ABORT_REASON)
-        return _failure(
-            run,
-            LessonStatus.FAILED_ACTIVATION,
-            f"{config.activation_timeout_s}s 内课时没有变成 active（current 标记未出现）",
-        )
+    activation = await _activate_lesson(page, adapter, lesson, config, sink, run)
+    if activation is not None:
+        return activation
     run.advance(LessonState.ACTIVE)
     video = await _wait_video_ready(page, config)
     if video is None:
@@ -1385,7 +1865,10 @@ async def learn_lesson(
 
     0. 每个 poll 周期先查 ``config.should_stop``：停止 / 暂停 / 时长上限命中 → 暂停播放、
        不再等待，返回 ``ABORTED``（不发 ``lesson.failed``、不计失败统计，需求 B9）；
-    1. ``adapter.activate`` → 轮询 ``is_active``（≤ ``activation_timeout_s``）；
+    1. ``adapter.activate`` → 轮询 ``is_active``（≤ ``activation_timeout_s``）；激活被验证层
+       阻断（带 overlay 的 blocked 异常）→ 前置窗口 + ``human.required`` + 限时等人处理
+       （每 ``overlay_human_poll_s`` 轮询、上限 ``overlay_wait_s``）→ 消失后重试 activate
+       （≤ ``activate_retries`` 次）→ 超时 ``INTERRUPTED_OVERLAY``（T20）；
     2. 等 ``<video>`` 就绪（``duration`` > 0，≤ ``video_ready_timeout_s``）；
     3. 静音 + 倍速 + play；
     4. 轮询（``poll_s``）：读 currentTime/duration 与平台进度；``duration`` 变了就复位基准；

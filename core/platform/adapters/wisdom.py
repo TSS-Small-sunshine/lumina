@@ -46,20 +46,38 @@ T18 补充（课中弹题 / AI 随堂练习，2026-12-16 真机 quiz-20261216-09
    的候选快照兜底（未知弹层）。
    真正是「关闭还是作答」由 core.playback.quiz.answer_quiz 决定（AI 练习优先关闭）；
    本适配器只负责「看见它、报出来、阻塞播放」。
+
+T20（激活被验证层阻断，真机 2026-12-16 09:37）：
+
+9. 那次 ``learn_course --max-lessons 1 --rate 1.5`` 在 0.7s 内把整节课判失败：
+   ``activate()`` 看见 captcha 就抛 `WisdomActivateBlockedError`，播放层记
+   ``FAILED_ACTIVATION``。**对真人机验证这是错的处理方式**——用户在场时等两分钟、
+   把滑块拖过去就能继续播。现在 blocked 异常带上命中的干扰层与现场证据，
+   由播放层转人工等待（``human.required`` → 轮询 → 重试激活 → 超时才
+   ``INTERRUPTED_OVERLAY``），见 ``core.playback.lesson_runner`` 的 T20 段。
+10. 可见性判定加强：``is_visible()`` + 「矩形与视口相交」仍会误报易盾 SDK 预创建、
+   ``opacity:0`` 淡入 / 祖先 ``position:fixed`` 离屏摆放的 ``.yidun_popup .yidun_modal``。
+   现在改为「JS 探针取原始事实 + Python 侧 ``judge_overlay_visibility`` 判」：
+   rect 宽高 > 0、与视口相交、自身/祖先 display/visibility/opacity 可见、
+   祖先没有离屏 ``transform`` / 视口外 ``fixed``。判定在 Python 侧是为了能单测
+   （假页喂离屏 rect → 不阻断；喂视口内 rect → 阻断）。
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, ClassVar, Final, Protocol, runtime_checkable
 from urllib.parse import parse_qs, urlparse, urlsplit
 
+from core.diagnose.snapshot import count_selector_hits, redact_url
 from core.events import OverlayKind
 from core.platform.base import (
     BaseCourseAdapter,
@@ -81,7 +99,17 @@ __all__ = [
     "ACTIVATE_POLL_MS",
     "ACTIVATE_STRATEGIES",
     "ACTIVATE_TIMEOUT_MS",
+    "MIN_VISIBLE_OPACITY",
+    "MIN_VISIBLE_SIZE_PX",
+    "OFFSCREEN_TRANSFORM_PX",
+    "OVERLAY_CHAIN_LIMIT",
+    "OVERLAY_DUMP_HTML_LIMIT",
+    "OVERLAY_PROBE_JS",
+    "OVERLAY_PROBE_SCHEMA",
     "ActivateOutcome",
+    "OverlayCandidate",
+    "OverlayProbe",
+    "OverlayStyle",
     "CATALOG_JS",
     "CLICK_TIMEOUT_MS",
     "CURRENT_IDS_JS",
@@ -123,14 +151,20 @@ __all__ = [
     "WisdomLessonNotFoundError",
     "WisdomNode",
     "build_catalog",
+    "collect_overlay_evidence",
     "course_title_from_text",
+    "judge_overlay_visibility",
     "normalize_text",
     "parse_course_id",
+    "parse_overlay_probe",
     "parse_duration",
     "parse_percent",
     "parse_sort_no",
+    "probe_overlay",
+    "rect_intersects_viewport",
     "resolve_platform_progress",
     "split_class_tokens",
+    "transformed_offset",
 ]
 
 LOGGER = logging.getLogger(__name__)
@@ -272,12 +306,31 @@ class WisdomActivateTimeoutError(TimeoutError):
 class WisdomActivateBlockedError(RuntimeError):
     """激活被挡住：验证码/弹题等需人工处理的干扰层，或点击后页面被跳走。
 
-    与 :class:`WisdomActivateTimeoutError` 的区别：这类失败**再等也不会好**，
+    与 :class:`WisdomActivateTimeoutError` 的区别：等待本身不会让页面变好，
     所以要立刻带明确原因上抛，而不是干等满 5s（需求 D3）。
+
+    T20（真机 2026-12-16 09:37）：**人机验证不是失败**——用户在场时等两分钟、把
+    滑块拖过去，课程就正常播了；直接判课时失败是错的处理方式。所以异常里带上命中的
+    干扰层与现场证据，由播放层转人工等待：验证消失后重试激活，超时才判
+    ``INTERRUPTED_OVERLAY``（``HUMAN_TIMEOUT``）。
+
+    Attributes:
+        reason: 人话原因（直接进日志 / 事件 detail）。
+        overlays: 命中的干扰层。**非空 = 可以等人工**（验证码 / 弹题）；
+            空 = 点击被遮罩吃掉 / 页面被踢走，等也没用，仍按失败处理。
+        evidence: 现场证据（每个候选节点的 rect / 视口 / 可见性判定 / 祖先链，见
+            :func:`collect_overlay_evidence`），播放层据此落盘到 ``_诊断/overlay-*/``。
     """
 
-    def __init__(self, reason: str) -> None:
+    def __init__(
+        self,
+        reason: str,
+        overlays: Sequence[Overlay] = (),
+        evidence: Mapping[str, object] | None = None,
+    ) -> None:
         self.reason = reason
+        self.overlays: tuple[Overlay, ...] = tuple(overlays)
+        self.evidence: dict[str, object] | None = dict(evidence) if evidence else None
         super().__init__(f"课时激活被阻断：{reason}")
 
 
@@ -724,29 +777,192 @@ def _viewport_size(page: object) -> tuple[int, int] | None:
     return None
 
 
-def _box_in_viewport(
-    box: Mapping[str, object] | None, viewport: tuple[int, int] | None
+# ---------------------------------------------------------------------------
+# 干扰层可见性判定（T20）：rect + 视口 + 样式 + 祖先链
+#
+# 真机误报链（2026-12-16 09:37，本节课 0.7s 就被判失败）：易盾的
+# .yidun_popup .yidun_modal / #tcaptcha_transform_dy 这类容器是 SDK 预创建 + 离屏摆放
+# （transform: translate(-1000000px)、position: fixed 在视口外、或 opacity: 0 等着淡入），
+# 而 Playwright 的 is_visible() 只看 bbox 非空 + visibility —— 对它们一律返回 True。
+# 只按「可见」判，等于每门课都可能误报「有验证码」，把激活直接判失败。
+#
+# 判定拆两步：
+#   1. OVERLAY_PROBE_JS 只回**原始事实**（rect / display / visibility / opacity /
+#      祖先链的 position+transform+rect，最多 24 层）；
+#   2. Python 侧 judge_overlay_visibility 按 spec VERIFY_YIDUN 的 visibility_rule
+#      （display 非 none、visibility 非 hidden、opacity>0.05、尺寸>0 且在视口内）判
+#      「算不算真的可见干扰层」。
+#
+# 判定放在 Python 是为了**可单测**：假页喂「离屏 rect」→ 不阻断；喂「视口内 rect」→ 阻断。
+# ---------------------------------------------------------------------------
+
+#: 探针 schema 版本（meta.json 里能对上是哪一版探针采的证据）。
+OVERLAY_PROBE_SCHEMA: Final = "lumina.overlay-probe/1"
+
+#: 祖先平移超过这个像素数就算「离屏容器」：真机易盾容器用 -1000000；
+#: 取 10000 既留足余量（正常滑入动画最多几百 px），又不会把动画中间态误判成离屏。
+OFFSCREEN_TRANSFORM_PX: Final = 10_000.0
+
+#: 最小可交互尺寸（px）：宽高都要 **> 1px**（0x0 / 1x1 的占位节点不是干扰层）。
+MIN_VISIBLE_SIZE_PX: Final = 1.0
+
+#: opacity 阈值（与 spec VERIFY_YIDUN 的 visibility_rule 一致：opacity > 0.05 才算可见）。
+MIN_VISIBLE_OPACITY: Final = 0.05
+
+#: 祖先链最多回溯层数（再往上是 body/html，没有判定价值）。
+OVERLAY_CHAIN_LIMIT: Final = 24
+
+#: 证据里 overlay.html 的字符上限（与 quiz dump 同量级，别把 JSON/HTML 撑爆）。
+OVERLAY_DUMP_HTML_LIMIT: Final = 200_000
+
+#: 干扰层可见性探针：**只取事实、不判语义**（判定在 Python 侧，见 judge_overlay_visibility）。
+#: 参数 spec：{selector, limit, html_limit, chain_limit, schema}；返回
+#: {schema, selector, viewport, count, candidates: [{index, rect, chain, html}]}。
+OVERLAY_PROBE_JS: Final = r"""
+(spec) => {
+  const selector = String(spec.selector || '');
+  const limit = Math.max(1, spec.limit | 0);
+  const htmlLimit = Math.max(0, spec.html_limit | 0);
+  const chainLimit = Math.max(1, spec.chain_limit | 0);
+  let nodes = [];
+  try { nodes = Array.from(document.querySelectorAll(selector)); } catch (err) { nodes = []; }
+  const round = (value) => Number(Number(value).toFixed(1));
+  const rectOf = (box) => ({
+    x: round(box.x), y: round(box.y),
+    width: round(box.width), height: round(box.height),
+  });
+  const styleOf = (el) => {
+    const cs = window.getComputedStyle(el);
+    const cls = typeof el.className === 'string' ? el.className : '';
+    return {
+      tag: String((el.tagName || '').toLowerCase()),
+      cls: cls.slice(0, 160),
+      display: cs ? String(cs.display || '') : '',
+      visibility: cs ? String(cs.visibility || '') : '',
+      opacity: cs ? Number(cs.opacity === '' ? 1 : cs.opacity) : 1,
+      position: cs ? String(cs.position || '') : '',
+      transform: cs ? String(cs.transform || '') : '',
+      rect: rectOf(el.getBoundingClientRect()),
+    };
+  };
+  const chainOf = (el) => {
+    const out = [];
+    let node = el;
+    let depth = 0;
+    while (node && node.nodeType === 1 && depth < chainLimit) {
+      out.push(styleOf(node));
+      node = node.parentElement;
+      depth += 1;
+    }
+    return out;
+  };
+  return {
+    schema: spec.schema,
+    selector: selector,
+    viewport: { width: window.innerWidth | 0, height: window.innerHeight | 0 },
+    count: nodes.length,
+    candidates: nodes.slice(0, limit).map((el, index) => ({
+      index: index,
+      rect: rectOf(el.getBoundingClientRect()),
+      chain: chainOf(el),
+      html: htmlLimit > 0 ? String(el.outerHTML || '').slice(0, htmlLimit) : '',
+    })),
+  };
+}
+"""
+
+
+#: 矩阵 / 平移函数（matrix(...) / matrix3d(...) / translate(...)）。
+_TRANSFORM_FN_RE: Final = re.compile(r'^([a-zA-Z0-9]+)\(([^)]*)\)$')
+_NUMBER_RE: Final = re.compile(r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?')
+
+
+def transformed_offset(transform: str) -> tuple[float, float] | None:
+    """从 computed transform 里取平移量（px）；没有平移 / 不可解析返回 None。
+
+    真机易盾的离屏容器用 translate(-1000000px, 0)（computed 后是
+    matrix(1, 0, 0, 1, -1000000, 0)），所以按矩阵第 5/6 个数字（matrix3d 是第 13/14 个）
+    取平移；translate/translateX/translateY/translate3d 只解析 px 值
+    （百分比平移要相对自身尺寸，这里不猜）。
+    """
+    text = (transform or "").strip()
+    if not text or text.lower() == "none":
+        return None
+    match = _TRANSFORM_FN_RE.match(text)
+    if match is None:
+        return None
+    name = match.group(1).lower()
+    numbers: list[float] = []
+    for chunk in match.group(2).split(","):
+        piece = chunk.strip()
+        if not piece:
+            continue
+        if not name.startswith("matrix") and not piece.lower().endswith("px"):
+            return None
+        found = _NUMBER_RE.search(piece)
+        if found is None:
+            continue
+        numbers.append(float(found.group(0)))
+    if name == "matrix" and len(numbers) >= 6:
+        return numbers[4], numbers[5]
+    if name == "matrix3d" and len(numbers) >= 14:
+        return numbers[12], numbers[13]
+    if name in ("translate", "translate3d") and numbers:
+        return numbers[0], (numbers[1] if len(numbers) > 1 else 0.0)
+    if name == "translatex" and numbers:
+        return numbers[0], 0.0
+    if name == "translatey" and numbers:
+        return 0.0, numbers[0]
+    return None
+
+
+def rect_intersects_viewport(
+    rect: tuple[float, float, float, float] | None,
+    viewport: tuple[int, int] | None,
 ) -> bool:
-    """矩形是否与视口相交。
+    """矩形是否与视口相交（视口读不到时只看矩形本身）。
 
     真机坑：``#tcaptcha_transform_dy`` 是离屏预加载的易盾容器（y=-1000000，300x153），
     Playwright 的 ``is_visible()`` 对它返回 True；只按可见性判会误报「有验证码」。
     """
-    if not isinstance(box, Mapping):
+    if rect is None:
         return False
-    try:
-        x = float(box["x"])  # type: ignore[arg-type]
-        y = float(box["y"])  # type: ignore[arg-type]
-        width = float(box["width"])  # type: ignore[arg-type]
-        height = float(box["height"])  # type: ignore[arg-type]
-    except (KeyError, TypeError, ValueError):
-        return False
-    if width <= 1.0 or height <= 1.0:
-        return False
+    x, y, width, height = rect
     if viewport is None:
         return True
     vw, vh = viewport
     return x < vw and x + width > 0 and y < vh and y + height > 0
+
+
+async def _maybe_await(value: object) -> object:
+    """兼容「同步假页 / 异步真页」的返回值：awaitable 就 await 一次。"""
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+def _box_in_viewport(
+    box: Mapping[str, object] | None, viewport: tuple[int, int] | None
+) -> bool:
+    """Playwright bounding_box 形态的矩形是否「尺寸有效且与视口相交」。
+
+    真机坑（2026-12-15 第二轮）：``#tcaptcha_transform_dy`` 是离屏预加载的易盾容器
+    （y=-1000000，300x153），Playwright 的 ``is_visible()`` 对它返回 True；只按可见性判
+    会误报「有验证码」。干扰层的完整判定见 :func:`judge_overlay_visibility`（T20）。
+    """
+    if not isinstance(box, Mapping):
+        return False
+    try:
+        rect = (
+            float(box["x"]),  # type: ignore[arg-type]
+            float(box["y"]),  # type: ignore[arg-type]
+            float(box["width"]),  # type: ignore[arg-type]
+            float(box["height"]),  # type: ignore[arg-type]
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+    if rect[2] <= MIN_VISIBLE_SIZE_PX or rect[3] <= MIN_VISIBLE_SIZE_PX:
+        return False
+    return rect_intersects_viewport(rect, viewport)
 
 
 def _box_center(box: Mapping[str, object]) -> tuple[float, float]:
@@ -758,16 +974,383 @@ def _box_center(box: Mapping[str, object]) -> tuple[float, float]:
     return x + width / 2.0, y + height / 2.0
 
 
+# ---------------------------------------------------------------------------
+# 干扰层候选：样式事实 + 可见性判定（纯函数，可单测；判定顺序见 judge 的 docstring）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayStyle:
+    """祖先链上一个元素的样式 / 几何事实（探针原样返回；判定在 Python 侧做）。"""
+
+    tag: str = ""
+    cls: str = ""
+    display: str = ""
+    visibility: str = ""
+    opacity: float = 1.0
+    position: str = ""
+    transform: str = ""
+    rect: tuple[float, float, float, float] | None = None
+
+    def to_meta(self) -> dict[str, object]:
+        """转成可落盘的证据（meta.json 的 rules[].candidates[].ancestors[]）。"""
+        return {
+            "tag": self.tag,
+            "cls": self.cls,
+            "display": self.display,
+            "visibility": self.visibility,
+            "opacity": self.opacity,
+            "position": self.position,
+            "transform": self.transform,
+            "rect": None if self.rect is None else _rect_meta(self.rect),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayCandidate:
+    """一个候选节点 + 可见性判定结论（``reason`` 就是「为什么阻断 / 为什么不阻断」）。"""
+
+    index: int
+    rect: tuple[float, float, float, float] | None
+    visible: bool
+    reason: str
+    chain: tuple[OverlayStyle, ...] = ()
+    html: str = ""
+
+    def to_meta(self) -> dict[str, object]:
+        """转成可落盘的证据（rect + 可见性判定 + 祖先链：定「真验证 / 误报」的全部依据）。"""
+        own = self.chain[0] if self.chain else OverlayStyle()
+        return {
+            "index": self.index,
+            "rect": None if self.rect is None else _rect_meta(self.rect),
+            "visible": self.visible,
+            "reason": self.reason,
+            "display": own.display,
+            "visibility": own.visibility,
+            "opacity": own.opacity,
+            "position": own.position,
+            "transform": own.transform,
+            "ancestors": [style.to_meta() for style in self.chain[1:]],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayProbe:
+    """一次探针结果：候选（已判定）+ 视口；``ok=False`` = 页面不支持探针（走 locator 兜底）。"""
+
+    selector: str
+    candidates: tuple[OverlayCandidate, ...] = ()
+    viewport: tuple[int, int] | None = None
+    ok: bool = True
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def visible(self) -> tuple[OverlayCandidate, ...]:
+        """判定为「真的可见」的候选（空 = 这个选择器不算遮挡）。"""
+        return tuple(candidate for candidate in self.candidates if candidate.visible)
+
+
+def _rect_meta(rect: tuple[float, float, float, float]) -> dict[str, float]:
+    """矩形 → JSON 形态（字段名与 Playwright bounding_box 一致，方便对照真机）。"""
+    return {"x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]}
+
+
+def _rect_text(rect: tuple[float, float, float, float]) -> str:
+    """矩形 → 一行短文本（进日志 / 判定原因，别刷一大段 JSON）。"""
+    return f"x={rect[0]:g},y={rect[1]:g},{rect[2]:g}x{rect[3]:g}"
+
+
+def _viewport_text(viewport: tuple[int, int] | None) -> str:
+    """视口 → ``1440x900``；读不到就是「读不到」（不要拿 0 冒充）。"""
+    return "读不到" if viewport is None else f"{viewport[0]}x{viewport[1]}"
+
+
+def _parse_rect(raw: object) -> tuple[float, float, float, float] | None:
+    """探针矩形 → 4 元组；缺字段 / 非数字 / 含 NaN 一律 None。"""
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        rect = (float(raw["x"]), float(raw["y"]), float(raw["width"]), float(raw["height"]))  # type: ignore[arg-type]
+    except (KeyError, TypeError, ValueError):
+        return None
+    return rect if all(math.isfinite(value) for value in rect) else None
+
+
+def _parse_opacity(raw: object) -> float:
+    """opacity 原值 → float；读不到按 1.0（不能因为缺字段把可见元素判成透明）。"""
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 1.0
+    return value if math.isfinite(value) else 1.0
+
+
+def _parse_style(raw: object) -> OverlayStyle | None:
+    """探针里的单个元素样式 → :class:`OverlayStyle`；结构不认识返回 None。"""
+    if not isinstance(raw, Mapping):
+        return None
+    return OverlayStyle(
+        tag=str(raw.get("tag") or ""),
+        cls=str(raw.get("cls") or "")[:160],
+        display=str(raw.get("display") or ""),
+        visibility=str(raw.get("visibility") or ""),
+        opacity=_parse_opacity(raw.get("opacity")),
+        position=str(raw.get("position") or ""),
+        transform=str(raw.get("transform") or ""),
+        rect=_parse_rect(raw.get("rect")),
+    )
+
+
+def judge_overlay_visibility(
+    rect: tuple[float, float, float, float] | None,
+    chain: Sequence[OverlayStyle] = (),
+    viewport: tuple[int, int] | None = None,
+) -> tuple[bool, str]:
+    """判「这个候选算不算真的可见干扰层」：``(是否可见, 人话原因)``。
+
+    判定链（按 spec VERIFY_YIDUN 的 visibility_rule，顺序即解释力）：
+
+    1. 读不到矩形 / 矩形含非有限值 → 不可见（节点不可布局）；
+    2. 自身或祖先 ``display:none`` / ``visibility:hidden|collapse`` /
+       ``opacity<=0.05`` → 不可见（SDK 预创建 + 等着淡入的对话框就是这种形态）；
+    3. 祖先被 ``transform`` 平移到离屏（|tx|/|ty| >= :data:`OFFSCREEN_TRANSFORM_PX`，
+       真机易盾用 -1000000），或祖先 ``position:fixed`` 且在视口外 → 不可见（离屏容器）；
+    4. 矩形宽高 <= 1px → 不可见（0x0 占位节点）；
+    5. 矩形与视口不相交 → 不可见（离屏预加载的 ``#tcaptcha_transform_dy`` 就是这种）；
+    6. 其余 → 可见。
+
+    两种结论都写清楚原因：日志里要能回答「这次为什么没阻断」，meta.json 里要能当证据。
+    """
+    if rect is None:
+        return False, "读不到矩形（节点不可布局 / 已脱离文档）"
+    if not all(math.isfinite(value) for value in rect):
+        return False, f"矩形含非有限值：{rect!r}"
+    for depth, style in enumerate(chain):
+        who = "自身" if depth == 0 else f"祖先 <{style.tag}>"
+        if style.display == "none":
+            return False, f"{who} display:none"
+        if style.visibility in ("hidden", "collapse"):
+            return False, f"{who} visibility:{style.visibility}"
+        if style.opacity <= MIN_VISIBLE_OPACITY:
+            return False, f"{who} opacity:{style.opacity:g} <= {MIN_VISIBLE_OPACITY:g}"
+        if depth > 0:
+            offset = transformed_offset(style.transform)
+            if offset is not None and max(abs(offset[0]), abs(offset[1])) >= OFFSCREEN_TRANSFORM_PX:
+                return False, (
+                    f"{who} 被 transform 平移出屏（translate {offset[0]:g}, {offset[1]:g}px）"
+                )
+            if style.position == "fixed" and style.rect is not None:
+                if not rect_intersects_viewport(style.rect, viewport):
+                    return False, (
+                        f"{who} position:fixed 且在视口外（rect={_rect_text(style.rect)}）"
+                    )
+    x, y, width, height = rect
+    if width <= MIN_VISIBLE_SIZE_PX or height <= MIN_VISIBLE_SIZE_PX:
+        return False, f"rect 宽高 <= {MIN_VISIBLE_SIZE_PX:g}px（{width:g}x{height:g}）"
+    if not rect_intersects_viewport(rect, viewport):
+        return False, (
+            f"rect 与视口不相交（rect={_rect_text(rect)}，视口={_viewport_text(viewport)}）"
+        )
+    return True, (
+        f"rect 与视口相交且样式可见（rect={_rect_text(rect)}，视口={_viewport_text(viewport)}）"
+    )
+
+
+def _parse_candidate(raw: object, viewport: tuple[int, int] | None) -> OverlayCandidate | None:
+    """探针里的单个候选 → :class:`OverlayCandidate`（含判定结论）。"""
+    if not isinstance(raw, Mapping):
+        return None
+    chain: list[OverlayStyle] = []
+    for item in raw.get("chain") or ():
+        style = _parse_style(item)
+        if style is not None:
+            chain.append(style)
+    rect = _parse_rect(raw.get("rect"))
+    if rect is None and chain:
+        rect = chain[0].rect
+    visible, reason = judge_overlay_visibility(rect, chain, viewport)
+    try:
+        index = int(raw.get("index") or 0)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        index = 0
+    html = raw.get("html")
+    return OverlayCandidate(
+        index=index,
+        rect=rect,
+        visible=visible,
+        reason=reason,
+        chain=tuple(chain),
+        html=html if isinstance(html, str) else "",
+    )
+
+
+def _viewport_from_probe(raw: object) -> tuple[int, int] | None:
+    """探针视口 → ``(width, height)``；读不到 / 非正数返回 None。"""
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        width = int(raw["width"])  # type: ignore[arg-type]
+        height = int(raw["height"])  # type: ignore[arg-type]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def parse_overlay_probe(
+    raw: object,
+) -> tuple[tuple[OverlayCandidate, ...], tuple[int, int] | None]:
+    """探针返回值 → ``(候选（已判定）, 视口)``；结构不认识时返回 ``((), None)``。"""
+    if not isinstance(raw, Mapping):
+        return (), None
+    viewport = _viewport_from_probe(raw.get("viewport"))
+    candidates: list[OverlayCandidate] = []
+    for item in raw.get("candidates") or ():
+        candidate = _parse_candidate(item, viewport)
+        if candidate is not None:
+            candidates.append(candidate)
+    return tuple(candidates), viewport
+
+
+async def probe_overlay(
+    page: object,
+    selector: str,
+    *,
+    limit: int = _OVERLAY_SCAN_LIMIT,
+    html_limit: int = 0,
+) -> OverlayProbe:
+    """用 JS 探针拿候选节点的原始事实，并在 Python 侧判可见性。
+
+    页面不支持 ``evaluate`` / 探针抛错 / 返回结构不认识 → ``OverlayProbe(ok=False)``，
+    调用方退回 locator + 视口判定（只投影 locator 的工程假页靠这条兜底）。
+    """
+    evaluator = getattr(page, "evaluate", None)
+    if evaluator is None:
+        return OverlayProbe(
+            selector=selector, ok=False, warnings=("页面对象没有 evaluate，退回 locator 判定",)
+        )
+    spec = {
+        "schema": OVERLAY_PROBE_SCHEMA,
+        "selector": selector,
+        "limit": int(limit),
+        "html_limit": int(html_limit),
+        "chain_limit": OVERLAY_CHAIN_LIMIT,
+    }
+    try:
+        raw = await _maybe_await(evaluator(OVERLAY_PROBE_JS, spec))
+    except Exception as err:  # noqa: BLE001 - 探针失败退回 locator 判定，绝不因此阻断激活
+        return OverlayProbe(
+            selector=selector,
+            ok=False,
+            warnings=(f"可见性探针失败（退回 locator 判定）：{type(err).__name__}: {err}",),
+        )
+    if not isinstance(raw, Mapping):
+        return OverlayProbe(
+            selector=selector, ok=False, warnings=("可见性探针返回不是对象，退回 locator 判定",)
+        )
+    candidates, viewport = parse_overlay_probe(raw)
+    return OverlayProbe(selector=selector, candidates=candidates, viewport=viewport)
+
+
+async def collect_overlay_evidence(
+    page: object,
+    *,
+    blocking: Sequence[Overlay] = (),
+    note: str = "",
+) -> dict[str, object]:
+    """采一份「遮挡现场」证据（纯数据，不落盘；落盘由播放层 :func:`capture_overlay_evidence`）。
+
+    真机价值（T20）：2026-12-16 09:37 那次 ``captcha：易盾安全验证`` 到底是真验证弹窗，
+    还是易盾 SDK 预创建的离屏容器误报，光看日志判不了。所以每个候选都带
+    **rect / 视口 / 可见性判定 / 祖先链**（而不是只报命中 / 未命中）：离屏容器的
+    ``y=-1000000`` 和 ``transform: translate(-1000000px)`` 会直接写在 meta.json 里。
+    """
+    warnings: list[str] = []
+    blocking_selectors = {overlay.handle for overlay in blocking if overlay.handle}
+    hits, hit_warnings = await count_selector_hits(
+        page, {selector: selector for selector, _kind, _detail, _blocking in _OVERLAY_RULES}
+    )
+    warnings.extend(hit_warnings)
+    viewport = _viewport_size(page)
+    rules: list[dict[str, object]] = []
+    overlay_html = ""
+    for selector, kind, detail, blocking_rule in _OVERLAY_RULES:
+        html_limit = OVERLAY_DUMP_HTML_LIMIT if selector in blocking_selectors else 0
+        probe = await probe_overlay(page, selector, html_limit=html_limit)
+        warnings.extend(probe.warnings)
+        viewport = probe.viewport or viewport
+        visible = probe.visible
+        rules.append(
+            {
+                "selector": selector,
+                "kind": kind.value,
+                "detail": detail,
+                "blocking": bool(blocking_rule),
+                "probe_ok": probe.ok,
+                "hit_count": hits.get(selector),
+                "visible_count": len(visible),
+                "candidates": [candidate.to_meta() for candidate in probe.candidates],
+            }
+        )
+        if not overlay_html:
+            overlay_html = next(
+                (candidate.html for candidate in visible if candidate.html), ""
+            )
+    return {
+        "schema": OVERLAY_PROBE_SCHEMA,
+        "captured_at": datetime.now(UTC).isoformat(),
+        "note": note,
+        "url": redact_url(_page_url(page)),
+        "viewport": None if viewport is None else {"width": viewport[0], "height": viewport[1]},
+        "blocking": [
+            {"kind": overlay.kind.value, "selector": overlay.handle, "detail": overlay.detail}
+            for overlay in blocking
+        ],
+        "rules": rules,
+        "selector_hits": dict(hits),
+        "overlay_html": overlay_html,
+        "warnings": warnings,
+    }
+
 def _is_course_url(url: str) -> bool:
     """URL 是否还在 wisdom 课程域（激活后用来发现「点击被平台踢到门户首页」）。"""
     lowered = (url or "").lower()
     return any(host in lowered for host in WISDOM_COURSE_HOSTS)
 
 
-def _describe_overlay(overlay: Overlay) -> str:
-    """阻塞干扰层 → 人话原因（直接进 blocked 异常文案）。"""
-    detail = overlay.detail or overlay.handle
-    return f"页面有需要人工处理的干扰层（{overlay.kind.value}：{detail}）"
+def _describe_overlays(overlays: Sequence[Overlay]) -> str:
+    """阻塞干扰层 → 人话原因（直接进 blocked 异常文案；多条用「；」分隔）。"""
+    if not overlays:
+        return "页面有需要人工处理的干扰层"
+    parts = [f"{overlay.kind.value}：{overlay.detail or overlay.handle}" for overlay in overlays]
+    return f"页面有需要人工处理的干扰层（{'；'.join(parts)}）"
+async def _locator_overlay_visible(
+    page: object, selector: str, viewport: tuple[int, int] | None
+) -> bool:
+    """兜底判定：locator 的 is_visible + 矩形与视口相交（探针不可用时的老路径）。
+
+    只投影 locator 的工程假页走这条；它**没有**样式 / 祖先链判定。真实 Playwright 页面
+    一定能走 :func:`probe_overlay`，所以生产环境不存在这个盲区。
+    """
+    factory = getattr(page, "locator", None)
+    if factory is None:
+        return False
+    try:
+        locator = factory(selector)
+        count = int(await _maybe_await(locator.count()))  # type: ignore[arg-type]
+        for index in range(min(count, _OVERLAY_SCAN_LIMIT)):
+            node = locator.nth(index)
+            visible = bool(await _maybe_await(node.is_visible()))
+            if not visible:
+                continue
+            box = await _maybe_await(node.bounding_box())
+            if _box_in_viewport(box if isinstance(box, Mapping) else None, viewport):
+                return True
+    except Exception as err:  # noqa: BLE001 - 兜底判定失败按「没有遮挡」处理（不能反过来堵死激活）
+        LOGGER.debug("兜底可见性判定失败（%s）：%s", selector, err)
+    return False
+
 # ---------------------------------------------------------------------------
 # 适配器
 # ---------------------------------------------------------------------------
@@ -881,9 +1464,9 @@ class WisdomAdapter(BaseCourseAdapter):
         if await self.is_active(page, lesson):
             return ActivateOutcome.ALREADY_ACTIVE
         await self.dismiss_known_popups(page, budget_ms=min(CLICK_TIMEOUT_MS, timeout_ms))
-        blocking = await self.blocking_overlay(page)
-        if blocking is not None:
-            raise WisdomActivateBlockedError(_describe_overlay(blocking))
+        blocking = await self.blocking_overlays(page)
+        if blocking:
+            raise await self._blocked_error(page, blocking, context="点击课时前检测到遮挡")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_ms / 1000.0
         start_url = _page_url(page)
@@ -996,12 +1579,34 @@ class WisdomAdapter(BaseCourseAdapter):
             return node
         return None
 
+    async def blocking_overlays(self, page: CatalogPage) -> tuple[Overlay, ...]:
+        """当前所有需要人工处理的阻塞干扰层（验证码 / 课中弹题）；没有返回空元组。
+
+        T20：激活前要把**整批**阻塞层带进 blocked 异常（播放层据此发 human.required 并
+        转人工等待），所以这里返回元组而不是单个；单数版本 :meth:`blocking_overlay`
+        保留给调试点用。
+        """
+        return tuple(overlay for overlay in await self.overlays(page) if overlay.blocking)
+
     async def blocking_overlay(self, page: CatalogPage) -> Overlay | None:
         """当前是否需要人工处理的阻塞干扰层（验证码 / 课中弹题）；没有返回 None。"""
-        for overlay in await self.overlays(page):
-            if overlay.blocking:
-                return overlay
-        return None
+        blocking = await self.blocking_overlays(page)
+        return blocking[0] if blocking else None
+
+    async def _blocked_error(
+        self, page: CatalogPage, blocking: Sequence[Overlay], *, context: str
+    ) -> WisdomActivateBlockedError:
+        """阻塞干扰层 → 带 overlay + 现场证据的异常（T20：让播放层能转人工等待）。
+
+        证据采集是**尽力而为**：采集失败只记 warning，异常照抛（带着 overlays，人工等待
+        仍然能走），绝不能因为落不了证据又把激活判成普通失败。
+        """
+        evidence: dict[str, object] | None = None
+        try:
+            evidence = await collect_overlay_evidence(page, blocking=blocking, note=context)
+        except Exception as err:  # noqa: BLE001 - 采集失败不影响「转人工」这条主路径
+            LOGGER.warning("遮挡证据采集失败（按无证据继续转人工）：%s", err)
+        return WisdomActivateBlockedError(_describe_overlays(blocking), blocking, evidence)
 
     async def _strategy_locator(self, locator: Any, strategy: str) -> Any | None:
         """按策略取真正要点的元素：节点本身 / 标题 / 编号。"""
@@ -1092,9 +1697,11 @@ class WisdomAdapter(BaseCourseAdapter):
             if await self.is_active(page, lesson):
                 return True
             if checks % 4 == 0:
-                blocking = await self.blocking_overlay(page)
-                if blocking is not None:
-                    raise WisdomActivateBlockedError(_describe_overlay(blocking))
+                blocking = await self.blocking_overlays(page)
+                if blocking:
+                    raise await self._blocked_error(
+                        page, blocking, context="点击课时后检测到遮挡"
+                    )
                 current_url = _page_url(page)
                 if start_is_course and not _is_course_url(current_url):
                     host = urlsplit(current_url).hostname or "（读不到域名）"
@@ -1164,29 +1771,32 @@ class WisdomAdapter(BaseCourseAdapter):
         return Overlay(kind=OverlayKind.QUIZ, handle=matched, detail=detail, blocking=True)
 
     async def overlays(self, page: CatalogPage) -> tuple[Overlay, ...]:
-        """按**可见性 + 视口内**枚举已知干扰层（常驻隐藏 / 离屏预加载的不算）。
+        """按「几何 + 样式 + 祖先链」枚举已知干扰层（常驻隐藏 / 离屏预加载的不算）。
 
         真机坑（2026-12-15 第二轮）：``#tcaptcha_transform_dy`` 是离屏预加载的易盾容器
         （y=-1000000，尺寸 300x153），Playwright ``is_visible()`` 对它是 True——只按可见性判
-        会把每门课都误报成「有验证码」，把激活直接堵死。所以再加一道「矩形与视口相交」。
+        会把每门课都误报成「有验证码」，把激活直接堵死。
+
+        T20（2026-12-16 09:37 真机）：只加「矩形与视口相交」还不够——校验型的验证弹窗是
+        SDK 预创建 + ``opacity:0`` 淡入 / 祖先 ``position:fixed`` 离屏摆放的，几何上可能
+        恰好落在视口里。所以判定改成两步：JS 探针取原始事实（:data:`OVERLAY_PROBE_JS`），
+        Python 侧按 :func:`judge_overlay_visibility` 判（rect 宽高 > 0、与视口相交、
+        自身/祖先 display/visibility/opacity、祖先离屏 transform / 视口外 fixed）。
+        页面不支持 ``evaluate`` 时退回 locator + 视口判定（老路径，等价于 T19 行为）。
         """
         found: list[Overlay] = []
         viewport = _viewport_size(page)
         for selector, kind, detail, blocking in _OVERLAY_RULES:
-            locator = page.locator(selector)
-            count = await locator.count()
-            if count == 0:
+            probe = await probe_overlay(page, selector)
+            if probe.ok:
+                if probe.visible:
+                    found.append(
+                        Overlay(kind=kind, handle=selector, detail=detail, blocking=blocking)
+                    )
                 continue
-            for index in range(min(count, _OVERLAY_SCAN_LIMIT)):
-                node = locator.nth(index)
-                if not await node.is_visible():
-                    continue
-                if not _box_in_viewport(await node.bounding_box(), viewport):
-                    continue
-                found.append(
-                    Overlay(kind=kind, handle=selector, detail=detail, blocking=blocking)
-                )
-                break
+            # 兜底（纯 locator 假页 / 探针不可用）：老口径 = is_visible + 矩形与视口相交
+            if await _locator_overlay_visible(page, selector, viewport):
+                found.append(Overlay(kind=kind, handle=selector, detail=detail, blocking=blocking))
         # spec 的 .topic-title 真机 0 命中（2026-12-16）：已知选择器都没抓到 QUIZ 时，
         # 用 quiz 模块的多候选探针再兜一次；已知规则已经抓到就不重复报（避免同一弹题两条）。
         if not any(overlay.kind is OverlayKind.QUIZ for overlay in found):
