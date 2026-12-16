@@ -502,6 +502,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--no-mute', action='store_true', help='不静音（默认静音播放）')
     parser.add_argument('--dry-run', action='store_true', help='只打印计划表：不激活、不播放、不写事件文件')
     parser.add_argument('--out', type=Path, default=None, help='输出目录（默认仓库下 _诊断/run-<时间戳>）')
+    parser.add_argument(
+        '--log-level',
+        default='INFO',
+        metavar='LEVEL',
+        help='日志级别（DEBUG/INFO/WARNING/ERROR，默认 INFO）；core 层诊断行（倍速/自愈/人工等待）靠它输出',
+    )
     return parser
 
 
@@ -554,6 +560,11 @@ async def run_course(
         _print(f'[X] {error}')
         return EXIT_ERROR
     out_dir = _resolve_output_dir(args.out)
+    # core 层的诊断（rate= / 播放自愈 / 人工等待）只走 LOGGER，先把它接出来（2026-12-16 真机反馈）。
+    from core.run_logging import setup_logging
+
+    setup_logging(out_dir / 'run.log', level=str(getattr(args, 'log_level', 'INFO')))
+    _print(f"  日志：{out_dir / 'run.log'}（level={getattr(args, 'log_level', 'INFO')}）")
     profile_dir = learn_one._resolve_path(args.profile, DEFAULT_PROFILE_DIR)
     state_path = learn_one._resolve_path(args.state, default_state_path(profile_dir))
     adapter_registry = registry or learn_one.build_default_registry()
