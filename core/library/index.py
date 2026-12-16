@@ -236,6 +236,50 @@ def _build_match(query: str, *, require_all: bool) -> tuple[str, tuple[str, ...]
     return joiner.join(phrases), tuple(terms)
 
 
+def _query_bigrams(query: str) -> tuple[str, ...]:
+    """取查询里 CJK 段的两字组合（bigram），作为单字兜底的相关性闸门。
+
+    单字 OR 召回太脏（命中一个字就返回）；要求至少命中一个「相邻两字」
+    既保住长问句的召回，又能挡住「只沾一个边」的无关块。
+    """
+    grams: list[str] = []
+    for kind, run in _split_runs(query):
+        if kind != "cjk" or len(run) < 2:
+            continue
+        for i in range(len(run) - 1):
+            gram = run[i : i + 2]
+            if gram not in grams:
+                grams.append(gram)
+    return tuple(grams)
+
+
+def _passes_bigram_gate(text: str, bigrams: Sequence[str], terms: Sequence[str]) -> bool:
+    """兜底候选是否真的相关：命中任一二字组合；没有二字组合时要求命中某个词。"""
+    lowered = text.lower()
+    if bigrams:
+        return any(gram in lowered for gram in bigrams)
+    return any(term.lower() in lowered for term in terms if term)
+
+
+def _build_terms_match(terms: Sequence[str], *, max_terms: int = 48) -> str:
+    """把词表编译成「单字/单词 OR」的兜底 MATCH 表达式。
+
+    为什么需要：中文长问句（如「鲁菜的特点是什么」）整体是一个连贯 CJK 段，
+    按短语匹配要求逐字相邻，索引里几乎不可能整句出现 → 前面两级都零命中。
+    退到单字 OR 后只要命中其中几个字就能召回，再由 bm25 排序，召回优先。
+    """
+    picked: list[str] = []
+    for term in terms:
+        if not term or term in picked:
+            continue
+        picked.append(term)
+        if len(picked) >= max_terms:
+            break
+    if not picked:
+        return ""
+    return " OR ".join('"' + term.replace('"', '') + '"' for term in picked)
+
+
 def make_snippet(text: str, terms: Sequence[str], *, radius: int = SNIPPET_RADIUS) -> str:
     """从原文里截一段带省略号的片段（围绕最早出现的检索词）。
 
@@ -603,6 +647,21 @@ class LibraryIndex:
                 raise LibraryError(f"检索失败：{text}（{err}）") from err
             if rows:
                 break
+        if not rows:
+            # 第三级兜底：单字/单词 OR（中文长问句整句短语几乎不可能命中），
+            # 再按「命中的不同检索字个数」过滤，避免只中一个字就返回无关块。
+            char_expr = _build_terms_match(terms)
+            if char_expr:
+                try:
+                    candidates = self._conn.execute(_SQL_SEARCH, (char_expr, count * 8)).fetchall()
+                except sqlite3.Error as err:
+                    raise LibraryError(f"检索失败：{text}（{err}）") from err
+                bigrams = _query_bigrams(text)
+                rows = [
+                    row
+                    for row in candidates
+                    if _passes_bigram_gate(str(row["text"]), bigrams, terms)
+                ][:count]
         return [
             SearchHit(
                 chunk=Chunk(

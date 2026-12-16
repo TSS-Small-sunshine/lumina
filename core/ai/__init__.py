@@ -38,6 +38,7 @@ from core.ai.config import (
 )
 from core.ai.rag import (
     DEFAULT_TOP_K,
+    OFFLINE_NOTICE,
     REFUSAL_EMPTY_QUESTION,
     REFUSAL_NO_MATERIAL,
     Citation,
@@ -58,6 +59,7 @@ __all__ = [
     "DEFAULT_MAX_RETRIES",
     "DEFAULT_TIMEOUT_S",
     "DEFAULT_TOP_K",
+    "OFFLINE_NOTICE",
     "REFUSAL_EMPTY_QUESTION",
     "REFUSAL_NO_MATERIAL",
     "AiAuthError",

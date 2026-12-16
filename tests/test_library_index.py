@@ -132,13 +132,15 @@ def test_list_documents_returns_all(index: LibraryIndex) -> None:
 
 def test_readd_same_path_updates_instead_of_duplicating(index: LibraryIndex) -> None:
     """同一路径重复入库 = 更新：资料不翻倍，切块按新正文重建。"""
-    first = index.add_document("讲义.md", text="旧正文：鲁菜咸鲜。" * 200, kind="md")
+    first = index.add_document("讲义.md", text="旧正文：地瓜粉做法详解。" * 200, kind="md")
     old_chunks = index.count_chunks(first.id)
     second = index.add_document("讲义.md", text="新正文：鲁菜咸鲜。", kind="md")
     assert second.id == first.id
     assert len(index.list_documents()) == 1
     assert index.count_chunks(second.id) < old_chunks
-    assert index.search("旧正文") == []
+    # 用「新正文里完全不存在的词」验证旧切块已清：单字 OR 兜底要求命中相邻两字，
+    # 所以「地瓜粉」的两个 bigram（地瓜/瓜粉）都不在新正文里 → 必然零命中。
+    assert index.search("地瓜粉") == []
     assert index.search("新正文")
 
 
@@ -242,3 +244,11 @@ def test_remove_document_drops_vectors(index: LibraryIndex) -> None:
     assert index.vector_count() == 0
     assert index.search_vector([1.0, 0.0], 5) == []
 
+
+def test_search_long_chinese_question_uses_char_fallback() -> None:
+    """中文长问句整句短语必然零命中，应退到单字 OR 兜底仍能召回。"""
+    index = LibraryIndex(":memory:")
+    index.add_document("lucai.txt", text="鲁菜讲究咸鲜，火候与刀工并重。", title="鲁菜")
+    hits = index.search("鲁菜的特点是什么")
+    assert hits, "长问句应通过单字 OR 兜底命中"
+    assert "鲁菜" in hits[0].chunk.text
